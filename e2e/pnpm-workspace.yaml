@@ -12,3 +12,11 @@ allowBuilds:
   # their scripts would download tens of MB of unused driver binaries
   edgedriver: false
   geckodriver: false
+
+# Security backports until the wdio/mocha dependency ranges catch up.
+# All support the CI's Node 26; the e2e suite exercises glob/minimatch
+# through wdio's spec discovery and ws through the real driver session.
+overrides:
+  "minimatch@>=7.0.0": 11.0.10
+  "glob@>=13.0.0 <14.0.6": 14.0.6
+  "ws@>=8.0.0 <8.23.0": 8.23.0

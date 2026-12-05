@@ -17,3 +17,8 @@ auditConfig:
 
 overrides:
   "@emnapi/runtime": 1.11.3
+  # Security backports for ranges upstream has not updated yet. minimatch
+  # 11 supports the repo's Node >=24; parser 6.1.5 stays on the same major
+  # pinned by @tailwindcss/typography.
+  "minimatch@>=7.0.0": 11.0.10
+  "postcss-selector-parser@<6.1.5": 6.1.5

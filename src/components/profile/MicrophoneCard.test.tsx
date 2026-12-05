@@ -38,7 +38,7 @@ describe("MicrophoneCard", () => {
 			</SnackbarProvider>
 		);
 		const select = await screen.findByLabelText("Recording device");
-		expect(select).toHaveValue("Headset");
+		await waitFor(() => expect(select).toHaveValue("Headset"));
 
 		// switching devices persists immediately
 		fireEvent.change(select, { target: { value: "" } });

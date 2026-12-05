@@ -70,8 +70,7 @@ describe("aiStatusStore", () => {
 		});
 		expect(runtimeStatusCalls()).toHaveLength(0);
 		const unsubscribe = $aiStatus.subscribe(() => {});
-		await flush();
-		expect(runtimeStatusCalls()).toHaveLength(1);
+		await vi.waitFor(() => expect(runtimeStatusCalls()).toHaveLength(1));
 		expect($aiStatus.get()).toEqual({
 			llm: { state: "ready" },
 			stt: { state: "missing" },
