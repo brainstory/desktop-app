@@ -59,6 +59,19 @@ In `whisper-rs-sys/`:
 - `src/lib.rs`: `extern crate llama_cpp_sys_2` so rustc links llama's ggml
   after libwhisper (static archives resolve left to right on Linux).
 
+## transcribe-rs
+
+`transcribe-rs/` is crates.io `transcribe-rs` 0.3.12 (MIT), with sample
+audio and its standalone Cargo.lock omitted. Its library source is unchanged.
+Upstream declares `env_logger = "0.10.0"` as a normal dependency even though
+only examples and tests use it. That pulled the unmaintained humantime crate
+into the app (RUSTSEC-2026-0542). The vendored manifests move env_logger to
+dev-dependencies 0.11.12, whose timestamp feature uses Jiff instead.
+
+Remove this override when an upstream release stops exposing the logger as a
+normal dependency. The app's exact 0.3.12 pin and the model-gated speech tests
+still apply.
+
 ## Updating
 
 - llama-cpp-2 / llama-cpp-sys-2: bump the app's pins and the version in

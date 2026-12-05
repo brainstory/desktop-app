@@ -738,7 +738,8 @@ mod tests {
 		persist_user_settings(&db, Some(&json!({ "timezone": "Asia/Tokyo" })), None, None)
 			.expect("save Tokyo");
 		assert_eq!(
-			db.active_zone().map(|tz| tz.name().to_string()),
+			db.active_zone()
+				.and_then(|tz| tz.iana_name().map(ToOwned::to_owned)),
 			Some("Asia/Tokyo".to_string()),
 			"the zone takes effect on the open database, not after a restart"
 		);
@@ -750,7 +751,8 @@ mod tests {
 		)
 		.expect("switch zone");
 		assert_eq!(
-			db.active_zone().map(|tz| tz.name().to_string()),
+			db.active_zone()
+				.and_then(|tz| tz.iana_name().map(ToOwned::to_owned)),
 			Some("America/New_York".to_string()),
 			"a later save replaces the earlier zone"
 		);

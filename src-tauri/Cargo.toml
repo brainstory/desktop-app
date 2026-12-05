@@ -40,7 +40,7 @@ log = "0.4"
 # storage
 rusqlite = { version = "0.43", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
-chrono = "0.4"
+jiff = "0.2"
 sha2 = "0.11"
 
 # model downloads + external endpoint clients
@@ -86,7 +86,7 @@ fs4 = "1.1.0"
 dirs = "7.0.0"
 # physical core count for whisper's thread pool (std only reports logical)
 num_cpus = "1"
-chrono-tz = "0.10.4"
+
 tauri-plugin-global-shortcut = "2.3.2"
 tauri-plugin-window-state = "2"
 tauri-plugin-opener = "2"
@@ -123,3 +123,8 @@ tempfile = "3.27.0"
 [patch.crates-io]
 whisper-rs = { path = "vendor/whisper-rs" }
 whisper-rs-sys = { path = "vendor/whisper-rs-sys" }
+# 0.3.12 plus one manifest-only change: env_logger is used only by its
+# examples/tests, not the library. Keeping it as a normal 0.10 dependency
+# pulled unmaintained humantime into every build; the vendor moves it to
+# dev-dependencies 0.11 (whose timestamp support uses Jiff). See VENDORED.md.
+transcribe-rs = { path = "vendor/transcribe-rs" }

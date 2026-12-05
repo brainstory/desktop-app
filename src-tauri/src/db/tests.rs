@@ -1,5 +1,6 @@
 use super::migrations::BASELINE_SCHEMA;
 use super::*;
+use jiff::ToSpan;
 
 fn temp_db_path() -> (std::path::PathBuf, tempfile::TempDir) {
 	let dir = tempfile::tempdir().expect("tempdir");
@@ -634,8 +635,8 @@ fn update_after_the_intent_idea_was_deleted_reports_not_found() {
 fn imported_ideas_do_not_count_toward_activity() {
 	let (path, _dir) = temp_db_path();
 	let db = Db::open(&path).expect("open");
-	let yesterday = (Utc::now().naive_utc() - chrono::Duration::days(1))
-		.format("%Y-%m-%dT%H:%M:%S")
+	let yesterday = (Timestamp::now() - 24.hours())
+		.strftime("%Y-%m-%dT%H:%M:%S")
 		.to_string();
 	// an imported idea dated yesterday must not feed the streak: the
 	// activity happened on the author's machine, not here
@@ -672,12 +673,9 @@ fn imported_ideas_do_not_count_toward_activity() {
 #[test]
 fn imported_ideas_still_do_not_count_after_reopening() {
 	let (path, _dir) = temp_db_path();
-	let now = Utc::now()
-		.naive_utc()
-		.format("%Y-%m-%dT%H:%M:%S")
-		.to_string();
-	let yesterday = (Utc::now().naive_utc() - chrono::Duration::days(1))
-		.format("%Y-%m-%dT%H:%M:%S")
+	let now = Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S").to_string();
+	let yesterday = (Timestamp::now() - 24.hours())
+		.strftime("%Y-%m-%dT%H:%M:%S")
 		.to_string();
 	let meta = serde_json::json!({ "imported": true });
 	{
@@ -754,7 +752,7 @@ fn daily_rows_record_when_they_were_created() {
 	db.insert_log("l1", &[]).unwrap();
 	let first = created_at(&db);
 	assert!(
-		chrono::NaiveDateTime::parse_from_str(&first, "%Y-%m-%dT%H:%M:%S").is_ok(),
+		DateTime::strptime("%Y-%m-%dT%H:%M:%S", &first).is_ok(),
 		"naive-UTC timestamp like every other created_at, got {first:?}"
 	);
 	// later activity on the same day updates the row, not its birth

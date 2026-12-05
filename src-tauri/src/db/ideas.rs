@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::{local_date_for, now_iso, Db, NewIdea};
 use crate::reactions::validate_reaction;
 use crate::types::{ChatMessage, IdeaItem, IdeaNote, IdeaType};
-use chrono_tz::Tz;
+use jiff::tz::TimeZone as Tz;
 
 impl Db {
 	/// Split a markdown result into {heading, body} sections for the idea
@@ -231,7 +231,7 @@ impl Db {
 		transcript: &[ChatMessage],
 		metadata: &serde_json::Value,
 	) -> Result<(), String> {
-		let today = self.today_local().format("%Y-%m-%d").to_string();
+		let today = self.today_local().to_string();
 		let mark_completed = !result.is_empty();
 		let zone = self.active_zone();
 		self.with_tx(|conn| {

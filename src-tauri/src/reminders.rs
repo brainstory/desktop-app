@@ -1,7 +1,8 @@
 use std::time::Duration;
 
-use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Timelike, Utc};
-use chrono_tz::Tz;
+use jiff::civil::{DateTime, Time};
+use jiff::tz::{AmbiguousOffset, TimeZone as Tz};
+use jiff::{Timestamp, ToSpan};
 use tauri::{AppHandle, Manager};
 
 use crate::keys;
@@ -66,6 +67,7 @@ async fn tick_in_zone(app: &AppHandle, zone: Option<Tz>) -> Duration {
 	// thing (an earlier `state::<Arc<AppState>>() lookup here panicked
 	// on every wake).
 	let task_app = app.clone();
+	let tick_zone = zone.clone();
 	let phase = tauri::async_runtime::spawn_blocking(move || {
 		let state = task_app.state::<AppState>();
 		// Phase 1 outcome: Disabled | Handled | Fire | Wait
@@ -83,8 +85,8 @@ async fn tick_in_zone(app: &AppHandle, zone: Option<Tz>) -> Duration {
 			.filter(|s| !s.is_empty())
 			.unwrap_or_else(|| "09:00".into());
 		let (hour, minute) = parse_time(&time_str);
-		let now = Utc::now();
-		let today = wall_clock(zone, &now).format("%Y-%m-%d").to_string();
+		let now = Timestamp::now();
+		let today = wall_clock(tick_zone.clone(), &now).date().to_string();
 		let last_fired = state
 			.db
 			.get_setting(keys::setting::REMINDER_LAST_FIRED)
@@ -92,7 +94,7 @@ async fn tick_in_zone(app: &AppHandle, zone: Option<Tz>) -> Duration {
 		if last_fired == today {
 			return TickPhase::Wait(hour, minute);
 		}
-		if !is_due(wall_clock(zone, &now).time(), hour, minute) {
+		if !is_due(wall_clock(tick_zone, &now).time(), hour, minute) {
 			return TickPhase::Wait(hour, minute);
 		}
 		// Already brainstormed today? Then the reminder has nothing to
@@ -125,7 +127,7 @@ async fn tick_in_zone(app: &AppHandle, zone: Option<Tz>) -> Duration {
 			return MAX_SLEEP;
 		}
 	};
-	let now = Utc::now();
+	let now = Timestamp::now();
 	let (hour, minute, fired_today) = match phase {
 		TickPhase::Disabled => return MAX_SLEEP,
 		TickPhase::Wait(hour, minute) => (hour, minute, None),
@@ -171,7 +173,7 @@ async fn tick_in_zone(app: &AppHandle, zone: Option<Tz>) -> Duration {
 	if let Err(e) = recorded {
 		log::error!("failed to record the fired reminder: {e}");
 	}
-	until_next_due(zone, Utc::now(), hour, minute).min(MAX_SLEEP)
+	until_next_due(zone, Timestamp::now(), hour, minute).min(MAX_SLEEP)
 }
 
 /// What the DB phase of a tick decided.
@@ -185,20 +187,16 @@ enum TickPhase {
 
 /// True once today's reminder time (HH:MM in the active zone) has been
 /// reached; the minute itself counts as due.
-fn is_due(now: chrono::NaiveTime, hour: u32, minute: u32) -> bool {
-	(now.hour(), now.minute()) >= (hour, minute)
+fn is_due(now: Time, hour: u32, minute: u32) -> bool {
+	(now.hour() as u32, now.minute() as u32) >= (hour, minute)
 }
 
 /// When a reminder is (re-)enabled after today's reminder time already
 /// passed, the loop must treat today as handled instead of firing at
 /// once: Some(today's date string) marks it done, None leaves the
 /// natural schedule alone.
-pub(crate) fn decide_initial_last_fired(
-	now: NaiveDateTime,
-	hour: u32,
-	minute: u32,
-) -> Option<String> {
-	is_due(now.time(), hour, minute).then(|| now.format("%Y-%m-%d").to_string())
+pub(crate) fn decide_initial_last_fired(now: DateTime, hour: u32, minute: u32) -> Option<String> {
+	is_due(now.time(), hour, minute).then(|| now.date().to_string())
 }
 
 /// The decision for a reminder enabled just now, reading the effective
@@ -214,16 +212,13 @@ pub(crate) fn initial_last_fired_for_enable(
 		.filter(|s| !s.is_empty())
 		.unwrap_or_else(|| "09:00".into());
 	let (hour, minute) = parse_time(&time_str);
-	let now = Utc::now();
+	let now = Timestamp::now();
 	decide_initial_last_fired(wall_clock(db.active_zone(), &now), hour, minute)
 }
 
 /// The wall-clock time an instant reads as in the active zone.
-pub(crate) fn wall_clock(zone: Option<Tz>, now: &DateTime<Utc>) -> NaiveDateTime {
-	match zone {
-		Some(tz) => now.with_timezone(&tz).naive_local(),
-		None => now.with_timezone(&chrono::Local).naive_local(),
-	}
+pub(crate) fn wall_clock(zone: Option<Tz>, now: &Timestamp) -> DateTime {
+	now.to_zoned(zone.unwrap_or_else(Tz::system)).datetime()
 }
 
 /// Resolve one wall-clock time in `zone` to an instant, under the DST
@@ -237,32 +232,33 @@ pub(crate) fn wall_clock(zone: Option<Tz>, now: &DateTime<Utc>) -> NaiveDateTime
 ///   the earliest valid instant AFTER the gap, found by stepping
 ///   forward a minute at a time (real-world gaps are under two hours),
 ///   so the reminder is never skipped to the next day.
-fn resolve_wall_time<Z: TimeZone>(zone: &Z, local: NaiveDateTime) -> Option<DateTime<Utc>> {
-	match zone.from_local_datetime(&local) {
-		LocalResult::Single(dt) => Some(dt.with_timezone(&Utc)),
-		LocalResult::Ambiguous(earliest, _) => Some(earliest.with_timezone(&Utc)),
-		LocalResult::None => {
-			let mut probe = local;
-			for _ in 0..(6 * 60) {
-				probe += chrono::Duration::minutes(1);
-				match zone.from_local_datetime(&probe) {
-					LocalResult::Single(dt) => return Some(dt.with_timezone(&Utc)),
-					LocalResult::Ambiguous(earliest, _) => {
-						return Some(earliest.with_timezone(&Utc))
-					}
-					LocalResult::None => {}
-				}
+fn resolve_wall_time(zone: &Tz, local: DateTime) -> Option<Timestamp> {
+	// Jiff distinguishes gaps from folds. Earlier means the first pass
+	// through a fold; a gap instead advances to the first real wall time.
+	let existing = |local| {
+		let ambiguous = zone.to_ambiguous_timestamp(local);
+		match ambiguous.offset() {
+			AmbiguousOffset::Gap { .. } => None,
+			AmbiguousOffset::Unambiguous { .. } | AmbiguousOffset::Fold { .. } => {
+				ambiguous.earlier().ok()
 			}
-			None
+		}
+	};
+	if let Some(timestamp) = existing(local) {
+		return Some(timestamp);
+	}
+	let mut probe = local;
+	for _ in 0..(6 * 60) {
+		probe += 1.minute();
+		if let Some(timestamp) = existing(probe) {
+			return Some(timestamp);
 		}
 	}
+	None
 }
 
-fn local_to_utc(zone: Option<Tz>, local: NaiveDateTime) -> Option<DateTime<Utc>> {
-	match zone {
-		Some(tz) => resolve_wall_time(&tz, local),
-		None => resolve_wall_time(&chrono::Local, local),
-	}
+fn local_to_utc(zone: Option<Tz>, local: DateTime) -> Option<Timestamp> {
+	resolve_wall_time(&zone.unwrap_or_else(Tz::system), local)
 }
 
 /// How long until the reminder is due again: the next occurrence of
@@ -270,22 +266,22 @@ fn local_to_utc(zone: Option<Tz>, local: NaiveDateTime) -> Option<DateTime<Utc>>
 /// Tomorrow is resolved on tomorrow's calendar date in that zone, so a
 /// DST shift between the days cannot bend the wall-clock time. The
 /// pure instant computation is split out for tests.
-fn until_next_due(zone: Option<Tz>, now: DateTime<Utc>, hour: u32, minute: u32) -> Duration {
-	let today_wall = wall_clock(zone, &now)
-		.date()
-		.and_hms_opt(hour.min(23), minute.min(59), 0)
-		.expect("clamped hour/minute are always valid");
-	let today_due = local_to_utc(zone, today_wall);
+fn until_next_due(zone: Option<Tz>, now: Timestamp, hour: u32, minute: u32) -> Duration {
+	let today_wall =
+		wall_clock(zone.clone(), &now)
+			.date()
+			.at(hour.min(23) as i8, minute.min(59) as i8, 0, 0);
+	let today_due = local_to_utc(zone.clone(), today_wall);
 	// tomorrow's wall-clock time; computed eagerly, resolution is cheap
-	let tomorrow_due = local_to_utc(zone, today_wall + chrono::Duration::days(1));
+	let tomorrow_due = local_to_utc(zone, today_wall + 1.day());
 	let next = match (today_due, tomorrow_due) {
 		(Some(today), _) if today > now => today,
 		(_, Some(tomorrow)) => tomorrow,
 		// pathological zones where neither resolves: keep the old
 		// 24h-later behavior so the loop always has a deadline
-		_ => now + chrono::Duration::days(1),
+		_ => now + 24.hours(),
 	};
-	(next - now).to_std().unwrap_or(MAX_SLEEP)
+	Duration::try_from(next.duration_since(now)).unwrap_or(MAX_SLEEP)
 }
 
 fn parse_time(time: &str) -> (u32, u32) {
@@ -296,20 +292,29 @@ fn parse_time(time: &str) -> (u32, u32) {
 
 #[cfg(test)]
 mod tests {
-	use chrono::TimeZone;
-
 	use super::{parse_time, until_next_due};
 	use crate::commands::settings::parse_hhmm;
-	use chrono_tz::Tz;
+	use jiff::civil::{date, Time};
+	use jiff::tz::TimeZone as Tz;
+	use jiff::Timestamp;
 	use std::time::Duration;
 
 	/// A wall time in the runner's OS zone, as a UTC instant (the zone
 	/// the previous OS-local behavior ran in).
-	fn os_local_wall(y: i32, m: u32, d: i32, h: u32, min: u32) -> chrono::DateTime<chrono::Utc> {
-		chrono::Local
-			.with_ymd_and_hms(y, m, d as u32, h, min, 0)
+	fn os_local_wall(y: i32, m: u32, d: i32, h: u32, min: u32) -> Timestamp {
+		date(y as i16, m as i8, d as i8)
+			.at(h as i8, min as i8, 0, 0)
+			.to_zoned(Tz::system())
 			.unwrap()
-			.with_timezone(&chrono::Utc)
+			.timestamp()
+	}
+
+	fn utc(y: i16, m: i8, d: i8, h: i8, min: i8) -> Timestamp {
+		date(y, m, d)
+			.at(h, min, 0, 0)
+			.to_zoned(Tz::UTC)
+			.unwrap()
+			.timestamp()
 	}
 
 	/// The reminder loop and the settings form must agree on what a valid
@@ -359,12 +364,12 @@ mod tests {
 		// a 09:00 Tokyo reminder is due today-in-Tokyo at 09:00 JST
 		// (= 00:00 UTC), four hours away. Under the OS zone of a
 		// western runner it would be ~17h away instead.
-		let tokyo: Option<Tz> = Some(chrono_tz::Asia::Tokyo);
-		let now = chrono::Utc.with_ymd_and_hms(2026, 9, 30, 20, 0, 0).unwrap();
+		let tokyo = Some(Tz::get("Asia/Tokyo").unwrap());
+		let now = utc(2026, 9, 30, 20, 0);
 		assert_eq!(until_next_due(tokyo, now, 9, 0).as_secs(), 4 * 3600);
 		// the same instant under a UTC-4 zone: 16:00 local, due tomorrow
 		// 09:00 local = 13:00 UTC, 17h away
-		let ny: Option<Tz> = Some(chrono_tz::America::New_York);
+		let ny = Some(Tz::get("America/New_York").unwrap());
 		assert_eq!(until_next_due(ny, now, 9, 0).as_secs(), 17 * 3600);
 	}
 
@@ -374,8 +379,8 @@ mod tests {
 		// 03:00, so a 02:30 reminder time does not exist. At 01:00 EST
 		// (= 06:00 UTC) the next due instant is 03:00 EDT (= 07:00 UTC):
 		// one real hour later, never skipped to the next day.
-		let ny: Option<Tz> = Some(chrono_tz::America::New_York);
-		let now = chrono::Utc.with_ymd_and_hms(2027, 3, 14, 6, 0, 0).unwrap();
+		let ny = Some(Tz::get("America/New_York").unwrap());
+		let now = utc(2027, 3, 14, 6, 0);
 		let until = until_next_due(ny, now, 2, 30);
 		assert_eq!(
 			until.as_secs(),
@@ -391,8 +396,8 @@ mod tests {
 		// 00:30 EDT (= 04:30 UTC) the next due instant is the FIRST
 		// 01:30 (EDT, = 05:30 UTC): one hour away, one instant only -
 		// the once-per-day bookkeeping keeps it from firing twice.
-		let ny: Option<Tz> = Some(chrono_tz::America::New_York);
-		let now = chrono::Utc.with_ymd_and_hms(2027, 11, 7, 4, 30, 0).unwrap();
+		let ny = Some(Tz::get("America/New_York").unwrap());
+		let now = utc(2027, 11, 7, 4, 30);
 		let until = until_next_due(ny, now, 1, 30);
 		assert_eq!(
 			until.as_secs(),
@@ -403,12 +408,7 @@ mod tests {
 
 	#[test]
 	fn enabling_after_the_time_marks_today_handled() {
-		let at = |h, m| {
-			chrono::NaiveDate::from_ymd_opt(2026, 9, 30)
-				.unwrap()
-				.and_hms_opt(h, m, 0)
-				.unwrap()
-		};
+		let at = |h: i8, m: i8| date(2026, 9, 30).at(h, m, 0, 0);
 		// enabling at 15:00 with a 09:00 time: today is already done
 		assert_eq!(
 			super::decide_initial_last_fired(at(15, 0), 9, 0).as_deref(),
@@ -426,7 +426,7 @@ mod tests {
 
 	#[test]
 	fn the_reminder_is_due_from_its_minute_on() {
-		let at = |h, m, s| chrono::NaiveTime::from_hms_opt(h, m, s).unwrap();
+		let at = |h: i8, m: i8, s: i8| Time::new(h, m, s, 0).unwrap();
 		for (now, hour, minute, due) in [
 			(at(8, 59, 59), 9, 0, false),
 			(at(9, 0, 0), 9, 0, true),

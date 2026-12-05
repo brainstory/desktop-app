@@ -1,7 +1,7 @@
 //! The daily loop's storage: logs, surveys, daily status and the
 //! streak walk.
 
-use chrono::NaiveDate;
+use jiff::{civil::Date, ToSpan};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{now_iso, own_activity_filter, Db};
@@ -14,7 +14,7 @@ impl Db {
 		answers: &[crate::types::LogAnswerItem],
 	) -> Result<(), String> {
 		let json = serde_json::to_string(answers).unwrap_or_else(|_| "[]".into());
-		let today = self.today_local().format("%Y-%m-%d").to_string();
+		let today = self.today_local().to_string();
 		self.with_tx(|conn| {
 			conn.execute(
 				"INSERT INTO log_entries (id, answers, created_at, local_date) VALUES (?1, ?2, ?3, ?4)",
@@ -36,7 +36,7 @@ impl Db {
 	pub fn get_log_answers_today(
 		&self,
 	) -> Result<Option<Vec<crate::types::LogAnswerItem>>, String> {
-		let today = self.today_local().format("%Y-%m-%d").to_string();
+		let today = self.today_local().to_string();
 		let conn = self.lock();
 		let log_id: Option<String> = conn
 			.query_row(
@@ -70,7 +70,7 @@ impl Db {
 		idea_id: Option<&str>,
 		answers: &serde_json::Value,
 	) -> Result<(), String> {
-		let today = self.today_local().format("%Y-%m-%d").to_string();
+		let today = self.today_local().to_string();
 		self.with_tx(|conn| {
 			conn.execute(
 				"INSERT INTO surveys (id, idea_id, answers, created_at, local_date) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -97,11 +97,11 @@ impl Db {
 	pub(super) fn complete_daily_tx(
 		conn: &Connection,
 		idea_id: &str,
-		today: NaiveDate,
+		today: Date,
 	) -> Result<(), String> {
 		conn.execute(
 			"UPDATE daily SET is_completed = 1 WHERE date = ?1 AND intent_idea_id = ?2",
-			params![today.format("%Y-%m-%d").to_string(), idea_id],
+			params![today.to_string(), idea_id],
 		)
 		.map_err(|e| format!("failed to complete daily intent: {e}"))?;
 		Ok(())
@@ -118,7 +118,7 @@ impl Db {
 	/// reminder) must skip acting rather than treating a broken store as
 	/// an inactive day.
 	pub fn has_activity_today(&self) -> Result<bool, String> {
-		let today = self.today_local().format("%Y-%m-%d").to_string();
+		let today = self.today_local().to_string();
 		let conn = self.lock();
 		for table in ["ideas", "log_entries", "surveys"] {
 			// Imports are filtered explicitly, not only through their empty
@@ -139,7 +139,7 @@ impl Db {
 	}
 
 	pub fn get_daily_status(&self) -> Result<DailyStatus, String> {
-		let today = self.today_local().format("%Y-%m-%d").to_string();
+		let today = self.today_local().to_string();
 		let conn = self.lock();
 		let row = conn
 			.query_row(
@@ -171,8 +171,8 @@ impl Db {
 		// The walk is anchored at today: one indexed existence check per
 		// day counted, instead of loading every activity date in history
 		// on each dashboard load. Cost no longer grows with the library.
-		let day_counted = |day: NaiveDate| -> bool {
-			let date = day.format("%Y-%m-%d").to_string();
+		let day_counted = |day: Date| -> bool {
+			let date = day.to_string();
 			let logged = conn
 				.query_row(
 					"SELECT EXISTS(SELECT 1 FROM log_entries WHERE local_date = ?1)",
@@ -200,14 +200,14 @@ impl Db {
 		let mut day = if day_counted(today_date) {
 			Some(today_date)
 		} else {
-			today_date.pred_opt()
+			today_date.checked_sub(1.day()).ok()
 		};
 		while let Some(d) = day {
 			if !day_counted(d) {
 				break;
 			}
 			streak += 1;
-			day = d.pred_opt();
+			day = d.checked_sub(1.day()).ok();
 		}
 
 		Ok(DailyStatus {

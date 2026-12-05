@@ -31,7 +31,8 @@ fn day_boundaries_follow_the_stored_zone_not_the_os_zone() {
 	db.set_settings(&[(USER_TIMEZONE, "Asia/Tokyo".to_string())])
 		.expect("store zone");
 	assert_eq!(
-		db.active_zone().map(|tz| tz.name().to_string()),
+		db.active_zone()
+			.and_then(|tz| tz.iana_name().map(ToOwned::to_owned)),
 		Some("Asia/Tokyo".to_string())
 	);
 	// 20:30 UTC on July 10 is already July 11 at UTC+9; the frozen
@@ -55,7 +56,8 @@ fn the_stored_zone_is_resolved_again_at_open() {
 	}
 	let db = Db::open(&path).expect("reopen");
 	assert_eq!(
-		db.active_zone().map(|tz| tz.name().to_string()),
+		db.active_zone()
+			.and_then(|tz| tz.iana_name().map(ToOwned::to_owned)),
 		Some("Asia/Tokyo".to_string()),
 		"the zone is read from the stored row on every open"
 	);
@@ -78,7 +80,8 @@ fn changing_the_zone_affects_only_future_writes() {
 	db.set_settings(&[(USER_TIMEZONE, "America/New_York".to_string())])
 		.expect("New York");
 	assert_eq!(
-		db.active_zone().map(|tz| tz.name().to_string()),
+		db.active_zone()
+			.and_then(|tz| tz.iana_name().map(ToOwned::to_owned)),
 		Some("America/New_York".to_string())
 	);
 	// ...and the same UTC instant now freezes to the new zone's day
@@ -135,7 +138,8 @@ fn a_failed_settings_save_leaves_the_active_zone_unchanged() {
 		.expect_err("the failing write surfaces");
 	assert!(err.contains("disk on fire"), "unexpected: {err}");
 	assert_eq!(
-		db.active_zone().map(|tz| tz.name().to_string()),
+		db.active_zone()
+			.and_then(|tz| tz.iana_name().map(ToOwned::to_owned)),
 		Some("Asia/Tokyo".to_string()),
 		"a rolled-back save must not switch the active zone"
 	);

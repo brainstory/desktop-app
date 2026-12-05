@@ -91,7 +91,7 @@ pub fn build_export_payload(author: &str, payload: &SharePayload) -> serde_json:
 	let mut root = json!({
 		"format": SHARE_FORMAT,
 		"version": SHARE_VERSION,
-		"exported_at": chrono::Utc::now().to_rfc3339(),
+		"exported_at": jiff::Timestamp::now().to_string(),
 		"author": author,
 	});
 	match payload {
@@ -138,7 +138,7 @@ pub fn build_export_payload(author: &str, payload: &SharePayload) -> serde_json:
 /// Prefer the original creation date; malformed strings fall back to now.
 fn parse_created_at(value: Option<&str>) -> Option<String> {
 	let value = value?;
-	chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S")
+	jiff::civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", value)
 		.ok()
 		.map(|_| value.to_string())
 }
@@ -410,7 +410,7 @@ pub async fn export_idea(
 	let default_name = format!(
 		"brainstory-{}-{}.json",
 		file_tag,
-		chrono::Local::now().format("%Y%m%d-%H%M")
+		jiff::Zoned::now().strftime("%Y%m%d-%H%M")
 	);
 
 	let (sender, receiver) = tokio::sync::oneshot::channel();

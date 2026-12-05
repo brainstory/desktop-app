@@ -1,4 +1,5 @@
 use super::*;
+use jiff::ToSpan;
 use serde_json::json;
 
 /// A fresh database in its own temp dir, removed (with its WAL
@@ -25,18 +26,15 @@ fn idea(db: &Db, id: &str, created_at: &str) {
 fn streak_counts_consecutive_days_and_stops_at_gap() {
 	let (db, _dir) = db();
 	let ts = |offset: i64| {
-		(db.today_local() - chrono::Duration::days(offset))
-			.and_hms_opt(12, 0, 0)
-			.unwrap()
-			.format("%Y-%m-%dT%H:%M:%S")
+		(db.today_local() - offset.days())
+			.at(12, 0, 0, 0)
+			.strftime("%Y-%m-%dT%H:%M:%S")
 			.to_string()
 	};
 	// the streak counts daily intent activity: submit a daily log on
 	// the given day offset
 	let log_on = |offset: i64| {
-		let date = (db.today_local() - chrono::Duration::days(offset))
-			.format("%Y-%m-%d")
-			.to_string();
+		let date = (db.today_local() - offset.days()).to_string();
 		db.lock()
 				.execute(
 					"INSERT INTO log_entries (id, answers, created_at, local_date) VALUES (?1, '[]', ?2, ?3)",
@@ -156,7 +154,7 @@ fn delete_idea_clears_daily_intent_and_survey_links() {
 	db.create_daily_intent_idea("target", "target", "r", &[], &json!({}))
 		.unwrap();
 	db.insert_survey("s1", Some("target"), &json!({})).unwrap();
-	let today = db.today_local().format("%Y-%m-%d").to_string();
+	let today = db.today_local().to_string();
 	{
 		let conn = db.lock();
 		let linked: i64 = conn

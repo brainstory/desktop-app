@@ -17,7 +17,7 @@ pub mod types;
 pub mod vad;
 pub mod voice;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use tauri::{Manager, WindowEvent, Wry};
 
 use models::loader::{
@@ -104,10 +104,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 	}
 	if db.get_setting(keys::setting::CREATED_AT).is_none() {
 		// naive UTC, no trailing Z (the frontend appends it itself)
-		let now = Utc::now()
-			.naive_utc()
-			.format("%Y-%m-%dT%H:%M:%S")
-			.to_string();
+		let now = Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S").to_string();
 		if let Err(e) = db.set_setting(keys::setting::CREATED_AT, &now) {
 			log::error!("failed to record account creation date: {e}");
 		}
@@ -395,7 +392,7 @@ fn open_database(data_dir: &std::path::Path) -> Result<db::Db, String> {
 		Ok(db) => Ok(db),
 		Err(db::OpenError::Sqlite(e)) if is_db_corruption(&e) => {
 			log::error!("database is corrupt ({e}); quarantining it and starting fresh");
-			let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+			let stamp = Timestamp::now().strftime("%Y%m%d-%H%M%S");
 			let corrupt = data_dir.join(format!("brainstory.db.corrupt-{stamp}"));
 			if let Err(rename_err) = std::fs::rename(&db_path, &corrupt) {
 				log::error!("failed to quarantine the corrupt database: {rename_err}");

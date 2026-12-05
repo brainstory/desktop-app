@@ -12,6 +12,13 @@
 
 [advisories]
 ignore = [
+    # chrono is unmaintained (informational, not a vulnerability). Our code
+    # and timezone database use jiff. Cargo still records chrono as an
+    # UNACTIVATED optional dependency of third-party crates (fern, rusqlite,
+    # schemars, ts-rs and others); `cargo tree --target all -i chrono` has no
+    # active consumer. Ignore this one advisory ID only; any future concrete
+    # chrono vulnerability remains visible.
+    "RUSTSEC-2026-0543",
     "RUSTSEC-2026-0370", # zvariant is unmaintained
     "RUSTSEC-2026-0371", # zbus_names is unmaintained
     "RUSTSEC-2026-0372", # zvariant_derive is unmaintained

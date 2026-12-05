@@ -1,8 +1,9 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use chrono::{NaiveDate, Utc};
-use chrono_tz::Tz;
+use jiff::civil::{Date, DateTime};
+use jiff::tz::TimeZone as Tz;
+use jiff::Timestamp;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::keys::setting::USER_TIMEZONE;
@@ -72,13 +73,10 @@ impl From<rusqlite::Error> for OpenError {
 fn now_iso() -> String {
 	// naive UTC without a trailing Z, matching what the frontend expects
 	// (helpers/formatISO8601ToHumanReadable appends the Z itself)
-	Utc::now()
-		.naive_utc()
-		.format("%Y-%m-%dT%H:%M:%S")
-		.to_string()
+	Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S").to_string()
 }
 
-/// Resolve a stored `user_timezone` value to a chrono-tz zone. Empty
+/// Resolve a stored `user_timezone` value to a Jiff time zone. Empty
 /// and unknown names (a hand-edited row, a zone this build's embedded
 /// tz database does not know) fall back to None = OS-local, which is
 /// exactly the behavior before the setting became authoritative.
@@ -86,15 +84,14 @@ pub(crate) fn parse_zone(value: &str) -> Option<Tz> {
 	if value.is_empty() {
 		return None;
 	}
-	value.parse::<Tz>().ok()
+	Tz::get(value).ok()
 }
 
 /// Today's calendar date in the active zone.
-fn today_in(zone: Option<Tz>) -> NaiveDate {
-	match zone {
-		Some(tz) => Utc::now().with_timezone(&tz).date_naive(),
-		None => chrono::Local::now().date_naive(),
-	}
+fn today_in(zone: Option<Tz>) -> Date {
+	Timestamp::now()
+		.to_zoned(zone.unwrap_or_else(Tz::system))
+		.date()
 }
 
 /// The local calendar day a UTC timestamp falls on, in the active zone.
@@ -102,18 +99,13 @@ fn today_in(zone: Option<Tz>) -> NaiveDate {
 /// timezone it happened in (a later zone change must not rewrite
 /// history - only future writes use the new zone).
 fn local_date_for(utc: &str, zone: Option<Tz>) -> String {
-	let date = chrono::NaiveDateTime::parse_from_str(utc, "%Y-%m-%dT%H:%M:%S")
+	let zone = zone.unwrap_or_else(Tz::system);
+	DateTime::strptime("%Y-%m-%dT%H:%M:%S", utc)
 		.ok()
-		.map(|naive| {
-			let utc_dt =
-				chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive, chrono::Utc);
-			match zone {
-				Some(tz) => utc_dt.with_timezone(&tz).date_naive(),
-				None => utc_dt.with_timezone(&chrono::Local).date_naive(),
-			}
-		})
-		.unwrap_or_else(|| today_in(zone));
-	date.format("%Y-%m-%d").to_string()
+		.and_then(|naive| naive.to_zoned(Tz::UTC).ok())
+		.map(|utc| utc.with_time_zone(zone.clone()).date())
+		.unwrap_or_else(|| Timestamp::now().to_zoned(zone).date())
+		.to_string()
 }
 
 mod daily;
@@ -234,7 +226,7 @@ impl Db {
 	}
 
 	pub fn active_zone(&self) -> Option<Tz> {
-		*self.zone.lock().unwrap_or_else(|e| e.into_inner())
+		self.zone.lock().unwrap_or_else(|e| e.into_inner()).clone()
 	}
 
 	/// Keep the zone mirror in lockstep with a just-written
@@ -246,7 +238,7 @@ impl Db {
 
 	/// Today's calendar date in the active zone (the stored user
 	/// timezone, or the OS zone).
-	fn today_local(&self) -> NaiveDate {
+	fn today_local(&self) -> Date {
 		today_in(self.active_zone())
 	}
 

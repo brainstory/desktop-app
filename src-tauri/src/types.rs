@@ -236,7 +236,7 @@ impl StreamEvent {
 		Self {
 			r#type: event_type.to_string(),
 			content: content.into(),
-			timestamp: chrono::Utc::now().to_rfc3339(),
+			timestamp: jiff::Timestamp::now().to_string(),
 		}
 	}
 }
