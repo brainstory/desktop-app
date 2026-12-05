@@ -18,7 +18,9 @@ crate-type = ["rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
+# Keep the crate on the same minor as @tauri-apps/api; the Tauri CLI
+# rejects mismatched minor versions before building.
+tauri = { version = "2.13", features = ["tray-icon"] }
 # generates the TypeScript types in src/tauri/generated from the IPC
 # structs (serde-compat keeps the wire format the single source of truth)
 ts-rs = { version = "12", features = ["serde-compat"] }

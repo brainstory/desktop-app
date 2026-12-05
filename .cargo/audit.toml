@@ -22,12 +22,4 @@ ignore = [
     "RUSTSEC-2026-0370", # zvariant is unmaintained
     "RUSTSEC-2026-0371", # zbus_names is unmaintained
     "RUSTSEC-2026-0372", # zvariant_derive is unmaintained
-    # glib 0.18.5 (unsound glib::VariantStrIter iterators) and
-    # proc-macro-error 1.0.4 (unmaintained, dead crate, no fixed release)
-    # both come in via the GTK3 tray stack tauri uses on Linux:
-    # tray-icon -> libappindicator -> gtk 0.18 -> atk/glib/glib-macros.
-    # gtk 0.18.x is the final GTK3 release line, so there is nothing to
-    # upgrade to until tauri drops libappindicator.
-    "RUSTSEC-2024-0370", # proc-macro-error is unmaintained
-    "RUSTSEC-2024-0429", # glib VariantStrIter unsoundness
 ]
