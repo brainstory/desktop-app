@@ -1,4 +1,4 @@
-import { CONVERSATION_STATE, type ConversationState } from "@src/const";
+import { canFinishFrom, type ConversationState } from "@src/const";
 import Button from "@ds/Button";
 
 interface EarlyFinishButtonProps {
@@ -21,10 +21,7 @@ export default function EarlyFinishButton({
 	isWrappingUp,
 	classes = ""
 }: EarlyFinishButtonProps) {
-	const canFinish =
-		conversationState === CONVERSATION_STATE.Start ||
-		conversationState === CONVERSATION_STATE.Idle ||
-		conversationState === CONVERSATION_STATE.ReadyToSendUserTranscript;
+	const canFinish = canFinishFrom(conversationState);
 	return (
 		<div className={`inline-block ${classes}`}>
 			<p className="text-xs sm:text-sm text-stone-500 mb-1">

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Button from "@ds/Button";
 import { useConfirmClick } from "@src/hooks/useTimeout";
 
@@ -27,26 +27,26 @@ export default function LastAnswerActions({
 	const { isConfirming, secondsLeft, confirm } = useConfirmClick();
 
 	// Keyboard inside the edit box: Escape discards, Cmd/Ctrl+Enter
-	// saves (the buttons remain the discoverable path). Re-attaches on
-	// each keystroke so the handler always sees the current draft.
+	// saves (the buttons remain the discoverable path). Handled on the
+	// box itself, not on window: the handler then runs before any
+	// window-level shortcut and marks the event handled, so the chat's
+	// own Cmd/Ctrl+Enter (finish the session) cannot fire on the same
+	// keypress.
+	const editBoxRef = useRef<HTMLTextAreaElement>(null);
+	// the keys are handled on the box, so focus must land in it when
+	// editing starts (the Edit button that had focus is gone by then)
 	useEffect(() => {
-		if (!isEditing) return;
-		const onKeyDown = (event: KeyboardEvent): void => {
-			if (event.key === "Escape") {
-				event.preventDefault();
-				setIsEditing(false);
-			} else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-				event.preventDefault();
-				const trimmed = draft.trim();
-				setIsEditing(false);
-				if (trimmed && trimmed !== lastAnswer) {
-					onEdit(trimmed);
-				}
-			}
-		};
-		window.addEventListener("keydown", onKeyDown);
-		return () => window.removeEventListener("keydown", onKeyDown);
-	}, [isEditing, draft, lastAnswer, onEdit]);
+		if (isEditing) editBoxRef.current?.focus();
+	}, [isEditing]);
+	const onEditKeyDown = (event: React.KeyboardEvent): void => {
+		if (event.key === "Escape") {
+			event.preventDefault();
+			setIsEditing(false);
+		} else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+			event.preventDefault();
+			saveEdit();
+		}
+	};
 
 	const startEditing = (): void => {
 		setDraft(lastAnswer);
@@ -70,6 +70,8 @@ export default function LastAnswerActions({
 						rows={3}
 						value={draft}
 						onChange={(e) => setDraft(e.target.value)}
+						ref={editBoxRef}
+						onKeyDown={onEditKeyDown}
 						className="w-full text-sm px-4 py-2 border border-stone-200 rounded-md focus:outline-none focus:border-accent-500 resize-none bg-white text-stone-900"
 					/>
 					<div className="flex gap-2 justify-end">

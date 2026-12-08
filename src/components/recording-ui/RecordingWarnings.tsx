@@ -26,6 +26,11 @@ export function TextComposer({
 		// Enter sends; Shift+Enter inserts a newline (the field is a
 		// multi-line textarea, so users expect both)
 		if (event.key === "Enter" && !event.shiftKey) {
+			// Cmd/Ctrl+Enter on an empty field is not a send: leave it
+			// unhandled for the chat's finish shortcut. With text in the
+			// field the chord sends it (and marks the event handled, so
+			// the same keypress cannot also finish the session).
+			if ((event.metaKey || event.ctrlKey) && value.trim() === "") return;
 			event.preventDefault();
 			send();
 		}

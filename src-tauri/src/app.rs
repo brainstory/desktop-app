@@ -99,7 +99,9 @@ pub(crate) fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 				});
 			}
 			"quit" => {
-				shutdown_and_exit(app);
+				// the page may be alive behind a hidden window with an
+				// autosave still pending: let it flush first
+				quit_after_page_flush(app);
 			}
 			_ => {}
 		})
@@ -158,6 +160,47 @@ pub(crate) fn apply_presence(app: &AppHandle, dock: bool, tray: bool) {
 	}
 }
 
+/// How long a quit waits for the page's final autosave to land.
+const PAGE_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Set by the first quit request, so a second one (a double click on
+/// Quit, close then Quit) does not start a second countdown.
+static QUIT_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Quit from the main thread while the page is still alive (the window
+/// close with the tray hidden, the tray's Quit item): ask the page to
+/// flush its pending autosave, then exit a moment later.
+///
+/// The wait must not happen on the calling thread. The page's save
+/// comes back as an IPC request, and the webview delivers those on the
+/// main thread: sleeping there (as this path used to) meant the request
+/// could not even be received before the process exited. It also has to
+/// run before `shutdown_and_exit` raises the shutdown flag, which
+/// refuses every new write - so the old order (flag first, then ask for
+/// the flush) turned the very save it was waiting for into an error.
+/// Here the window hides at once, the main thread goes back to its
+/// event loop so the save can arrive and be written, and a helper
+/// thread finishes the exit after the grace period.
+pub(crate) fn quit_after_page_flush(app: &AppHandle) {
+	if QUIT_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+		return;
+	}
+	let Some(window) = app.get_webview_window("main") else {
+		// no page left to flush
+		shutdown_and_exit(app);
+	};
+	// the quit should look immediate even though the process lingers
+	window.hide().ok();
+	if let Err(e) = window.eval("window.dispatchEvent(new Event('pagehide'));") {
+		log::warn!("failed to ask the page for its final save: {e}");
+	}
+	let app = app.clone();
+	std::thread::spawn(move || {
+		std::thread::sleep(PAGE_FLUSH_GRACE);
+		shutdown_and_exit(&app);
+	});
+}
+
 /// Terminate without running C++ static destructors. whisper.cpp and
 /// llama.cpp each vendor a ggml copy; their atexit teardown aborts
 /// (SIGABRT, the macOS "crashed" dialog). SQLite is WAL-durable, so
@@ -167,24 +210,13 @@ pub(crate) fn apply_presence(app: &AppHandle, dock: bool, tray: bool) {
 pub(crate) fn shutdown_and_exit(app: &AppHandle) -> ! {
 	let state = app.state::<AppState>();
 	// new writes refuse to start from here on; in-flight ones are
-	// waited out below instead of being cut off mid-transaction
+	// waited out below instead of being cut off mid-transaction. (The
+	// page's last autosave is asked for BEFORE this point, by
+	// quit_after_page_flush: once the flag is set that save would be
+	// refused.)
 	state
 		.shutting_down
 		.store(true, std::sync::atomic::Ordering::SeqCst);
-	// The hidden-in-tray close path destroys the window without the
-	// page ever running its pagehide flush: ask for it explicitly and
-	// give the (already async) save a moment to land.
-	if state
-		.quit_on_close
-		.load(std::sync::atomic::Ordering::Relaxed)
-	{
-		if let Some(window) = app.get_webview_window("main") {
-			window
-				.eval("window.dispatchEvent(new Event('pagehide'));")
-				.ok();
-		}
-		std::thread::sleep(std::time::Duration::from_secs(1));
-	}
 	// wait out in-flight writes, then leave a fully checkpointed file
 	state.db.quiesce(std::time::Duration::from_secs(2));
 	log::logger().flush();

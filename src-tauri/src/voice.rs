@@ -83,8 +83,19 @@ const MAX_CAPTURE_SECS: usize = 300;
 /// True while a recording is in progress: callers that must not
 /// destroy it (the quick-capture shortcut navigating the page away)
 /// check this before acting.
+///
+/// Never waits for the capture lock: the quick-capture shortcut and the
+/// tray's "New Idea" call this on the main (UI) thread, and
+/// `start_capture` holds the lock for the whole device open (CoreAudio
+/// init can take a noticeable moment). A held lock means a
+/// start is opening the microphone or a stop is taking the recording -
+/// either way a recording is in play, so that reads as true.
 pub fn is_capturing() -> bool {
-	CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+	match CAPTURE.try_lock() {
+		Ok(guard) => guard.is_some(),
+		Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().is_some(),
+		Err(std::sync::TryLockError::WouldBlock) => true,
+	}
 }
 
 /// The input device to record from: the stored preference by name, the
@@ -495,6 +506,19 @@ mod generation_tests {
 		// a stop landing after its page went away reads as the existing
 		// already-stopped error, not a new failure mode
 		assert_eq!(stop_capture().unwrap_err(), "not recording");
+	}
+
+	#[test]
+	fn is_capturing_answers_without_waiting_for_a_start_in_progress() {
+		let _live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+		assert!(!super::is_capturing(), "idle reads as not capturing");
+		// start_capture holds this lock while it opens the device; the
+		// main-thread callers must get an answer immediately (a start
+		// in progress counts as a recording), not wait it out
+		let held = super::CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+		assert!(super::is_capturing());
+		drop(held);
+		assert!(!super::is_capturing());
 	}
 
 	#[test]

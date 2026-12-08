@@ -51,6 +51,18 @@ export const CONVERSATION_STATE = {
 } as const;
 export type ConversationState = (typeof CONVERSATION_STATE)[keyof typeof CONVERSATION_STATE];
 
+/** May the session be finished (summary requested) from this state?
+ * Only while nothing is in flight: a transcription, a coach reply or a
+ * summary already running would race the new summary. Shared by the
+ * finish buttons and their keyboard shortcut so the two cannot drift. */
+export function canFinishFrom(state: ConversationState): boolean {
+	return (
+		state === CONVERSATION_STATE.Start ||
+		state === CONVERSATION_STATE.Idle ||
+		state === CONVERSATION_STATE.ReadyToSendUserTranscript
+	);
+}
+
 /** Autosave indicator states (the values are the labels shown). */
 export const CHAT_SAVE_STATE = {
 	WAITING: "Waiting",

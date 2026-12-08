@@ -340,8 +340,12 @@ pub fn run() {
 						.quit_on_close
 						.load(std::sync::atomic::Ordering::Relaxed);
 					if quit_on_close {
-						// tray hidden: closing the window is the way out
-						crate::shutdown_and_exit(app);
+						// tray hidden: closing the window is the way out.
+						// The close itself is held back so the page stays
+						// alive long enough to flush its last autosave;
+						// the helper hides the window and exits shortly.
+						api.prevent_close();
+						crate::app::quit_after_page_flush(app);
 					} else {
 						// Closing the window hides it to the tray so daily
 						// reminders keep working; quit via the tray menu.

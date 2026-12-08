@@ -5,6 +5,7 @@ import {
 	CONVERSATION_STATE,
 	MIN_CONVERSATION_LENGTH_BEFORE_SAVE,
 	CHAT_TYPE,
+	canFinishFrom,
 	type ChatType
 } from "@src/const";
 import { findMostRecentAssistantContent, getFirstPrompt } from "@helpers/chat";
@@ -273,10 +274,19 @@ export function ChatSection({
 		requestCreate();
 	}, [sessionIdeaId, handleGetResult, requestCreate, hasSomethingToFinish]);
 
-	// the keyboard twin of the finish buttons (Cmd/Ctrl+Enter)
+	// the keyboard twin of the finish buttons (Cmd/Ctrl+Enter): live
+	// only while the buttons themselves are enabled. Without the state
+	// guard the shortcut started a summary underneath a streaming coach
+	// reply or a running transcription, and a second press started a
+	// second summary.
+	const finishShortcutLive =
+		canFinish && !isWrappingUp && canFinishFrom(session.conversationState);
 	useEffect(() => {
-		if (!canFinish) return;
+		if (!finishShortcutLive) return;
 		const onKeyDown = (event: KeyboardEvent): void => {
+			// a field that owns this chord (the composer sending its
+			// text, the edit-answer box saving) already handled it
+			if (event.defaultPrevented) return;
 			if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
 				event.preventDefault();
 				finishSession();
@@ -284,7 +294,7 @@ export function ChatSection({
 		};
 		window.addEventListener("keydown", onKeyDown);
 		return () => window.removeEventListener("keydown", onKeyDown);
-	}, [canFinish, finishSession]);
+	}, [finishShortcutLive, finishSession]);
 
 	useEffect(() => {
 		if (!finishAfterCreateRef.current || !persistence.ideaId) return;

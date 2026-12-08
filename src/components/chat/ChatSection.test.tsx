@@ -645,6 +645,124 @@ describe("ChatSection", () => {
 		expect(await screen.findByText("Finished! Saved your summary")).toBeInTheDocument();
 	});
 
+	it("ignores Cmd+Enter while the coach is still answering", async () => {
+		let releaseCoach: (value: { response: string }) => void = () => {};
+		mockChat({
+			create_idea: () => ({ id: "idea-1" }),
+			update_idea: () => ({ id: "idea-1" }),
+			generate_streaming_response: () =>
+				new Promise((resolve) => {
+					releaseCoach = resolve;
+				})
+		});
+		render(
+			<ChatSection
+				chatType="daily_intent"
+				dailyLogId={null}
+				conversationEndCallbacks={() => {}}
+			/>
+		);
+		await sendTyped("a calm day");
+		// the idea exists and the conversation is long enough to finish,
+		// but the coach reply is still in flight: the finish button is
+		// disabled, and its keyboard twin must be too
+		expect(
+			await screen.findByRole("button", { name: "Generate Summary & Save" })
+		).toBeDisabled();
+		await waitFor(() =>
+			expect(vi.mocked(invoke).mock.calls.filter(([c]) => c === "create_idea")).toHaveLength(
+				1
+			)
+		);
+		await userEvent.keyboard("{Meta>}{Enter}{/Meta}");
+		expect(
+			vi.mocked(invoke).mock.calls.filter(([c]) => c === "generate_streaming_response")
+		).toHaveLength(1);
+
+		await act(async () => {
+			releaseCoach({ response: "and then?" });
+			await Promise.resolve();
+		});
+		expect(await screen.findByText("and then?")).toBeInTheDocument();
+	});
+
+	it("saves an edited answer with Cmd+Enter without also finishing the session", async () => {
+		mockChat({
+			create_idea: () => ({ id: "idea-1" }),
+			update_idea: () => ({ id: "idea-1" }),
+			generate_streaming_response: (args) =>
+				(args as { summarize?: boolean }).summarize
+					? { response: "# Summary", structured_result: null }
+					: { response: "and then?" }
+		});
+		render(
+			<ChatSection
+				chatType="daily_intent"
+				dailyLogId={null}
+				conversationEndCallbacks={() => {}}
+			/>
+		);
+		await sendTyped("a clam day");
+		expect(await screen.findByText("and then?")).toBeInTheDocument();
+
+		const user = userEvent.setup();
+		await user.click(screen.getByText("Edit"));
+		const box = screen.getByLabelText("Edit your last answer");
+		await user.clear(box);
+		await user.type(box, "a calm day");
+		await user.keyboard("{Meta>}{Enter}{/Meta}");
+
+		// the corrected answer went back to the coach...
+		await waitFor(() =>
+			expect(
+				vi.mocked(invoke).mock.calls.filter(([c]) => c === "generate_streaming_response")
+			).toHaveLength(2)
+		);
+		// ...and the same keypress did not request a summary
+		expect(
+			vi
+				.mocked(invoke)
+				.mock.calls.filter(([c]) => c === "generate_streaming_response")
+				.some(([, args]) => (args as { summarize?: boolean }).summarize)
+		).toBe(false);
+		expect(screen.queryByText("Finished! Saved your summary")).not.toBeInTheDocument();
+	});
+
+	it("sends typed text with Cmd+Enter instead of finishing the session", async () => {
+		mockChat({
+			create_idea: () => ({ id: "idea-1" }),
+			update_idea: () => ({ id: "idea-1" }),
+			generate_streaming_response: (args) =>
+				(args as { summarize?: boolean }).summarize
+					? { response: "# Summary", structured_result: null }
+					: { response: "and then?" }
+		});
+		render(
+			<ChatSection
+				chatType="daily_intent"
+				dailyLogId={null}
+				conversationEndCallbacks={() => {}}
+			/>
+		);
+		const box = await sendTyped("a calm day");
+		expect(await screen.findByText("and then?")).toBeInTheDocument();
+
+		const user = userEvent.setup();
+		await user.type(box, "with a long walk");
+		await user.keyboard("{Meta>}{Enter}{/Meta}");
+		await waitFor(() =>
+			expect(
+				vi.mocked(invoke).mock.calls.filter(([c]) => c === "generate_streaming_response")
+			).toHaveLength(2)
+		);
+		expect(
+			vi
+				.mocked(invoke)
+				.mock.calls.filter(([c]) => c === "generate_streaming_response")
+				.some(([, args]) => (args as { summarize?: boolean }).summarize)
+		).toBe(false);
+	});
+
 	describe("early wrap-up", () => {
 		it("creates the session and generates the summary before the usual minimum", async () => {
 			mockChat({

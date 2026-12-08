@@ -106,6 +106,36 @@ describe("RecordButton", () => {
 		localStorage.removeItem(STORAGE_KEYS.inputMode);
 	});
 
+	it("does not start the microphone from Space while typing mode is showing", async () => {
+		mockInvoke({ start_voice_capture: () => null });
+		localStorage.setItem(STORAGE_KEYS.inputMode, "text");
+		renderRecorder();
+		expect(screen.getByLabelText("Type your response")).toBeInTheDocument();
+		// Space outside any field (e.g. to scroll the page): in typing
+		// mode there is no mic button, so a capture started here would
+		// record with nothing on screen showing it or able to stop it
+		fireEvent.keyDown(document.body, { key: " " });
+		await act(async () => {});
+		expect(callsTo("start_voice_capture")).toHaveLength(0);
+	});
+
+	it("keeps the stop button on screen for the whole recording", async () => {
+		mockInvoke({
+			start_voice_capture: () => null,
+			stop_and_transcribe: () => ({ transcript: "hello" })
+		});
+		renderRecorder();
+		expect(screen.getByText("Type instead")).toBeInTheDocument();
+		fireEvent.click(screen.getByRole("button", { name: "Start recording" }));
+		await act(async () => {});
+		// switching to typing mid-recording would unmount the mic button
+		// while the capture keeps running: the switch waits for the stop
+		expect(screen.queryByText("Type instead")).not.toBeInTheDocument();
+		fireEvent.click(screen.getByRole("button", { name: "Stop recording" }));
+		await act(async () => {});
+		expect(screen.getByText("Type instead")).toBeInTheDocument();
+	});
+
 	it("says nothing was heard when the stop captured no speech", async () => {
 		mockInvoke({
 			start_voice_capture: () => null,

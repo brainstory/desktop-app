@@ -216,6 +216,7 @@ function RecordButton({
 	// registers once instead of re-registering on every streamed token.
 	const keydownStateRef = useRef({
 		isTranscribing: isTranscribingLocal,
+		isTextInput,
 		isDisabledOverride,
 		modelLoading,
 		micBlockedReason,
@@ -230,6 +231,7 @@ function RecordButton({
 	useEffect(() => {
 		keydownStateRef.current = {
 			isTranscribing: isTranscribingLocal,
+			isTextInput,
 			isDisabledOverride,
 			modelLoading,
 			micBlockedReason,
@@ -258,7 +260,11 @@ function RecordButton({
 				return;
 			}
 			if (event.key !== " " || inField) return;
+			// not in typing mode: the mic button is not rendered there,
+			// so a capture started from the keyboard would run with
+			// nothing on screen showing it or able to stop it
 			const micUsable =
+				!state.isTextInput &&
 				!state.isDisabledOverride &&
 				!state.modelLoading &&
 				!state.micBlockedReason &&
@@ -364,14 +370,19 @@ function RecordButton({
 				secondsRemaining={voice.secondsRemaining - time}
 				isRecording={isRecording}
 			/>
-			<ChangeInputTypeButton
-				isTextInput={isTextInput}
-				onToggle={() => {
-					const next = !isTextInput;
-					setIsTextInput(next);
-					setInputMode(next ? "text" : "voice");
-				}}
-			/>
+			{/* not offered mid-recording: switching to typing unmounts the
+			    mic button while the capture keeps running, leaving no way
+			    to stop it until the time limit */}
+			{!isRecording && !voice.micStarting && (
+				<ChangeInputTypeButton
+					isTextInput={isTextInput}
+					onToggle={() => {
+						const next = !isTextInput;
+						setIsTextInput(next);
+						setInputMode(next ? "text" : "voice");
+					}}
+				/>
+			)}
 		</>
 	);
 }

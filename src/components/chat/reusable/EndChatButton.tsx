@@ -1,4 +1,4 @@
-import { CONVERSATION_STATE, type ConversationState } from "@src/const";
+import { CONVERSATION_STATE, canFinishFrom, type ConversationState } from "@src/const";
 import Button from "@ds/Button";
 
 interface EndChatButtonProps {
@@ -19,13 +19,7 @@ export default function EndChatButton({
 			<Button
 				variant="black"
 				icon={isFinishing ? null : "exit-outline"}
-				disabled={
-					!(
-						conversationState === CONVERSATION_STATE.Start ||
-						conversationState === CONVERSATION_STATE.Idle ||
-						conversationState === CONVERSATION_STATE.ReadyToSendUserTranscript
-					)
-				}
+				disabled={!canFinishFrom(conversationState)}
 				onClick={() => handleGetResult()}
 			>
 				{isFinishing ? "Loading summary..." : "Generate Summary & Save"}
