@@ -90,7 +90,7 @@ pub(crate) fn parse_zone(value: &str) -> Option<Tz> {
 /// Today's calendar date in the active zone.
 fn today_in(zone: Option<Tz>) -> Date {
 	Timestamp::now()
-		.to_zoned(zone.unwrap_or_else(Tz::system))
+		.to_zoned_datetime(zone.unwrap_or_else(Tz::system))
 		.date()
 }
 
@@ -102,9 +102,9 @@ fn local_date_for(utc: &str, zone: Option<Tz>) -> String {
 	let zone = zone.unwrap_or_else(Tz::system);
 	DateTime::strptime("%Y-%m-%dT%H:%M:%S", utc)
 		.ok()
-		.and_then(|naive| naive.to_zoned(Tz::UTC).ok())
+		.and_then(|naive| naive.to_zoned_datetime(Tz::UTC).ok())
 		.map(|utc| utc.with_time_zone(zone.clone()).date())
-		.unwrap_or_else(|| Timestamp::now().to_zoned(zone).date())
+		.unwrap_or_else(|| Timestamp::now().to_zoned_datetime(zone).date())
 		.to_string()
 }
 
