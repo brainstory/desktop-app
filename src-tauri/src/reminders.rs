@@ -218,7 +218,8 @@ pub(crate) fn initial_last_fired_for_enable(
 
 /// The wall-clock time an instant reads as in the active zone.
 pub(crate) fn wall_clock(zone: Option<Tz>, now: &Timestamp) -> DateTime {
-	now.to_zoned(zone.unwrap_or_else(Tz::system)).datetime()
+	now.to_zoned_datetime(zone.unwrap_or_else(Tz::system))
+		.datetime()
 }
 
 /// Resolve one wall-clock time in `zone` to an instant, under the DST
@@ -304,7 +305,7 @@ mod tests {
 	fn os_local_wall(y: i32, m: u32, d: i32, h: u32, min: u32) -> Timestamp {
 		date(y as i16, m as i8, d as i8)
 			.at(h as i8, min as i8, 0, 0)
-			.to_zoned(Tz::system())
+			.to_zoned_datetime(Tz::system())
 			.unwrap()
 			.timestamp()
 	}
@@ -312,7 +313,7 @@ mod tests {
 	fn utc(y: i16, m: i8, d: i8, h: i8, min: i8) -> Timestamp {
 		date(y, m, d)
 			.at(h, min, 0, 0)
-			.to_zoned(Tz::UTC)
+			.to_zoned_datetime(Tz::UTC)
 			.unwrap()
 			.timestamp()
 	}

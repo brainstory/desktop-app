@@ -410,7 +410,7 @@ pub async fn export_idea(
 	let default_name = format!(
 		"brainstory-{}-{}.json",
 		file_tag,
-		jiff::Zoned::now().strftime("%Y%m%d-%H%M")
+		jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M")
 	);
 
 	let (sender, receiver) = tokio::sync::oneshot::channel();
