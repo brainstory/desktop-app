@@ -20,3 +20,5 @@ overrides:
   "minimatch@>=7.0.0": 11.0.10
   "glob@>=13.0.0 <14.0.6": 14.0.6
   "ws@>=8.0.0 <8.23.0": 8.23.0
+  # Node >=24 can load the ESM-only release from CommonJS consumers.
+  "css-what@<8.1.0": 8.1.0
