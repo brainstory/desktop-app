@@ -7,7 +7,10 @@ use super::super::catalog::{ModelSpec, LLM_MODELS, STT_MODELS};
 use super::stream::part_path;
 
 pub fn model_url(spec: &ModelSpec, endpoint: &str) -> String {
-	format!("{}/{}/resolve/main/{}", endpoint, spec.repo, spec.filename)
+	format!(
+		"{}/{}/resolve/{}/{}",
+		endpoint, spec.repo, spec.revision, spec.filename
+	)
 }
 
 /// Every hub-cache directory a model file could already live in, in
@@ -578,8 +581,48 @@ pub fn remove_cached_model(
 
 #[cfg(test)]
 mod hf_cache_tests {
-	use super::hf_cache_model_path;
-	use super::LLM_MODELS;
+	use super::{hf_cache_model_path, model_url, LLM_MODELS, STT_MODELS};
+
+	#[test]
+	fn parakeet_download_urls_pin_the_encoder_and_companions() {
+		let endpoint = "https://hf.example";
+		let model = STT_MODELS
+			.iter()
+			.find(|spec| spec.id == "parakeet-tdt-0.6b-v3")
+			.expect("Parakeet catalog entry");
+		let prefix = concat!(
+			"https://hf.example/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/",
+			"676e7dfc730a954fba4463b3c03611ab513fa273/"
+		);
+		let urls: Vec<_> = model
+			.all_file_specs()
+			.iter()
+			.map(|file| model_url(file, endpoint))
+			.collect();
+		assert_eq!(
+			urls,
+			[
+				"encoder-model.int8.onnx",
+				"decoder_joint-model.int8.onnx",
+				"nemo128.onnx",
+				"vocab.txt",
+			]
+			.map(|name| format!("{prefix}{name}"))
+		);
+	}
+
+	#[test]
+	fn other_model_downloads_still_use_main() {
+		let endpoint = "https://hf.example";
+		for spec in LLM_MODELS.iter().chain(STT_MODELS.iter()) {
+			if spec.id != "parakeet-tdt-0.6b-v3" {
+				assert_eq!(
+					model_url(spec, endpoint),
+					format!("{endpoint}/{}/resolve/main/{}", spec.repo, spec.filename)
+				);
+			}
+		}
+	}
 
 	#[test]
 	fn hf_cache_layout_resolves_and_picks_the_newest_snapshot() {

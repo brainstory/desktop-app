@@ -271,7 +271,8 @@ jobs:
         run: |
           dir="${RUNNER_TEMP}/parakeet-tdt-0.6b-v3"
           mkdir -p "$dir"
-          base="https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main"
+          # Use the immutable revision pinned in the app catalog.
+          base="https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/676e7dfc730a954fba4463b3c03611ab513fa273"
           # the same pins as the app's catalog: a changed upstream file
           # fails here instead of being cached
           while read -r sha file; do
