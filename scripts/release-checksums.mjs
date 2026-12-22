@@ -40,7 +40,9 @@ const REQUIRED_SUFFIXES = [
 	".AppImage",
 	".AppImage.sig",
 	".deb",
-	".rpm"
+	".deb.sig",
+	".rpm",
+	".rpm.sig"
 ];
 
 /** sha256 of one file, streamed so installer-sized assets stay off the heap. */

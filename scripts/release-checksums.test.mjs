@@ -37,7 +37,9 @@ const REQUIRED_ASSETS = {
 	"Brainstory_0.4.1_amd64.AppImage": "linux updater image",
 	"Brainstory_0.4.1_amd64.AppImage.sig": "linux updater signature",
 	"Brainstory_0.4.1_amd64.deb": "linux debian installer",
+	"Brainstory_0.4.1_amd64.deb.sig": "linux debian updater signature",
 	"Brainstory_0.4.1_amd64.rpm": "linux rpm installer",
+	"Brainstory_0.4.1_amd64.rpm.sig": "linux rpm updater signature",
 	"latest.json": "{}\n"
 };
 
@@ -191,8 +193,10 @@ test("every missing required asset is named in the failure", async (t) => {
 		["Brainstory_0.4.1_x64-setup.exe", "*setup.exe"],
 		["Brainstory_0.4.1_x64-setup.exe.sig", "*setup.exe.sig"],
 		["Brainstory_0.4.1_aarch64.dmg", "*.dmg"],
-		["Brainstory_0.4.1_amd64.deb", "*.deb"],
-		["Brainstory_0.4.1_amd64.rpm", "*.rpm"]
+		["Brainstory_0.4.1_amd64.deb", "*.deb'"],
+		["Brainstory_0.4.1_amd64.deb.sig", "*.deb.sig"],
+		["Brainstory_0.4.1_amd64.rpm", "*.rpm'"],
+		["Brainstory_0.4.1_amd64.rpm.sig", "*.rpm.sig"]
 	]) {
 		const dir = fakeArtifacts(t);
 		rmSync(join(dir, remove));

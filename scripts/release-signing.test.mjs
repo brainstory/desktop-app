@@ -15,17 +15,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import {
-	createHash,
-	createPublicKey,
-	generateKeyPairSync,
-	sign as edSign,
-	verify as edVerify
-} from "node:crypto";
+import { createHash, generateKeyPairSync, sign as edSign } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+	readUpdaterPubkey,
+	verifyArtifactDir,
+	verifyUpdaterSignature
+} from "./verify-updater-signatures.mjs";
+import { buildFeed, FEED_PLATFORMS } from "./updater-feed.mjs";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, "..");
@@ -259,70 +259,74 @@ test("build jobs upload unsigned updater artifacts; .sig sidecars come from the 
 		"the build job neither produces nor uploads signatures (upload-artifact runs with if-no-files-found: error)"
 	);
 	const feed = jobs.get("release").steps.find((s) => s.name.includes("Generate updater feed"));
-	assert.match(feed.run, /\.sig/, "the updater feed still reads the .sig sidecars");
+	assert.match(
+		feed.run,
+		/node scripts\/updater-feed\.mjs artifacts/,
+		"the updater feed is built by the tested script, which reads the .sig sidecars"
+	);
+});
+
+test("every package the updater can install is signed, including .deb and .rpm", () => {
+	const { jobs } = readWorkflow();
+	const signStep = jobs.get("release")?.steps.find((s) => s.name === "Sign updater artifacts");
+	assert.ok(signStep, "sign step exists");
+	// a deb/rpm install only accepts its own package type: without a signed
+	// .deb/.rpm in the feed it is offered the AppImage and fails to install it
+	for (const [platform, suffix] of FEED_PLATFORMS) {
+		assert.ok(
+			signStep.run.includes(`artifacts/*${suffix}`),
+			`the sign step signs the ${platform} artifact (artifacts/*${suffix})`
+		);
+	}
+});
+
+test("signatures are checked against the app's pubkey before the feed is generated", () => {
+	const { jobs } = readWorkflow();
+	const steps = jobs.get("release")?.steps ?? [];
+	const names = steps.map((s) => s.name);
+	const verify = names.findIndex((n) => n.includes("Verify updater signatures"));
+	assert.ok(verify >= 0, "a verify step exists in the release job");
+	assert.match(steps[verify].run, /node scripts\/verify-updater-signatures\.mjs artifacts/);
+	assert.equal(steps[verify].env, null, "the verify step never sees the signing key");
+	assert.ok(names.indexOf("Sign updater artifacts") < verify, "verification follows signing");
+	assert.ok(
+		verify < names.findIndex((n) => n.includes("Generate updater feed")),
+		"a key mismatch stops the job before a feed exists"
+	);
 });
 
 // ---------------------------------------------------------------------------
-// minisign verification helpers (mirrors rust-minisign's construction, which
-// the tauri CLI uses: pure Ed25519 over BLAKE2b-512(file), keynum-prefixed
-// boxes, plus a global signature over sig||trustedComment)
+// minisign verification: the helpers live in verify-updater-signatures.mjs,
+// the script the release job runs after signing
 // ---------------------------------------------------------------------------
 
 const b64 = (buf) => Buffer.from(buf).toString("base64");
-const unb64 = (s) => Buffer.from(s.trim(), "base64");
 
-/** the .pub file / updater pubkey is base64 of "comment\n<b64 box>\n" */
-function parsePublicKeyBox(base64Text) {
-	const box = unb64(base64Text).toString("utf8");
-	const line = box.split("\n").find((l) => l.startsWith("RW"));
-	assert.ok(line, "public key box has a key line");
-	const raw = unb64(line); // sigalg(2) + keynum(8) + pk(32)
-	assert.equal(raw.length, 42, "public key box is 42 bytes");
-	return {
-		alg: raw.subarray(0, 2).toString("latin1"),
-		keynum: raw.subarray(2, 10),
-		pk: raw.subarray(10)
-	};
-}
-
-/** the .sig file is base64 of "untrusted comment\n<b64 sig>\ntrusted comment\n<b64 global>" */
-function parseSignatureBox(base64Text) {
-	const box = unb64(base64Text).toString("utf8");
-	const lines = box.split("\n").filter(Boolean);
-	assert.equal(lines.length, 4, "signature box has four lines");
-	assert.match(lines[0], /^untrusted comment: /);
-	assert.match(lines[2], /^trusted comment: /);
-	const raw = unb64(lines[1]); // sigalg(2) + keynum(8) + sig(64)
-	assert.equal(raw.length, 74, "signature box is 74 bytes");
-	return {
-		alg: raw.subarray(0, 2).toString("latin1"),
-		keynum: raw.subarray(2, 10),
-		sig: raw.subarray(10),
-		trustedComment: lines[2].replace(/^trusted comment: /, ""),
-		globalSig: unb64(lines[3])
-	};
-}
-
-/** verify a .sig (base64 text) over fileBytes with a .pub (base64 text) */
-function verifyUpdaterSignature(sigText, pubText, fileBytes) {
-	const pk = parsePublicKeyBox(pubText);
-	const sig = parseSignatureBox(sigText);
-	assert.equal(pk.alg, "Ed", "public key algorithm");
-	assert.equal(sig.alg, "ED", "signature algorithm (prehashed minisign)");
-	assert.ok(pk.keynum.equals(sig.keynum), "signature keynum matches public key keynum");
-	const key = createPublicKey({
-		key: { kty: "OKP", crv: "Ed25519", x: pk.pk.toString("base64url") },
-		format: "jwk"
-	});
-	const digest = createHash("blake2b512").update(fileBytes).digest();
-	const signatureOk = edVerify(null, digest, key, sig.sig);
-	const commentOk = edVerify(
-		null,
-		Buffer.concat([sig.sig, Buffer.from(sig.trustedComment, "utf8")]),
-		key,
-		sig.globalSig
+/** a synthetic minisign public key box + matching signer, from node's ed25519 */
+function syntheticKey(keynumText = "01234567") {
+	const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+	const keynum = Buffer.from(keynumText);
+	const pubText = b64(
+		`untrusted comment: minisign public key: TEST\n${b64(Buffer.concat([Buffer.from("Ed", "latin1"), keynum, publicKey.export({ type: "spki", format: "der" }).subarray(-32)]))}\n`
 	);
-	return { signatureOk, commentOk, trustedComment: sig.trustedComment };
+	const sign = (payload, trustedComment = "timestamp:42\tsynthetic\tversion:9.9.9") => {
+		const digest = createHash("blake2b512").update(payload).digest();
+		const sig = edSign(null, digest, privateKey);
+		const globalSig = edSign(
+			null,
+			Buffer.concat([sig, Buffer.from(trustedComment, "utf8")]),
+			privateKey
+		);
+		return b64(
+			[
+				"untrusted comment: signature from tauri secret key",
+				b64(Buffer.concat([Buffer.from("ED", "latin1"), keynum, sig])),
+				`trusted comment: ${trustedComment}`,
+				b64(globalSig)
+			].join("\n") + "\n"
+		);
+	};
+	return { pubText, sign };
 }
 
 // ---------------------------------------------------------------------------
@@ -331,30 +335,10 @@ function verifyUpdaterSignature(sigText, pubText, fileBytes) {
 // ---------------------------------------------------------------------------
 
 test("verification logic accepts a synthetic minisign signature and rejects tampering", () => {
-	const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-	const keynum = Buffer.from("01234567");
 	const payload = Buffer.from("synthetic updater payload\n");
 	const trustedComment = "timestamp:42\tsynthetic\tversion:9.9.9";
-
-	const digest = createHash("blake2b512").update(payload).digest();
-	const sig = edSign(null, digest, privateKey);
-	const globalSig = edSign(
-		null,
-		Buffer.concat([sig, Buffer.from(trustedComment, "utf8")]),
-		privateKey
-	);
-
-	const pubText = b64(
-		`untrusted comment: minisign public key: TEST\n${b64(Buffer.concat([Buffer.from("Ed", "latin1"), keynum, publicKey.export({ type: "spki", format: "der" }).subarray(-32)]))}\n`
-	);
-	const sigText = b64(
-		[
-			"untrusted comment: signature from tauri secret key",
-			b64(Buffer.concat([Buffer.from("ED", "latin1"), keynum, sig])),
-			`trusted comment: ${trustedComment}`,
-			b64(globalSig)
-		].join("\n") + "\n"
-	);
+	const { pubText, sign } = syntheticKey();
+	const sigText = sign(payload, trustedComment);
 
 	const good = verifyUpdaterSignature(sigText, pubText, payload);
 	assert.equal(good.signatureOk, true, "main signature verifies");
@@ -379,6 +363,176 @@ test("verification logic accepts a synthetic minisign signature and rejects tamp
 		false,
 		"flipped signature bytes are rejected"
 	);
+});
+
+// ---------------------------------------------------------------------------
+// the release job's post-signing check (verify-updater-signatures.mjs) and
+// feed generation (updater-feed.mjs), on synthetic signed artifact sets
+// ---------------------------------------------------------------------------
+
+const UPDATER_ARTIFACTS = [
+	"Brainstory_0.4.1_aarch64.app.tar.gz",
+	"Brainstory_0.4.1_x64-setup.exe",
+	"Brainstory_0.4.1_amd64.AppImage",
+	"Brainstory_0.4.1_amd64.deb",
+	"Brainstory_0.4.1_amd64.rpm"
+];
+
+/** a flat artifact dir whose updater artifacts are signed by `key` */
+function signedArtifacts(t, key) {
+	const dir = mkdtempSync(join(tmpdir(), "release-signing-test-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	for (const name of UPDATER_ARTIFACTS) {
+		const payload = Buffer.from(`${name} bytes\n`);
+		writeFileSync(join(dir, name), payload);
+		writeFileSync(join(dir, `${name}.sig`), key.sign(payload));
+	}
+	writeFileSync(join(dir, "Brainstory_0.4.1_aarch64.dmg"), "unsigned installer");
+	return dir;
+}
+
+test("post-signing check accepts artifacts signed with the configured key", (t) => {
+	const key = syntheticKey();
+	const dir = signedArtifacts(t, key);
+	assert.deepEqual(verifyArtifactDir(dir, key.pubText), [...UPDATER_ARTIFACTS].sort());
+});
+
+test("post-signing check rejects a signing key that is not the app's updater pubkey", (t) => {
+	const dir = signedArtifacts(t, syntheticKey("AAAAAAAA"));
+	// same keynum, different key: only the signature can tell them apart
+	assert.throws(
+		() => verifyArtifactDir(dir, syntheticKey("AAAAAAAA").pubText),
+		/setup\.exe: signature does not match the file/
+	);
+	// different keynum: reported as a different key
+	assert.throws(
+		() => verifyArtifactDir(dir, syntheticKey("BBBBBBBB").pubText),
+		/\.deb: signed with a different key than the app's updater pubkey/
+	);
+});
+
+test("post-signing check rejects a modified artifact, an orphaned .sig and an unsigned set", (t) => {
+	const key = syntheticKey();
+	const dir = signedArtifacts(t, key);
+	writeFileSync(join(dir, "Brainstory_0.4.1_amd64.rpm"), "replaced after signing");
+	assert.throws(
+		() => verifyArtifactDir(dir, key.pubText),
+		/\.rpm: signature does not match the file/
+	);
+
+	const orphaned = signedArtifacts(t, key);
+	rmSync(join(orphaned, "Brainstory_0.4.1_amd64.AppImage"));
+	assert.throws(() => verifyArtifactDir(orphaned, key.pubText), /AppImage is missing/);
+
+	const unsigned = mkdtempSync(join(tmpdir(), "release-signing-test-"));
+	t.after(() => rmSync(unsigned, { recursive: true, force: true }));
+	writeFileSync(join(unsigned, "Brainstory_0.4.1_amd64.deb"), "deb");
+	assert.throws(() => verifyArtifactDir(unsigned, key.pubText), /no \.sig files/);
+});
+
+test("the verify CLI reads the pubkey from a tauri config and fails the job on a mismatch", (t) => {
+	const key = syntheticKey();
+	const dir = signedArtifacts(t, key);
+	const configDir = mkdtempSync(join(tmpdir(), "release-signing-test-"));
+	t.after(() => rmSync(configDir, { recursive: true, force: true }));
+	const script = join(scriptDir, "verify-updater-signatures.mjs");
+	const configFor = (pubkey) => {
+		const path = join(configDir, "tauri.conf.json");
+		writeFileSync(path, JSON.stringify({ plugins: { updater: { pubkey } } }));
+		return path;
+	};
+
+	const ok = spawnSync(process.execPath, [script, dir, configFor(key.pubText)], {
+		encoding: "utf8"
+	});
+	assert.equal(ok.status, 0, ok.stderr);
+	assert.match(ok.stdout, /verified Brainstory_0\.4\.1_amd64\.deb/);
+
+	const mismatch = spawnSync(
+		process.execPath,
+		[script, dir, configFor(syntheticKey("ZZZZZZZZ").pubText)],
+		{ encoding: "utf8" }
+	);
+	assert.equal(mismatch.status, 1, "a key/pubkey mismatch fails the step");
+	assert.match(mismatch.stderr, /different key than the app's updater pubkey/);
+
+	// with no config argument it checks against the committed tauri.conf.json,
+	// whose key did not sign these fixtures
+	const committed = spawnSync(process.execPath, [script, dir], { encoding: "utf8" });
+	assert.equal(committed.status, 1);
+	assert.ok(readUpdaterPubkey(join(repoRoot, "src-tauri/tauri.conf.json")).length > 0);
+});
+
+test("the feed offers deb and rpm installs their own package, not the AppImage", (t) => {
+	const key = syntheticKey();
+	const dir = signedArtifacts(t, key);
+	const feed = buildFeed(dir, {
+		version: "0.4.1",
+		baseUrl: "https://example.invalid/releases/download/v0.4.1",
+		pubDate: "2026-01-02T03:04:05Z"
+	});
+	assert.equal(feed.version, "0.4.1");
+	assert.equal(feed.pub_date, "2026-01-02T03:04:05Z");
+	// the keys tauri-plugin-updater looks up: `{os}-{arch}-{installer}`
+	// first, then `{os}-{arch}`
+	assert.deepEqual(Object.keys(feed.platforms).sort(), [
+		"darwin-aarch64",
+		"linux-x86_64",
+		"linux-x86_64-deb",
+		"linux-x86_64-rpm",
+		"windows-x86_64"
+	]);
+	for (const [platform, suffix] of FEED_PLATFORMS) {
+		const entry = feed.platforms[platform];
+		assert.ok(entry.url.endsWith(suffix), `${platform} points at its '*${suffix}' artifact`);
+		const name = entry.url.slice(entry.url.lastIndexOf("/") + 1);
+		assert.equal(
+			entry.url,
+			`https://example.invalid/releases/download/v0.4.1/${name}`,
+			`${platform} url`
+		);
+		// the embedded signature is the one that verifies over that artifact
+		const result = verifyUpdaterSignature(
+			entry.signature,
+			key.pubText,
+			readFileSync(join(dir, name))
+		);
+		assert.equal(result.signatureOk, true, `${platform} signature belongs to ${name}`);
+	}
+});
+
+test("feed generation fails loudly on an unsigned, missing or duplicated artifact", (t) => {
+	const key = syntheticKey();
+	const options = { version: "0.4.1", baseUrl: "https://example.invalid", pubDate: "now" };
+
+	const unsigned = signedArtifacts(t, key);
+	rmSync(join(unsigned, "Brainstory_0.4.1_amd64.deb.sig"));
+	assert.throws(() => buildFeed(unsigned, options), /linux-x86_64-deb: .*has no \.sig/);
+
+	const missing = signedArtifacts(t, key);
+	rmSync(join(missing, "Brainstory_0.4.1_amd64.rpm"));
+	assert.throws(() => buildFeed(missing, options), /linux-x86_64-rpm: expected exactly one/);
+
+	const duplicated = signedArtifacts(t, key);
+	writeFileSync(join(duplicated, "Brainstory_0.4.0_amd64.AppImage"), "stale");
+	assert.throws(() => buildFeed(duplicated, options), /linux-x86_64: expected exactly one/);
+
+	// the CLI writes latest.json only on success
+	const script = join(scriptDir, "updater-feed.mjs");
+	const failed = spawnSync(process.execPath, [script, missing, "0.4.1", options.baseUrl], {
+		encoding: "utf8"
+	});
+	assert.equal(failed.status, 1);
+	assert.equal(existsSync(join(missing, "latest.json")), false);
+	const good = signedArtifacts(t, key);
+	const ok = spawnSync(process.execPath, [script, good, "0.4.1", options.baseUrl], {
+		encoding: "utf8"
+	});
+	assert.equal(ok.status, 0, ok.stderr);
+	const written = JSON.parse(readFileSync(join(good, "latest.json"), "utf8"));
+	assert.equal(written.version, "0.4.1");
+	assert.match(written.pub_date, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+	assert.ok(written.platforms["linux-x86_64-deb"].url.endsWith(".deb"));
 });
 
 // ---------------------------------------------------------------------------

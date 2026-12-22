@@ -222,9 +222,8 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      # the checksum step runs scripts/release-checksums.mjs
-      # from this checkout; no git credentials are needed past the checkout
-      # itself
+      # the verify, feed and checksum steps run scripts/*.mjs from this
+      # checkout; no git credentials are needed past the checkout itself
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -284,45 +283,30 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          for f in artifacts/*.app.tar.gz artifacts/*setup.exe artifacts/*.AppImage; do
+          # .deb and .rpm are signed too: an app installed from one only
+          # accepts its own package type as an update (see
+          # scripts/updater-feed.mjs)
+          for f in artifacts/*.app.tar.gz artifacts/*setup.exe artifacts/*.AppImage artifacts/*.deb artifacts/*.rpm; do
             [ -f "$f" ] || { echo "::error::missing updater artifact: $f"; exit 1; }
             node_modules/.bin/tauri signer sign --app-version "${GITHUB_REF_NAME#v}" "$f"
           done
+
+      # `tauri signer sign` signs with whatever key the secret holds; it
+      # never sees the public key the installed apps trust. Check every
+      # .sig against plugins.updater.pubkey in src-tauri/tauri.conf.json
+      # here, keyless: a swapped secret or pubkey fails this job instead
+      # of publishing an update every client rejects.
+      - name: Verify updater signatures against the app's pubkey
+        shell: bash
+        run: node scripts/verify-updater-signatures.mjs artifacts
 
       - name: Generate updater feed (latest.json)
         shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           BASE="https://github.com/brainstory/desktop-app/releases/download/${GITHUB_REF_NAME}"
-
-          MAC_TAR_NAME="$(basename artifacts/*.app.tar.gz)"
-          MAC_SIG="$(cat "artifacts/${MAC_TAR_NAME}.sig")"
-
-          WIN_EXE_NAME="$(basename artifacts/*setup.exe)"
-          WIN_SIG="$(cat "artifacts/${WIN_EXE_NAME}.sig")"
-
-          LINUX_IMG_NAME="$(basename artifacts/*.AppImage)"
-          LINUX_SIG="$(cat "artifacts/${LINUX_IMG_NAME}.sig")"
-
-          PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-          node -e '
-            const fs = require("fs");
-            const [version, baseUrl, macTar, macSig, winExe, winSig, linuxImg, linuxSig, pubDate] = process.argv.slice(1);
-            const feed = {
-              version,
-              pub_date: pubDate,
-              platforms: {
-                "darwin-aarch64": { signature: macSig, url: `${baseUrl}/${macTar}` },
-                "windows-x86_64": { signature: winSig, url: `${baseUrl}/${winExe}` },
-                "linux-x86_64":   { signature: linuxSig, url: `${baseUrl}/${linuxImg}` },
-              }
-            };
-            fs.writeFileSync("artifacts/latest.json", JSON.stringify(feed, null, 2) + "\n");
-          ' "$VERSION" "$BASE" "$MAC_TAR_NAME" "$MAC_SIG" "$WIN_EXE_NAME" "$WIN_SIG" "$LINUX_IMG_NAME" "$LINUX_SIG" "$PUB_DATE"
-
           echo "--- latest.json ---"
-          cat artifacts/latest.json
+          node scripts/updater-feed.mjs artifacts "$VERSION" "$BASE"
 
       # Draft: a human flips the release live. Until then the updater
       # feed (releases/latest/download/latest.json) still serves the
