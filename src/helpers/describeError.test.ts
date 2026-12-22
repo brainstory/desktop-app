@@ -104,6 +104,30 @@ describe("describeError", () => {
 		expect(describeError("no audio received").kind).toBe("no-audio");
 	});
 
+	it.each([
+		// src-tauri/src/voice.rs MIC_ONLY_SILENCE, per platform
+		[
+			"check that it is not muted and that Brainstory is allowed under System Settings > Privacy & Security > Microphone",
+			"Check that it is not muted and that Brainstory is allowed under System Settings > Privacy & Security > Microphone."
+		],
+		[
+			"check that it is not muted and that desktop apps are allowed under Settings > Privacy & security > Microphone",
+			"Check that it is not muted and that desktop apps are allowed under Settings > Privacy & security > Microphone."
+		],
+		[
+			"check that it is not muted and that the right input device is selected",
+			"Check that it is not muted and that the right input device is selected."
+		]
+	])("keeps the mute and permission hint of a silent microphone: %s", (hint, action) => {
+		expect(
+			describeError(`no audio captured: the microphone delivered only silence - ${hint}`)
+		).toEqual({
+			kind: "no-audio",
+			message: "The microphone delivered only silence.",
+			action
+		});
+	});
+
 	it("falls back to the raw message for anything else", () => {
 		expect(describeError(new Error("disk full"))).toEqual({
 			kind: "unknown",

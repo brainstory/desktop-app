@@ -117,6 +117,18 @@ export function describeError(error: unknown): DescribedError {
 			action: "Allow it in System Settings > Privacy & Security > Speech Recognition, or switch to typing."
 		};
 	}
+	// src-tauri/src/voice.rs MIC_ONLY_SILENCE: ahead of the generic case,
+	// whose prefix it shares. The part after the dash is the backend's
+	// own hint, worded for the platform (mute, microphone permission).
+	const onlySilence = /the microphone delivered only silence(?: - (.+))?/.exec(raw);
+	if (onlySilence) {
+		const hint = onlySilence[1] ?? "check that it is not muted and that Brainstory may use it";
+		return {
+			kind: "no-audio",
+			message: "The microphone delivered only silence.",
+			action: `${hint.charAt(0).toUpperCase()}${hint.slice(1)}.`
+		};
+	}
 	if (raw.includes("no audio captured") || raw.includes("no audio received")) {
 		return {
 			kind: "no-audio",
