@@ -70,15 +70,17 @@ the session is often only a few messages long.
 
 `sampling.json` in the same directory overrides the sampling profiles without a binary
 release: `{"reply": {...}, "summary": {...}}` with any of `temperature`, `top_k`,
-`top_p`, `min_p`, `repeat_penalty`, `repeat_last_n`. Out-of-range or unknown fields are
-ignored (and logged); the file is read once at startup.
+`top_p`, `min_p`, `repeat_penalty`, `repeat_last_n`. The file is read once at startup. A file
+that is not valid JSON is skipped, and every out-of-range or unknown field is ignored; each of
+these is logged as a warning naming the field, and the log says how many values were applied.
 
 The prompts are compiled into the binary. At startup the app also looks for
 `<app data dir>/prompts/<name>.txt` (for example `story_result_system_message.txt`) and, when found,
 uses it instead of the built-in prompt, so a prompt fix can ship without a new release. The app data
 dir is the platform's Tauri app data directory (on macOS `~/Library/Application Support/ai.brainstory.desktop/`).
 
-- Only the six file names above are read; anything else in the folder is ignored.
+- Only the eight prompt file names listed under Guidelines (plus `sampling.json`) are read;
+  anything else in the folder is ignored.
 - A file that is empty, not UTF-8, larger than 256 KB or unreadable is skipped with a warning, and
   the built-in prompt is used.
 - Overrides are read once at launch (restart the app to pick up changes), and every applied
