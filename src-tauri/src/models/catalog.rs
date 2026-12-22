@@ -93,8 +93,8 @@ pub enum SttBackend {
 }
 
 /// Known-good open model builds. The local LLM catalog defaults to Google's
-/// Gemma 4 edge models (QAT quantized, runnable on integrated GPUs / Apple
-/// Silicon) with Qwen3.5 4B and MiniCPM5 as alternatives; STT ships
+/// Gemma 4 edge models (QAT quantized, small enough to run on the CPU;
+/// only the Apple Silicon build has a GPU backend) with Qwen3.5 4B and MiniCPM5 as alternatives; STT ships
 /// whisper.cpp ggml builds and NVIDIA's Parakeet TDT v3 (int8 ONNX).
 pub const LLM_MODELS: [ModelSpec; 4] = [
 	ModelSpec {

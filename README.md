@@ -13,7 +13,10 @@ First launch (or from **Settings → AI Models**), download:
 - **LLM** — Google Gemma 4 E2B (QAT 4-bit GGUF, ~3.3 GB, default), Gemma 4 E4B
   (QAT 4-bit, ~5.2 GB), Qwen3.5 4B (Q4_K_M, ~2.7 GB; run with thinking off),
   or MiniCPM5 2B (~1.6 GB) for lighter machines.
-  Runs via llama.cpp with Metal acceleration on Apple Silicon.
+  Runs via llama.cpp, with Metal acceleration on Apple Silicon. The Windows,
+  Linux and Intel Mac builds have no GPU backend: there the LLM and whisper run
+  on the CPU, whatever graphics card is installed, so prefer a smaller model or
+  an external endpoint if replies are slow.
 - **STT** — NVIDIA Parakeet TDT 0.6B v3 (int8 ONNX, ~670 MB, via ONNX
   Runtime) — more accurate than whisper large-v3-turbo and several times
   faster, detecting English and 24 European languages by itself; or

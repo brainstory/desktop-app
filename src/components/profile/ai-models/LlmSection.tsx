@@ -128,6 +128,10 @@ export function LlmSection({
 			    stay reachable in external mode too, so a downloaded one can
 			    be deleted) */}
 			<h4 className="font-semibold text-stone-700 text-sm">Models on this computer</h4>
+			<p className="text-xs text-stone-500">
+				On an Apple Silicon Mac, models run on the graphics chip. On every other computer
+				they run on the processor, where smaller models answer noticeably faster.
+			</p>
 			<ModelList models={models} {...modelList} />
 			{!usingExternal && (
 				<div className="max-w-xs">
