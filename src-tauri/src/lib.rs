@@ -1,6 +1,7 @@
 pub mod app;
 pub mod apple;
 mod commands;
+pub mod cpu;
 pub mod db;
 pub mod denoise;
 pub mod keys;
@@ -91,8 +92,8 @@ fn announce_quarantine(app: &tauri::App, quarantined: std::path::PathBuf) {
 /// reminders and the startup model load. Split out of [`run`] so
 /// rustfmt covers the body (it silently skips oversized closures).
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-	let data_dir = match app.path().app_data_dir() {
 	secrets::init_service(&app.config().identifier);
+	let data_dir = match app.path().app_data_dir() {
 		Ok(dir) => dir,
 		Err(e) => {
 			// Without the data dir there is nowhere to open (or

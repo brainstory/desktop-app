@@ -109,7 +109,14 @@ Grab the latest build for your OS from the [Releases page](https://github.com/br
 - **Linux** — install the `.deb`, `.rpm`, or run the `.AppImage` (x86_64). All
   three need glibc 2.38 or newer and WebKitGTK 4.1 — Ubuntu 24.04, Debian 13,
   Fedora 40 or later. On older releases (Ubuntu 22.04, Debian 12) the app does
-  not start: the loader reports ``version `GLIBC_2.38' not found``.
+  not start: the loader reports ``version `GLIBC_2.38' not found``. The packages
+  pull in the other libraries they need; the AppImage expects ALSA's `libasound`
+  on the system.
+
+On Windows and Linux the app needs a processor with AVX2 (x86-64-v3: Intel Core since
+2013's Haswell, AMD since 2015's Excavator; many Pentium, Celeron and Atom chips lack
+it). The built-in AI engines are compiled for it, so on older processors Brainstory
+says so and does not start, even if you would only use an external endpoint.
 
 **The builds are not code-signed.** There are no developer accounts for signing
 certificates, so a warning on first launch is expected:
