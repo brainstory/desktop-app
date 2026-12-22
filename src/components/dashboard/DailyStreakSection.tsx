@@ -26,6 +26,8 @@ export default function DailyStreakSection() {
 
 	useEffect(() => {
 		let isMounted = true;
+		// this attempt's first load settled, so a card is on screen
+		let hasCard = false;
 		/** `silent`: a background refresh keeps the current card on screen
 		 * and, if it fails, leaves it as it was. */
 		const load = (silent: boolean) => {
@@ -34,6 +36,7 @@ export default function DailyStreakSection() {
 			getUserDailyStatusApi()
 				.then((resp) => {
 					if (!isCurrent()) return;
+					hasCard = true;
 					setStreakCount(resp.streak);
 					setIntentIdeaId(resp.intentIdeaId ?? undefined);
 					setIsTodayIntentCompleted(resp.isCompleted);
@@ -45,6 +48,7 @@ export default function DailyStreakSection() {
 					if (!isCurrent()) return;
 					console.error("failed to load daily status", err);
 					if (silent) return;
+					hasCard = true;
 					setLoadError(true);
 					setIsLoaded(true);
 				});
@@ -60,6 +64,10 @@ export default function DailyStreakSection() {
 		let lastRefreshAt = 0;
 		const refreshOnReturn = () => {
 			if (document.visibilityState === "hidden") return;
+			// the first load is still running and answers for now; a
+			// silent request replacing it could fail without a word and
+			// leave the skeleton up
+			if (!hasCard) return;
 			const now = Date.now();
 			if (now - lastRefreshAt < RETURN_REFRESH_MIN_GAP_MS) return;
 			lastRefreshAt = now;

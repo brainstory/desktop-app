@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { mockInvoke } from "@src/test/mock-tauri";
 import DailyStreakSection from "./DailyStreakSection";
@@ -157,6 +157,29 @@ describe("DailyStreakSection edge cases", () => {
 		await waitFor(() => expect(console.error).toHaveBeenCalled());
 		expect(screen.getByText("2 days")).toBeInTheDocument();
 		expect(screen.queryByText("Couldn’t load your streak.")).not.toBeInTheDocument();
+		vi.restoreAllMocks();
+	});
+
+	it("coming back to the window during the first load does not hide its failure", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const rejects: ((err: unknown) => void)[] = [];
+		mockInvoke({
+			get_daily_status: () => new Promise((_resolve, reject) => rejects.push(reject))
+		});
+		render(<DailyStreakSection />);
+		await waitFor(() => expect(rejects).toHaveLength(1));
+		fireEvent.focus(window);
+		await act(async () => rejects.forEach((reject) => reject(new Error("db gone"))));
+		expect(await screen.findByRole("button", { name: "Try again" })).toBeInTheDocument();
+
+		// the same during a retry
+		rejects.length = 0;
+		vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+		fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+		await waitFor(() => expect(rejects).toHaveLength(1));
+		fireEvent.focus(window);
+		await act(async () => rejects.forEach((reject) => reject(new Error("db gone"))));
+		expect(await screen.findByRole("button", { name: "Try again" })).toBeInTheDocument();
 		vi.restoreAllMocks();
 	});
 });
