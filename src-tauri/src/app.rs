@@ -398,7 +398,22 @@ fn macos_bundle_root(binary: &std::path::Path) -> Option<std::path::PathBuf> {
 #[tauri::command]
 pub(crate) async fn prepare_for_update(app: AppHandle) -> Result<(), String> {
 	tauri::async_runtime::spawn_blocking(move || {
-		save_window_state(&app);
+		// On the main thread, as in quit_after_page_flush: the plugin
+		// holds its state lock while it asks the main thread for the
+		// window's geometry, and its move/resize handlers take that lock
+		// on the main thread - from here, a window being dragged right
+		// now would deadlock the app.
+		let saved = run_and_wait(
+			|job| app.run_on_main_thread(job),
+			{
+				let app = app.clone();
+				move || save_window_state(&app)
+			},
+			SHUTDOWN_WRITE_WAIT,
+		);
+		if !saved {
+			log::warn!("installing the update without a saved window state");
+		}
 		wait_for_zero(&WRITES_IN_FLIGHT, SHUTDOWN_WRITE_WAIT);
 		if let Some(state) = app.try_state::<AppState>() {
 			// The installer ends the process, possibly in the middle of a
@@ -412,6 +427,22 @@ pub(crate) async fn prepare_for_update(app: AppHandle) -> Result<(), String> {
 	})
 	.await
 	.map_err(|e| format!("update preparation task failed: {e}"))
+}
+
+/// Hand `job` to `dispatch` (which runs it on some other thread) and
+/// wait for it to finish, at most `bound`. True when it did.
+fn run_and_wait<E>(
+	dispatch: impl FnOnce(Box<dyn FnOnce() + Send>) -> Result<(), E>,
+	job: impl FnOnce() + Send + 'static,
+	bound: std::time::Duration,
+) -> bool {
+	let (done, finished) = std::sync::mpsc::channel();
+	let dispatched = dispatch(Box::new(move || {
+		job();
+		// the waiter may have given up already
+		done.send(()).ok();
+	}));
+	dispatched.is_ok() && finished.recv_timeout(bound).is_ok()
 }
 
 pub(crate) fn show_main_window(app: &AppHandle) {
@@ -762,7 +793,8 @@ fn parse_tray_host_reply(success: bool, stdout: &str, stderr: &str) -> Option<bo
 mod tests {
 	use super::{
 		begin_write, classify_navigation, is_fresh_chat, macos_bundle_root, parse_tray_host_reply,
-		quick_capture_blocker, wait_for_zero, Navigation, QuickCaptureBlocked, QuickCaptureBlocker,
+		quick_capture_blocker, run_and_wait, wait_for_zero, Navigation, QuickCaptureBlocked,
+		QuickCaptureBlocker,
 	};
 	use std::path::{Path, PathBuf};
 	use std::sync::atomic::{AtomicUsize, Ordering};
@@ -943,5 +975,40 @@ mod tests {
 			None
 		);
 		assert_eq!(parse_tray_host_reply(true, "", ""), None);
+	}
+
+	#[test]
+	fn a_job_for_another_thread_is_waited_for_but_not_forever() {
+		use std::sync::mpsc;
+		// the "main thread" takes the job and runs it
+		let (queue, jobs) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+		let main = std::thread::spawn(move || {
+			let id = std::thread::current().id();
+			jobs.recv().expect("job")();
+			id
+		});
+		let (ran_on, seen) = mpsc::channel();
+		assert!(run_and_wait(
+			|job| queue.send(job),
+			move || ran_on
+				.send(std::thread::current().id())
+				.expect("test alive"),
+			Duration::from_secs(5),
+		));
+		// it finished before run_and_wait returned, on that thread
+		assert_eq!(seen.try_recv().expect("ran"), main.join().expect("main"));
+
+		// a main thread that never gets to it, and one that is gone
+		let (queue, _never_read) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+		assert!(!run_and_wait(
+			|job| queue.send(job),
+			|| (),
+			Duration::from_millis(20)
+		));
+		assert!(!run_and_wait(
+			|_job| Err("the event loop is gone"),
+			|| (),
+			Duration::from_secs(5)
+		));
 	}
 }
