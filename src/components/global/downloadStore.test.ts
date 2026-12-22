@@ -6,10 +6,12 @@ import {
 	clearDownloadFailure,
 	formatDownloadError,
 	markDownloadStarting,
+	rehydrateDownloads,
+	removeActiveDownload,
 	seedDownloads
 } from "./downloadStore";
 import type { DownloadEvent } from "@src/tauri/generated/DownloadEvent";
-import { captureListen, mockedListen } from "@src/test/mock-tauri";
+import { captureListen, mockedListen, mockInvoke } from "@src/test/mock-tauri";
 
 /** Read the store for a test (which mounts its onMount listener) and
  * hand back an emitter of typed events. */
@@ -126,12 +128,60 @@ describe("the download event feed", () => {
 		expect($downloads.get().failures["m1"]).toEqual({
 			label: "Model 1",
 			message:
-				"The download stalled — no data arrived for a while. Try again; it resumes where it left off."
+				"The download stalled — no data arrived for a while. Try again; it resumes where it left off.",
+			kind: "download"
 		});
 
 		// a retry event wipes the recorded failure
 		emit({ modelId: "m1", kind: "progress", pct: 1, label: "Model 1" });
 		expect($downloads.get().failures["m1"]).toBeUndefined();
+		unsubscribe();
+	});
+
+	it("a model that downloaded but did not load is not a failed download", () => {
+		const { emit, unsubscribe } = subscribeCapturing();
+		emit({ modelId: "m1", kind: "progress", pct: 100, label: "Model 1" });
+		emit({ modelId: "m1", kind: "load-error", message: "not enough memory" });
+		const failure = $downloads.get().failures["m1"];
+		expect(failure).toEqual({
+			label: "Model 1",
+			message: "Downloaded, but turning it on failed: not enough memory",
+			kind: "load"
+		});
+		// nothing that would send the user off to fetch gigabytes again
+		expect(failure?.message).not.toMatch(/download failed/i);
+		expect($downloads.get().active["m1"]).toBeUndefined();
+		unsubscribe();
+	});
+
+	it("resuming a paused download lists the model once, as active", () => {
+		const { emit, unsubscribe } = subscribeCapturing();
+		emit({ modelId: "m1", kind: "paused", pct: 44, label: "Model 1" });
+		markDownloadStarting("m1", "Model 1");
+		expect($downloads.get().paused["m1"]).toBeUndefined();
+		expect($downloads.get().active["m1"]).toEqual({ pct: -1, label: "Model 1" });
+		unsubscribe();
+	});
+
+	it("a resume that never started is a paused download again", () => {
+		const { emit, unsubscribe } = subscribeCapturing();
+		emit({ modelId: "m1", kind: "paused", pct: 44, label: "Model 1" });
+		markDownloadStarting("m1", "Model 1");
+		removeActiveDownload("m1");
+		expect($downloads.get().active["m1"]).toBeUndefined();
+		expect($downloads.get().paused["m1"]).toEqual({ pct: 44, label: "Model 1" });
+
+		// but once the backend reported on the transfer, a dropped seed
+		// restores nothing: the event is the truth
+		markDownloadStarting("m1", "Model 1");
+		emit({ modelId: "m1", kind: "cancelled" });
+		removeActiveDownload("m1");
+		expect($downloads.get()).toEqual(IDLE);
+
+		// a first download that fails to start leaves nothing behind
+		markDownloadStarting("m2", "Model 2");
+		removeActiveDownload("m2");
+		expect($downloads.get()).toEqual(IDLE);
 		unsubscribe();
 	});
 
@@ -232,5 +282,71 @@ describe("the store lifecycle (onMount)", () => {
 		await Promise.resolve();
 		await Promise.resolve();
 		expect(unlisten).toHaveBeenCalled();
+	});
+});
+
+describe("rehydrateDownloads", () => {
+	const model = (id: string, extra: object) => ({
+		id,
+		label: id.toUpperCase(),
+		downloading: false,
+		paused: false,
+		...extra
+	});
+
+	it("restores a paused download on a freshly loaded page", async () => {
+		// a paused transfer sends no further events: only the listing
+		// can tell a new document about it
+		mockInvoke({
+			list_models: () => ({
+				llm: [
+					model("big", { paused: true, progress: 37 }),
+					model("idle", {}),
+					model("running", { downloading: true, progress: 5 })
+				],
+				stt: [model("speech", { paused: true })]
+			})
+		});
+		const { unsubscribe } = subscribeCapturing();
+		await rehydrateDownloads();
+		expect($downloads.get()).toEqual({
+			active: { running: { pct: 5, label: "RUNNING" } },
+			paused: {
+				big: { pct: 37, label: "BIG" },
+				speech: { pct: -1, label: "SPEECH" }
+			},
+			failures: {}
+		});
+		unsubscribe();
+	});
+
+	it("does not bring back a download that ended while the listing was read", async () => {
+		let answer!: (v: unknown) => void;
+		mockInvoke({ list_models: () => new Promise((res) => (answer = res)) });
+		const { emit, unsubscribe } = subscribeCapturing();
+		const rehydrating = rehydrateDownloads();
+		// let the request go out (it waits for the listener first)
+		await vi.waitFor(() => expect(answer).toBeDefined());
+		// cancelled after the backend snapshotted "running"
+		emit({ modelId: "big", kind: "cancelled" });
+		answer({ llm: [model("big", { downloading: true, progress: 50 })], stt: [] });
+		await rehydrating;
+		expect($downloads.get()).toEqual(IDLE);
+		unsubscribe();
+	});
+
+	it("leaves the store alone when the listing cannot be read", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		mockInvoke({
+			list_models: () => {
+				throw "backend busy";
+			}
+		});
+		const { unsubscribe } = subscribeCapturing();
+		await rehydrateDownloads();
+		expect($downloads.get()).toEqual(IDLE);
+		expect(warn).toHaveBeenCalled();
+		warn.mockRestore();
+		unsubscribe();
 	});
 });

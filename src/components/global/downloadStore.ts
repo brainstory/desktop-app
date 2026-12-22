@@ -1,15 +1,18 @@
 import { atom, onMount } from "nanostores";
 import type { DownloadEvent } from "@src/tauri/generated/DownloadEvent";
 import { listenEvent } from "@src/tauri/events";
+import { invokeCommand } from "@src/tauri/invoke";
 
 /**
  * Live download state, shared across pages: the AI models rows, the
  * sidebar progress pill, and the chat's setup notice all read it. The
  * backend's model-download events (which carry the model label) are its
  * only source, so progress survives navigation - the settings page
- * neither has to have started the download nor be open. There is no
- * initial fetch: a page opened mid-download fills itself in on the next
- * progress chunk (events keep arriving during a transfer).
+ * neither has to have started the download nor be open. A freshly
+ * loaded document also asks the backend once which downloads are
+ * running or paused (rehydrateDownloads, called by the sidebar pill): a
+ * running one would fill itself in on the next progress chunk, but a
+ * paused one sends no further events.
  */
 export interface ActiveDownload {
 	/** 0-100; negative when the backend cannot tell the total size */
@@ -25,6 +28,9 @@ export interface DownloadFailure {
 	label: string;
 	/** plain-language description of what went wrong */
 	message: string;
+	/** "load": the file downloaded completely but the model could not be
+	 * turned on - downloading it again would not help */
+	kind: "download" | "load";
 }
 
 export interface DownloadsState {
@@ -92,6 +98,20 @@ export function formatDownloadError(raw: string): string {
 	return `Download failed: ${message}`;
 }
 
+/** What a model that downloaded but did not load reads as: never
+ * "download failed" - the file is complete, fetching it again is the
+ * wrong remedy. */
+export function formatLoadError(raw: string): string {
+	return `Downloaded, but turning it on failed: ${raw.trim()}`;
+}
+
+/** paused entries moved to `active` by an optimistic resume, kept so a
+ * resume that never started can put them back */
+const resumedFromPause = new Map<string, ActiveDownload>();
+/** models an event arrived for since the store mounted: a listing
+ * snapshot requested earlier is staler than the event */
+const sawEvent = new Set<string>();
+
 function applyEvent(event: DownloadEvent): void {
 	const { kind } = event;
 	const modelId = event.modelId;
@@ -99,6 +119,12 @@ function applyEvent(event: DownloadEvent): void {
 	// channel-shaped events (no model id) carry no state for the shared
 	// feed: the global event with the same kind follows immediately
 	if (!modelId) return;
+	if (kind !== "activated") {
+		// the backend has spoken for this model: the optimistic
+		// bookkeeping is over
+		resumedFromPause.delete(modelId);
+		sawEvent.add(modelId);
+	}
 	const state = $downloads.get();
 	const active = { ...state.active };
 	const paused = { ...state.paused };
@@ -140,7 +166,9 @@ function applyEvent(event: DownloadEvent): void {
 					active[modelId]?.label ??
 					paused[modelId]?.label ??
 					modelId,
-				message: formatDownloadError(event.message)
+				// the download itself succeeded: only loading failed
+				message: formatLoadError(event.message),
+				kind: "load"
 			};
 			delete active[modelId];
 			delete paused[modelId];
@@ -154,7 +182,8 @@ function applyEvent(event: DownloadEvent): void {
 					active[modelId]?.label ??
 					paused[modelId]?.label ??
 					modelId,
-				message: formatDownloadError(event.message)
+				message: formatDownloadError(event.message),
+				kind: "download"
 			};
 			delete active[modelId];
 			delete paused[modelId];
@@ -167,14 +196,22 @@ function applyEvent(event: DownloadEvent): void {
 	$downloads.set({ active, paused, failures });
 }
 
-/** Drop a recorded failure, e.g. when its row is retried. */
 /** Optimistically seed an in-flight download so the UI reacts the
  * moment the button is pressed (backend progress events follow only
- * once the transfer starts producing them). */
+ * once the transfer starts producing them). Resuming a paused download
+ * MOVES its entry: left in `paused` as well, the same model would be
+ * listed (and counted) twice until the first progress event. */
 export function markDownloadStarting(modelId: string, label: string): void {
 	const state = $downloads.get();
+	const paused = { ...state.paused };
+	const wasPaused = paused[modelId];
+	if (wasPaused) {
+		resumedFromPause.set(modelId, wasPaused);
+		delete paused[modelId];
+	}
 	$downloads.set({
 		...state,
+		paused,
 		active: {
 			...state.active,
 			[modelId]: { pct: -1, label }
@@ -182,15 +219,23 @@ export function markDownloadStarting(modelId: string, label: string): void {
 	});
 }
 
-/** Drop an optimistic seed (the invoke failed before any event). */
+/** Drop an optimistic seed (the invoke failed before any event). A
+ * resume that never started is a paused download again. */
 export function removeActiveDownload(modelId: string): void {
 	const state = $downloads.get();
 	if (!(modelId in state.active)) return;
 	const active = { ...state.active };
 	delete active[modelId];
-	$downloads.set({ ...state, active });
+	const wasPaused = resumedFromPause.get(modelId);
+	resumedFromPause.delete(modelId);
+	$downloads.set({
+		...state,
+		active,
+		paused: wasPaused ? { ...state.paused, [modelId]: wasPaused } : state.paused
+	});
 }
 
+/** Drop a recorded failure, e.g. when its row is retried. */
 export function clearDownloadFailure(modelId: string): void {
 	const state = $downloads.get();
 	if (!(modelId in state.failures)) return;
@@ -230,6 +275,65 @@ export function seedDownloads(
 	}
 }
 
+/** The part of a models listing the store rehydrates from. */
+interface ListedModel {
+	id: string;
+	label: string;
+	downloading: boolean;
+	paused: boolean;
+	progress?: number;
+}
+
+/**
+ * Seed from a `list_models` answer. `isStale` names models whose
+ * listing entry is older than what the event stream already said (the
+ * backend snapshots its progress map before answering, so a download
+ * that ended or paused in between is still listed as running).
+ */
+export function seedDownloadsFromModels(
+	data: { llm: ListedModel[]; stt: ListedModel[] },
+	isStale: (modelId: string) => boolean = () => false
+): void {
+	const entries: Record<string, ActiveDownload> = {};
+	const pausedEntries: Record<string, ActiveDownload> = {};
+	for (const model of [...data.llm, ...data.stt]) {
+		if (isStale(model.id)) continue;
+		const entry = { pct: model.progress ?? -1, label: model.label };
+		if (model.downloading) {
+			entries[model.id] = entry;
+		} else if (model.paused) {
+			pausedEntries[model.id] = entry;
+		}
+	}
+	seedDownloads(entries, pausedEntries);
+}
+
+/** the feed's listener registration, while the store is mounted */
+let listening: Promise<void> | null = null;
+
+/**
+ * Ask the backend once which downloads are running or paused and seed
+ * the store with them. A full document load (quick capture, deleting an
+ * idea, a reload button) starts the store empty, and a PAUSED download
+ * never sends another event - without this its Resume would be
+ * reachable from the settings page only. Best effort: live events keep
+ * driving the store whatever happens here.
+ */
+export async function rehydrateDownloads(): Promise<void> {
+	try {
+		// after the listener is registered, so an event during the
+		// request is seen (and outranks the listing's snapshot)
+		await listening;
+		sawEvent.clear();
+		const data = await invokeCommand("listModels");
+		// the store was torn down meanwhile, or (tests) nothing answered
+		if (listening === null || !data) return;
+		seedDownloadsFromModels(data, (modelId) => sawEvent.has(modelId));
+	} catch (e) {
+		console.warn("could not read the running downloads", e);
+	}
+}
+
 /**
  * Side-effect subscribers (the models page's refreshes and toasts) hang
  * off the ONE listener this store owns - no component registers its own
@@ -259,7 +363,7 @@ onMount($downloads, () => {
 	if (typeof window === "undefined") return;
 	let stopListening: (() => void) | null = null;
 	let disposed = false;
-	void listenEvent("modelDownload", (payload) => {
+	listening = listenEvent("modelDownload", (payload) => {
 		applyEvent(payload);
 		for (const callback of eventCallbacks) {
 			callback(payload);
@@ -276,6 +380,9 @@ onMount($downloads, () => {
 		disposed = true;
 		stopListening?.();
 		stopListening = null;
+		listening = null;
+		resumedFromPause.clear();
+		sawEvent.clear();
 		$downloads.set(IDLE);
 	};
 });
