@@ -23,6 +23,7 @@ import {
 	finishedFeedback,
 	isContinuation,
 	isOwnIdea,
+	notesSectionIndex,
 	parseHeadingIndex,
 	stripNotesSection
 } from "@helpers/ideas";
@@ -257,19 +258,17 @@ function IdeaResultContentInner() {
 	// structured notes are shown as the editable list below; the rendered
 	// "## Notes" section would duplicate them. Without structured notes
 	// (legacy rows), the section stays so nothing is lost.
-	// The notes section is the LAST "## Notes" heading and everything
-	// after it - the backend's rule, and stripNotesSection's. Cutting
-	// there (instead of filtering by heading) keeps an earlier section
+	// The notes section is found by the text rendered from the notes,
+	// the backend's rule (see notesSectionIndex). Cutting there
+	// (instead of filtering by heading) keeps an earlier section
 	// that happens to be called Notes, keeps every remaining section at
 	// its index (comments and reactions are keyed by it), and drops the
 	// extra sections a "## " line inside a note creates.
 	const allSections = idea.resultJson ?? [];
-	const notesStart =
-		notes.length > 0
-			? allSections.map((section) => (section.heading ?? "").trim()).lastIndexOf("## Notes")
-			: -1;
+	const notesStart = notes.length > 0 ? notesSectionIndex(allSections, notes) : -1;
 	const documentSections = notesStart === -1 ? allSections : allSections.slice(0, notesStart);
-	const summaryMarkdown = notes.length > 0 ? stripNotesSection(idea.summary ?? "") : idea.summary;
+	const summaryMarkdown =
+		notes.length > 0 ? stripNotesSection(idea.summary ?? "", notes) : idea.summary;
 	const notesBlock =
 		!editingDocument && notes.length > 0 && ideaId ? (
 			<IdeaNotes ideaId={ideaId} notes={notes} onChanged={() => reloadIdea()} />

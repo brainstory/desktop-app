@@ -114,6 +114,17 @@ describe("stripNotesSection", () => {
 			"a\n\n## Notes\nmine\n\n## More\nb"
 		);
 	});
+
+	it("is not misled by a note that contains a notes heading itself", () => {
+		const markdown = "# T\n\nbody\n\n## Notes\n\na\n## Notes\nb\n\nc";
+		expect(stripNotesSection(markdown, [{ text: "a\n## Notes\nb" }, { text: "c" }])).toBe(
+			"# T\n\nbody"
+		);
+		// a section not written from these notes: the last heading
+		expect(stripNotesSection(markdown, [{ text: "other" }])).toBe(
+			"# T\n\nbody\n\n## Notes\n\na"
+		);
+	});
 });
 
 describe("parseHeadingIndex", () => {

@@ -632,4 +632,36 @@ describe("IdeaResultContent notes section", () => {
 			await within(plan).findByRole("button", { name: "agree 👍, 1" })
 		).toBeInTheDocument();
 	});
+
+	it("shows a note containing a '## Notes' line only in the notes list", async () => {
+		mockPage({
+			get_idea: () =>
+				rawIdea({
+					result: "# Title\n\n## Notes\nearly\n\n## Notes\n\npasted intro\n## Notes\npasted rest\n\nsecond",
+					result_json: [
+						{ heading: "", body: "" },
+						{ heading: "# Title", body: "" },
+						{ heading: "## Notes", body: "early" },
+						{ heading: "## Notes", body: "pasted intro" },
+						{ heading: "## Notes", body: "pasted rest\n\nsecond" }
+					],
+					notes: [
+						{
+							id: "n1",
+							text: "pasted intro\n## Notes\npasted rest",
+							created_at: "2026-01-02T10:00:00"
+						},
+						{ id: "n2", text: "second", created_at: "2026-01-02T11:00:00" }
+					]
+				}),
+			get_reactions: () => noReactions,
+			get_idea_children: () => ({ ideas: [] })
+		});
+		render(<IdeaResultContent />);
+		expect(await screen.findByText("early")).toBeInTheDocument();
+		// the writeup's own section stays; the note is in the list alone
+		expect(document.getElementById("heading-2")).toBeInTheDocument();
+		expect(document.getElementById("heading-3")).toBeNull();
+		expect(screen.getAllByText(/pasted intro/)).toHaveLength(1);
+	});
 });

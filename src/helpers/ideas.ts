@@ -33,17 +33,35 @@ export function isOwnIdea(idea: Pick<CreatorInfo, "creatorName">): boolean {
 	return !idea.creatorName;
 }
 
+const NOTES_HEADING = "## Notes";
+
+/** The notes section exactly as the backend renders it for `notes`. */
+function renderedNotes(notes: { text: string }[]): string {
+	return `${NOTES_HEADING}\n\n${notes.map((note) => note.text).join("\n\n")}`;
+}
+
 /**
  * Markdown with its trailing "## Notes" section removed. The idea page
- * shows notes as an editable list instead of a rendered section; the
- * last such heading wins, because notes are only ever built at the end
- * of the document (mirrors the backend's strip).
+ * shows notes as an editable list instead of a rendered section. The
+ * section is found by the exact text rendered from `notes`, so a note
+ * that itself contains a "## Notes" line cannot move the cut into the
+ * middle of the notes (mirrors the backend's strip). For a section not
+ * written from `notes`, the last such heading wins, because notes are
+ * only ever built at the end of the document.
  */
-export function stripNotesSection(markdown: string): string {
+export function stripNotesSection(markdown: string, notes: { text: string }[] = []): string {
+	if (notes.length > 0) {
+		const trimmed = markdown.trimEnd();
+		const block = renderedNotes(notes).trimEnd();
+		if (trimmed.endsWith(block)) {
+			const base = trimmed.slice(0, trimmed.length - block.length);
+			if (base === "" || base.endsWith("\n")) return base.trimEnd();
+		}
+	}
 	const lines = markdown.split("\n");
 	let cut = -1;
 	for (let i = 0; i < lines.length; i++) {
-		if (lines[i]!.trim() === "## Notes") {
+		if (lines[i]!.trim() === NOTES_HEADING) {
 			cut = i;
 		}
 	}
@@ -51,6 +69,35 @@ export function stripNotesSection(markdown: string): string {
 		return markdown.trim();
 	}
 	return lines.slice(0, cut).join("\n").trimEnd();
+}
+
+/**
+ * Index of the result section where the notes section starts, or -1:
+ * `stripNotesSection`'s rule for the sectioned document. A heading line
+ * inside a note splits the notes over several sections, so the start is
+ * the "## Notes" section from which everything to the end is the text
+ * rendered from `notes`; otherwise the last one. Whitespace is ignored
+ * in the comparison: the backend trims section bodies.
+ */
+export function notesSectionIndex(
+	sections: { heading?: string | null; body?: string | null }[],
+	notes: { text: string }[]
+): number {
+	const compact = (text: string): string => text.replace(/\s+/g, "");
+	const block = compact(renderedNotes(notes));
+	const starts = sections.flatMap((section, i) =>
+		(section.heading ?? "").trim() === NOTES_HEADING ? [i] : []
+	);
+	const exact = starts.find(
+		(start) =>
+			compact(
+				sections
+					.slice(start)
+					.map((section) => `${section.heading ?? ""}${section.body ?? ""}`)
+					.join("")
+			) === block
+	);
+	return exact ?? starts.at(-1) ?? -1;
 }
 
 /**
