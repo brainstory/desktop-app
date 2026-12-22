@@ -1,15 +1,8 @@
 # Read by cargo when the tauri CLI invokes it (from this root dir).
 # src-tauri/.cargo/config.toml only applies to direct cargo runs in src-tauri.
 
-[target.x86_64-pc-windows-msvc]
-# No /FORCE:MULTIPLE (nor --allow-multiple-definition on Linux) on purpose:
-# a second ggml in the program must fail the link - see
-# src-tauri/.cargo/config.toml.
-# -L stub: whisper-rs-sys 0.15 cross-compile quirk (see
-# src-tauri/windows-xwin-stub/README.md).
-rustflags = [
-    "-L", "native=src-tauri/windows-xwin-stub",
-]
+# No [target] flags tolerating duplicate symbols on purpose: a second ggml in
+# the program must fail the link - see src-tauri/.cargo/config.toml.
 
 # Keep equal to bundle.macOS.minimumSystemVersion in src-tauri/tauri.conf.json.
 [env]

@@ -11,9 +11,8 @@
 # One build, and a failure is a failure. (An earlier version built twice and
 # reported any failure of the first pass as "expected": whisper-rs-sys 0.15
 # emitted a link directive for ggml-blas.lib when the HOST was macOS, and a
-# stub archive was dropped in between the passes. The vendored whisper-rs-sys
-# only links ggml-blas under its unused `openblas` feature, so neither the
-# second pass nor the stub is needed.)
+# stub archive on the link path satisfied it. The vendored whisper-rs-sys
+# links no ggml library at all, so both are gone.)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

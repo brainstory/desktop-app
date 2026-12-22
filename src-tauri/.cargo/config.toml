@@ -18,9 +18,3 @@ MACOSX_DEPLOYMENT_TARGET = { value = "12.0", force = true }
 # link must fail: with the flags it succeeded and the engines aborted at
 # runtime instead. The repo-root .cargo/config.toml mirrors this file for
 # tauri CLI invocations from the repo root.
-[target.x86_64-pc-windows-msvc]
-rustflags = [
-    # local cross-compiles only: satisfies the stray ggml-blas.lib directive
-    # (see windows-xwin-stub/README.md)
-    "-L", "native=windows-xwin-stub",
-]
