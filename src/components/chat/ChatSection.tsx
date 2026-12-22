@@ -15,14 +15,14 @@ import { getIdeaApi } from "@helpers/api/idea";
 import { getQueryParam } from "@helpers/helpers";
 import { QUERY_PARAMS } from "@src/tauri/commands";
 
-import ChatRecorder from "@components/chat/reusable/ChatRecorder";
+import ChatRecorder, { MAX_CONVERSATION_LENGTH } from "@components/chat/reusable/ChatRecorder";
 import FinishedResultSection from "@components/chat/reusable/FinishedResultSection";
 import ChatIdeaMainSection from "@components/chat/ChatIdeaMainSection";
 import ChatFeedbackMainSection from "@components/chat/ChatFeedbackMainSection";
 import ErrorSection from "@components/error/ErrorSection";
 import { ChatErrorBanner } from "@components/chat/ChatErrorBanner";
 import { ModelStatusNotice } from "@components/chat/ModelStatusNotice";
-import { useChatSession } from "@components/chat/useChatSession";
+import { useChatSession, type ChatSessionEvent } from "@components/chat/useChatSession";
 import {
 	useDraftLoader,
 	useIdeaPersistence,
@@ -34,13 +34,36 @@ import LastAnswerActions from "@components/chat/reusable/LastAnswerActions";
 import ChatTopBar from "./reusable/ChatTopBar";
 
 /** Astro's client-router before-preparation event (the subset used
- * here; the full shape lives in astro:transitions/client). Wrapping or
- * calling `loader` performs the prepared swap. */
+ * here; the full shape lives in astro:transitions/client). `loader`
+ * fetches the next page and may be replaced to do something first.
+ * Cancelling the event does NOT hold the navigation: the router then
+ * falls back to a full page load of the destination. */
 interface BeforePreparationEvent extends Event {
-	/** the destination URL */
-	to: string;
-	loader: () => Promise<void> | void;
+	loader: () => Promise<void>;
 }
+
+/** The same-app link a click would follow, or null. Mirrors the client
+ * router's own test (plain left click on a same-origin link that stays
+ * in this window), minus the same-page links that go nowhere. */
+function navigationLinkOf(event: MouseEvent): HTMLAnchorElement | null {
+	if (event.defaultPrevented || event.button !== 0) return null;
+	if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return null;
+	const target = event.composedPath()[0] ?? event.target;
+	const link = target instanceof Element ? target.closest("a") : null;
+	if (!link?.href || link.hasAttribute("download")) return null;
+	if (link.target && link.target !== "_self") return null;
+	const to = new URL(link.href, window.location.href);
+	if (to.origin !== window.location.origin) return null;
+	if (to.pathname === window.location.pathname && to.search === window.location.search) {
+		return null;
+	}
+	return link;
+}
+
+const LEAVE_UNSAVED_MESSAGE =
+	"Your latest changes are not saved yet. Retry saving, or click the link again to leave without them.";
+const LEAVE_GENERATING_MESSAGE =
+	"Your summary is still being written. Wait for it to finish, or click the link again to leave without it.";
 
 interface ChatSectionProps {
 	draftId?: string;
@@ -55,6 +78,9 @@ interface ChatSectionProps {
 	/** ?topic= query value (guide entry) */
 	fromGuideParam?: string | null;
 	conversationEndCallbacks: () => void;
+	/** the session holds something of its own (an answer or an idea):
+	 * the parent must not swap it for another draft from here on */
+	onSessionStarted?: () => void;
 }
 
 export function ChatSection({
@@ -64,13 +90,15 @@ export function ChatSection({
 	chatType = CHAT_TYPE.ORIGINAL,
 	parentIdParam = null,
 	fromGuideParam = null,
-	conversationEndCallbacks
+	conversationEndCallbacks,
+	onSessionStarted
 }: ChatSectionProps) {
 	const [result, setResult] = useState("");
 	const [parentIdea, setParentIdea] = useState<ParentIdea | undefined>();
 	const [showTranscript, setShowTranscript] = useState(false);
-	/** an early wrap-up is creating/saving the session before summarizing */
-	const [isWrappingUp, setIsWrappingUp] = useState(false);
+	/** an early wrap-up asked for the session to be created before
+	 * summarizing (see isWrappingUp below) */
+	const [wrapUpRequested, setWrapUpRequested] = useState(false);
 	/** the early wrap-up waits for the create: one-shot, cleared when the
 	 * create fails (a later unrelated create must not finish the session) */
 	const finishAfterCreateRef = useRef(false);
@@ -80,6 +108,9 @@ export function ChatSection({
 	const [chatError, setChatError] = useState<{
 		message: string;
 		source: ChatErrorSource;
+		/** a save error that "Try again" cannot fix (leaving while the
+		 * summary is still being written) */
+		noRetry?: boolean;
 	} | null>(null);
 	const onSessionError = useCallback(
 		(message: string, source: ChatErrorSource = "ai") => setChatError({ message, source }),
@@ -91,8 +122,19 @@ export function ChatSection({
 		// leaving it stuck on "Wrapping up…" - and must not arm a summary
 		// that fires after some later, unrelated create lands
 		finishAfterCreateRef.current = false;
-		setIsWrappingUp(false);
+		setWrapUpRequested(false);
 	}, []);
+	// An error stays up until the thing it reports is retried or has
+	// recovered (or it is dismissed): a banner saying "not saved yet"
+	// above a "Saved" label, or "the AI couldn't respond" above a fresh
+	// reply, tells the user nothing they can trust.
+	const clearError = useCallback(
+		(source: ChatErrorSource) =>
+			setChatError((current) => (current?.source === source ? null : current)),
+		[]
+	);
+	const onAiRequestStarted = useCallback(() => clearError("ai"), [clearError]);
+	const onSaved = useCallback(() => clearError("save"), [clearError]);
 
 	const aiStatus = useStore($aiStatus);
 	const modelAvailability = llmAvailability(aiStatus);
@@ -113,6 +155,11 @@ export function ChatSection({
 		MIN_CONVERSATION_LENGTH_BEFORE_SAVE[chatType] ??
 		MIN_CONVERSATION_LENGTH_BEFORE_SAVE.DEFAULT;
 
+	/** the idea this chat reacts to has arrived (read by the draft
+	 * loader's callback, which outlives the render it was created in) */
+	const parentLoadedRef = useRef(false);
+	const dispatchRef = useRef<((event: ChatSessionEvent) => void) | null>(null);
+
 	const fetchParentIdea = (parentId: string): void => {
 		getIdeaApi(parentId)
 			.then((res) => {
@@ -128,6 +175,11 @@ export function ChatSection({
 					summary: res.summary,
 					creatorName: res.creatorName
 				});
+				parentLoadedRef.current = true;
+				// a restored draft that still owes the user a reply was
+				// waiting for this document (same batch as the state above,
+				// so the request is built with the idea in it)
+				dispatchRef.current?.({ type: "parentReady" });
 			})
 			.catch((err) => {
 				console.error("Parent Idea not found with ID", parentId, err);
@@ -142,6 +194,7 @@ export function ChatSection({
 		dailyLogId,
 		minLength: minConversationLenForCreateAndEnd,
 		onError: onSaveError,
+		onSaved,
 		onFatalError: setFatalError,
 		onParentIdea: fetchParentIdea
 	});
@@ -152,12 +205,19 @@ export function ChatSection({
 		ideaId: persistence.ideaId,
 		fromGuideParam,
 		onError: onSessionError,
+		onAiRequestStarted,
 		conversationEndCallbacks,
-		setSaveState: persistence.setSaveState,
 		saveResult: persistence.saveResult,
 		setResult
 	});
 	const { dispatch } = session;
+	useEffect(() => {
+		dispatchRef.current = dispatch;
+	}, [dispatch]);
+
+	// feedback and continuation chats react to another idea: nothing can
+	// be asked of the model before it is loaded
+	const needsParent = chatType === CHAT_TYPE.CONTINUATION || chatType === CHAT_TYPE.FEEDBACK;
 
 	const draftStatus = useDraftLoader(persistence.ideaId, parentIdParam, {
 		conversationLengthRef: persistence.conversationLengthRef,
@@ -166,7 +226,16 @@ export function ChatSection({
 		setIdeaId: persistence.setIdeaId,
 		setCurrConversation,
 		markPersisted: persistence.markPersisted,
-		onDraftRestored: (lastRole) => dispatch({ type: "draftRestored", lastRole }),
+		// The draft arrives before its parent idea (the loader only
+		// learns the parent's id from the draft). A draft ending on the
+		// user's turn would otherwise ask the coach at once - without the
+		// document the whole chat is about.
+		onDraftRestored: (lastRole) =>
+			dispatch({
+				type: "draftRestored",
+				lastRole,
+				holdReply: needsParent && !parentLoadedRef.current
+			}),
 		onParentIdea: fetchParentIdea,
 		onFatalError: setFatalError
 	});
@@ -176,6 +245,21 @@ export function ChatSection({
 	// the memo comments in the hooks)
 	const { ideaId: sessionIdeaId, hasUnsavedChanges, whenIdle, requestCreate } = persistence;
 	const { handleGetResult } = session;
+
+	/** an early wrap-up is creating/saving the session before
+	 * summarizing. Over as soon as the idea exists: the summary request
+	 * takes it from there (conversationState), and a summary that then
+	 * fails or is cancelled must not leave the button on "Wrapping up…". */
+	const isWrappingUp = wrapUpRequested && !sessionIdeaId;
+
+	const sessionStarted = Boolean(sessionIdeaId) || currConversation.length > 1;
+	const onSessionStartedRef = useRef(onSessionStarted);
+	useEffect(() => {
+		onSessionStartedRef.current = onSessionStarted;
+	});
+	useEffect(() => {
+		if (sessionStarted) onSessionStartedRef.current?.();
+	}, [sessionStarted]);
 
 	// Cmd/Ctrl+Enter ends the session once there is something to end
 	// with (the same condition that shows a finish button)
@@ -187,52 +271,93 @@ export function ChatSection({
 		!result &&
 		hasSomethingToFinish;
 
-	/** a link whose navigation was held back by a failed save: clicking
-	 * it again leaves without the unsaved changes */
+	/** a link whose navigation was held back (a save that can't land, a
+	 * summary still being written): clicking it again leaves anyway */
 	const leaveAnywayHrefRef = useRef<string | null>(null);
-
-	// Client-side navigation (Astro's router) unloads this page's state:
-	// a pending autosave would be dropped (the pagehide flush is
-	// fire-and-forget). Hold any same-app navigation while anything is
-	// unsaved, wait for the writes to land, then run the router's own
-	// loader. When the save can't land, say so and let a second attempt
-	// leave anyway.
+	/** the held click is being replayed now that the saves landed */
+	const replayingClickRef = useRef(false);
+	const summaryInFlight = session.conversationState === CONVERSATION_STATE.FinishWithResult;
+	const summaryInFlightRef = useRef(summaryInFlight);
 	useEffect(() => {
-		const onBeforePreparation = (event: Event) => {
-			const routerEvent = event as BeforePreparationEvent;
-			if (!hasUnsavedChanges()) return;
-			if (leaveAnywayHrefRef.current === routerEvent.to) {
+		summaryInFlightRef.current = summaryInFlight;
+	}, [summaryInFlight]);
+
+	// Leaving through an in-app link unloads this page's state: a pending
+	// autosave would be dropped (the pagehide flush is fire-and-forget),
+	// an unsaved summary lost, a running summary cancelled. The click is
+	// held BEFORE the client router sees it (capture phase; the router
+	// skips a prevented click) - cancelling the router's own
+	// before-preparation event cannot hold anything, it turns the
+	// navigation into a full page load. Once the writes have landed the
+	// click is replayed; when they can't, say so and let a second click
+	// on the same link leave anyway.
+	useEffect(() => {
+		const onClick = (event: MouseEvent): void => {
+			if (replayingClickRef.current) return;
+			const link = navigationLinkOf(event);
+			if (!link) return;
+			const generating = summaryInFlightRef.current;
+			if (!generating && !hasUnsavedChanges()) return;
+			if (leaveAnywayHrefRef.current === link.href) {
 				leaveAnywayHrefRef.current = null;
 				return;
 			}
-			// take the navigation out of the router's hands; either run it
-			// once the saves land, or explain and stay
 			event.preventDefault();
-			void (async () => {
-				try {
-					await whenIdle();
-				} catch {
-					leaveAnywayHrefRef.current = routerEvent.to;
-					setChatError({
-						message:
-							"Your latest changes are not saved yet. Retry saving, or click the link again to leave without them.",
-						source: "save"
-					});
-					return;
+			if (generating) {
+				leaveAnywayHrefRef.current = link.href;
+				setChatError({ message: LEAVE_GENERATING_MESSAGE, source: "save", noRetry: true });
+				return;
+			}
+			whenIdle().then(
+				() => {
+					if (!link.isConnected) {
+						window.location.assign(link.href);
+						return;
+					}
+					replayingClickRef.current = true;
+					try {
+						link.click();
+					} finally {
+						replayingClickRef.current = false;
+					}
+				},
+				() => {
+					leaveAnywayHrefRef.current = link.href;
+					setChatError({ message: LEAVE_UNSAVED_MESSAGE, source: "save" });
 				}
-				await routerEvent.loader();
-			})();
+			);
 		};
-		document.addEventListener("astro:before-preparation", onBeforePreparation);
-		return () => document.removeEventListener("astro:before-preparation", onBeforePreparation);
+		document.addEventListener("click", onClick, true);
+		return () => document.removeEventListener("click", onClick, true);
 		// the two members the interceptor reads, not the whole object: a
 		// broader key would re-register this listener on every streamed
 		// token (saveState changes while a reply streams)
 	}, [hasUnsavedChanges, whenIdle]);
 
+	// Router navigations that are not link clicks (Back/Forward,
+	// navigate(), a "leave anyway" click): give the pending writes the
+	// time it takes to fetch the next page. The router's loader is
+	// wrapped, never cancelled (see above); a save that cannot land does
+	// not block these - the unmount flush is its last attempt.
+	useEffect(() => {
+		const onBeforePreparation = (event: Event): void => {
+			if (!hasUnsavedChanges()) return;
+			const routerEvent = event as BeforePreparationEvent;
+			const load = routerEvent.loader;
+			routerEvent.loader = async () => {
+				await whenIdle().catch(() => {});
+				await load();
+			};
+		};
+		document.addEventListener("astro:before-preparation", onBeforePreparation);
+		return () => document.removeEventListener("astro:before-preparation", onBeforePreparation);
+	}, [hasUnsavedChanges, whenIdle]);
+
 	// after the draft loader: its status decides whether input waits
 	const restoringDraft = draftStatus === "loading";
-	const loadingContinuation = chatType === CHAT_TYPE.CONTINUATION && !parentIdea;
+	// (was continuation-only: a feedback chat let the user record or send
+	// before the idea had loaded, and the coach answered without it)
+	const loadingContinuation = needsParent && !parentIdea;
 	const micBlockedReason = loadingContinuation
 		? "Loading the original idea…"
 		: dailyStatusLoading
@@ -270,7 +395,7 @@ export function ChatSection({
 			return;
 		}
 		finishAfterCreateRef.current = true;
-		setIsWrappingUp(true);
+		setWrapUpRequested(true);
 		requestCreate();
 	}, [sessionIdeaId, handleGetResult, requestCreate, hasSomethingToFinish]);
 
@@ -279,8 +404,12 @@ export function ChatSection({
 	// guard the shortcut started a summary underneath a streaming coach
 	// reply or a running transcription, and a second press started a
 	// second summary.
+	// Nor while the mic is recording: the answer being spoken is not in
+	// the conversation yet, and the summary view unmounts the recorder,
+	// which discards the audio.
+	const finishBlocked = session.isRecording;
 	const finishShortcutLive =
-		canFinish && !isWrappingUp && canFinishFrom(session.conversationState);
+		canFinish && !isWrappingUp && !finishBlocked && canFinishFrom(session.conversationState);
 	useEffect(() => {
 		if (!finishShortcutLive) return;
 		const onKeyDown = (event: KeyboardEvent): void => {
@@ -302,22 +431,47 @@ export function ChatSection({
 		handleGetResult();
 	}, [persistence.ideaId, handleGetResult]);
 
+	/** the banner's "Try again" for a save error: the summary's own save
+	 * when that is what failed, the transcript autosave otherwise */
+	const retrySave = (): void => {
+		setChatError(null);
+		if (session.resultSaveError !== null) {
+			session.retrySaveResult();
+		} else {
+			persistence.retryAutosave();
+		}
+	};
+
 	if (result) {
 		return (
-			<FinishedResultSection
-				ideaId={persistence.ideaId}
-				result={result}
-				readyForFinish={session.readyToSave}
-				isComplete={session.resultComplete}
-				saveError={session.resultSaveError}
-				onRetrySave={session.retrySaveResult}
-				droppedTurns={session.resultTruncated ? session.resultDroppedTurns : 0}
-				generationStopped={session.resultStoppedEarly}
-				onRetryGeneration={session.handleGetResult}
-				onKeepDraft={() => session.keepPartialResult(result)}
-				statusText={session.resultStatus}
-				cardsMissing={session.resultCardsMissing}
-			/>
+			<>
+				{/* only what concerns leaving this view (a held navigation):
+				 * generation and save failures have their own panel below */}
+				{chatError?.source === "save" && (
+					<ChatErrorBanner
+						aiError={chatError.message}
+						source="save"
+						onDismiss={() => setChatError(null)}
+						onRetry={chatError.noRetry ? undefined : retrySave}
+					/>
+				)}
+				<FinishedResultSection
+					ideaId={persistence.ideaId}
+					result={result}
+					readyForFinish={session.readyToSave}
+					isComplete={session.resultComplete}
+					saveError={session.resultSaveError}
+					onRetrySave={session.retrySaveResult}
+					droppedTurns={session.resultTruncated ? session.resultDroppedTurns : 0}
+					generationStopped={session.resultStoppedEarly}
+					stopReason={session.resultStopReason}
+					onRetryGeneration={session.handleGetResult}
+					onKeepDraft={() => session.keepPartialResult(result)}
+					statusText={session.resultStatus}
+					cardsMissing={session.resultCardsMissing}
+					ideaCapped={session.resultIdeaCapped}
+				/>
+			</>
 		);
 	} else if (fatalError === "draft-not-found") {
 		return (
@@ -341,21 +495,42 @@ export function ChatSection({
 			/>
 		);
 	} else {
+		const lastAssistantContent = findMostRecentAssistantContent(currConversation);
 		const aiMessageContent = session.isUserResendRequired
 			? session.inappropriateUserTranscript
-			: (session.streamingReply ?? findMostRecentAssistantContent(currConversation));
+			: (session.streamingReply ?? lastAssistantContent);
+		const modelLoading = modelAvailability === "loading";
+		// whatever locks Send locks the other ways of asking the coach
+		// too: they would only fail (and "ask a different question"
+		// leaves its marker in the transcript each time it does)
+		const coachUnavailable =
+			Boolean(sendBlockedReason) ||
+			modelLoading ||
+			currConversation.length > MAX_CONVERSATION_LENGTH;
 		const enableSkip =
-			currConversation.length > 1 && session.conversationState === CONVERSATION_STATE.Idle;
-		// canReviseLastAnswer guarantees the answer sits right before the
-		// final assistant reply
+			currConversation.length > 1 &&
+			session.conversationState === CONVERSATION_STATE.Idle &&
+			!session.isRecording &&
+			!coachUnavailable;
+		// the answer sits right before the final assistant reply, or - when
+		// the coach never answered it - at the very end
+		const lastAnswerUnanswered = currConversation.at(-1)?.role === "user";
 		const lastUserContent = session.canReviseLastAnswer
-			? currConversation[currConversation.length - 2]!.content
+			? currConversation[currConversation.length - (lastAnswerUnanswered ? 1 : 2)]!.content
 			: null;
-		const feedbackParent = chatType === CHAT_TYPE.FEEDBACK ? parentIdea : undefined;
+		// the coach's request for the last message failed or was cancelled:
+		// offer to send it again (a dictated answer or an edited one is in
+		// no composer to resend from)
+		const retryCoach =
+			session.hasUnansweredUserTurn && !coachUnavailable
+				? session.retryCoachResponse
+				: undefined;
+		const isFeedback = chatType === CHAT_TYPE.FEEDBACK;
+		const feedbackParent = isFeedback ? parentIdea : undefined;
 		const mainSectionChildren = [
 			<AssistantResponseText
 				key="assistant-response"
-				styleSetting={feedbackParent && "feedback"}
+				styleSetting={isFeedback && "feedback"}
 				content={aiMessageContent}
 				enableSkip={enableSkip}
 				handleSkipQuestion={session.askADifferentQuestion}
@@ -367,21 +542,32 @@ export function ChatSection({
 					lastAnswer={lastUserContent}
 					onEdit={(text) => void session.editLastUserMessage(text)}
 					onRemove={session.removeLastUserTurn}
+					onResend={lastAnswerUnanswered ? retryCoach : undefined}
 				/>
 			) : null,
-			<ChatRecorder
-				key="chat-recorder"
-				isCompressed={Boolean(feedbackParent)}
-				conversationState={session.conversationState}
-				dispatch={dispatch}
-				currConversation={currConversation}
-				setCurrConversation={setCurrConversation}
-				setSaveState={persistence.setSaveState}
-				handleGetResponse={session.handleGetResponse}
-				modelLoading={modelAvailability === "loading"}
-				micBlockedReason={micBlockedReason}
-				sendBlockedReason={sendBlockedReason}
-			/>
+			// Not mounted before the idea this chat reacts to has loaded:
+			// nothing may be recorded or sent without it, and a recorder
+			// that mounts with its mic blocked settles into typing mode
+			// for the rest of the session.
+			loadingContinuation ? (
+				<p key="chat-recorder" role="status" className="text-sm text-stone-500 text-center">
+					Loading the original idea…
+				</p>
+			) : (
+				<ChatRecorder
+					key="chat-recorder"
+					isCompressed={isFeedback}
+					conversationState={session.conversationState}
+					dispatch={dispatch}
+					currConversation={currConversation}
+					setCurrConversation={setCurrConversation}
+					handleGetResponse={session.handleGetResponse}
+					modelLoading={modelLoading}
+					micBlockedReason={micBlockedReason}
+					sendBlockedReason={sendBlockedReason}
+					resultStatus={session.resultStatus}
+				/>
+			)
 		];
 
 		return (
@@ -397,10 +583,25 @@ export function ChatSection({
 						source={chatError.source}
 						onDismiss={() => setChatError(null)}
 						onRetry={
-							chatError.source === "save" ? persistence.retryAutosave : undefined
+							chatError.source === "save"
+								? chatError.noRetry
+									? undefined
+									: retrySave
+								: retryCoach
 						}
 					/>
 				)}
+				{/* The coach's reply is a plain paragraph: without this a
+				 * screen reader hears "sending message..." and then nothing.
+				 * Fed from the conversation, so it speaks once per finished
+				 * reply and never per streamed token. */}
+				<p role="status" className="sr-only">
+					{currConversation.length > 1 &&
+					session.conversationState === CONVERSATION_STATE.Idle &&
+					currConversation.at(-1)?.role === "assistant"
+						? `The coach replied: ${lastAssistantContent ?? ""}`
+						: ""}
+				</p>
 				<ModelStatusNotice
 					availability={modelAvailability}
 					error={aiStatus.llm.error}
@@ -418,7 +619,7 @@ export function ChatSection({
 					leftButtonHref="/get-started"
 					saveState={persistence.saveState}
 				/>
-				{feedbackParent ? (
+				{isFeedback ? (
 					<ChatFeedbackMainSection
 						showTranscript={showTranscript}
 						setShowTranscript={setShowTranscript}
@@ -428,6 +629,7 @@ export function ChatSection({
 						handleGetResult={finishSession}
 						handleEarlyFinish={finishSession}
 						isWrappingUp={isWrappingUp}
+						finishDisabled={finishBlocked}
 						minConversationLenForEnd={minConversationLenForCreateAndEnd}
 						canFinish={hasSomethingToFinish}
 					>
@@ -442,6 +644,7 @@ export function ChatSection({
 						handleGetResult={finishSession}
 						handleEarlyFinish={finishSession}
 						isWrappingUp={isWrappingUp}
+						finishDisabled={finishBlocked}
 						minConversationLenForEnd={minConversationLenForCreateAndEnd}
 						canFinish={hasSomethingToFinish}
 					>

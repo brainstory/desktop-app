@@ -18,7 +18,8 @@ export function ChatErrorBanner({
 	aiError: string;
 	source?: ChatErrorSource;
 	onDismiss: () => void;
-	/** retry the failed save (save errors only) */
+	/** retry what failed: the save, or the coach's reply to the last
+	 * message */
 	onRetry?: () => void;
 }) {
 	const described = describeError(aiError);
@@ -32,7 +33,7 @@ export function ChatErrorBanner({
 				{described.action && <> {described.action}</>}
 			</span>
 			<span className="flex gap-2 shrink-0">
-				{source === "save" && onRetry && (
+				{onRetry && (
 					<button className="underline font-semibold whitespace-nowrap" onClick={onRetry}>
 						Try again
 					</button>

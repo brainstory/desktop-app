@@ -7,6 +7,8 @@ interface EarlyFinishButtonProps {
 	handleEarlyFinish: () => void;
 	/** the session is being created/saved for the wrap-up */
 	isWrappingUp: boolean;
+	/** locked for a reason outside the conversation state */
+	disabled?: boolean;
 	classes?: string;
 }
 
@@ -19,6 +21,7 @@ export default function EarlyFinishButton({
 	conversationState,
 	handleEarlyFinish,
 	isWrappingUp,
+	disabled = false,
 	classes = ""
 }: EarlyFinishButtonProps) {
 	const canFinish = canFinishFrom(conversationState);
@@ -29,7 +32,7 @@ export default function EarlyFinishButton({
 			</p>
 			<Button
 				variant="bordered"
-				disabled={!canFinish || isWrappingUp}
+				disabled={!canFinish || isWrappingUp || disabled}
 				onClick={handleEarlyFinish}
 			>
 				{isWrappingUp ? "Wrapping up…" : "That’s enough — summarize"}

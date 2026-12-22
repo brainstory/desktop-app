@@ -15,6 +15,9 @@ interface ChatIdeaMainSectionProps {
 	handleEarlyFinish: () => void;
 	/** the early wrap-up is creating/saving the session */
 	isWrappingUp: boolean;
+	/** the finish buttons are shown but locked (an answer is being
+	 * recorded) */
+	finishDisabled?: boolean;
 	minConversationLenForEnd: number;
 	/** false hides both finish buttons (no answer worth saving yet) */
 	canFinish?: boolean;
@@ -28,6 +31,7 @@ export default function ChatIdeaMainSection({
 	handleGetResult,
 	handleEarlyFinish,
 	isWrappingUp,
+	finishDisabled = false,
 	minConversationLenForEnd,
 	canFinish = true,
 	children
@@ -49,6 +53,7 @@ export default function ChatIdeaMainSection({
 					<EndChatButton
 						conversationState={conversationState}
 						handleGetResult={handleGetResult}
+						disabled={finishDisabled}
 						classes="m-6 mt-0 flex flex-col items-center sm:items-end sm:text-sm"
 					/>
 				) : currConversation.length > 1 ? (
@@ -56,6 +61,7 @@ export default function ChatIdeaMainSection({
 						conversationState={conversationState}
 						handleEarlyFinish={handleEarlyFinish}
 						isWrappingUp={isWrappingUp}
+						disabled={finishDisabled}
 						classes="m-6 mt-0 flex flex-col items-center sm:items-end sm:text-sm"
 					/>
 				) : null}

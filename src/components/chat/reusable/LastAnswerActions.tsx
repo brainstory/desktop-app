@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import Button from "@ds/Button";
-import { useConfirmClick } from "@src/hooks/useTimeout";
+import { CONFIRM_RESET_MS, useConfirmClick } from "@src/hooks/useTimeout";
 
 interface LastAnswerActionsProps {
 	/** the user's most recent answer */
@@ -9,6 +9,9 @@ interface LastAnswerActionsProps {
 	onEdit: (newText: string) => void;
 	/** undo the answer (and the reply based on it) */
 	onRemove: () => void;
+	/** given when the coach never answered this message (the request
+	 * failed or was cancelled): send it again as it is */
+	onResend?: () => void;
 }
 
 /**
@@ -20,7 +23,8 @@ interface LastAnswerActionsProps {
 export default function LastAnswerActions({
 	lastAnswer,
 	onEdit,
-	onRemove
+	onRemove,
+	onResend
 }: LastAnswerActionsProps) {
 	const [isEditing, setIsEditing] = useState(false);
 	const [draft, setDraft] = useState(lastAnswer);
@@ -86,9 +90,21 @@ export default function LastAnswerActions({
 			) : (
 				<div className="flex items-start gap-3">
 					<p className="flex-1 min-w-0 line-clamp-2">
-						<span className="font-medium text-stone-600">Your last answer:</span>{" "}
+						<span className="font-medium text-stone-600">
+							{onResend
+								? "Your last answer (not answered yet):"
+								: "Your last answer:"}
+						</span>{" "}
 						<span className="italic">&ldquo;{lastAnswer}&rdquo;</span>
 					</p>
+					{onResend && (
+						<button
+							className="underline hover:no-underline whitespace-nowrap font-semibold"
+							onClick={onResend}
+						>
+							Send again
+						</button>
+					)}
 					<button
 						className="underline hover:no-underline whitespace-nowrap"
 						onClick={startEditing}
@@ -105,11 +121,14 @@ export default function LastAnswerActions({
 					</button>
 				</div>
 			)}
-			{isConfirming && (
-				<span role="status" className="sr-only">
-					{`Click again to remove the answer, resets in ${secondsLeft ?? 0} seconds`}
-				</span>
-			)}
+			{/* always mounted (a live region inserted together with its
+			 * text is not reliably announced) and constant while armed:
+			 * one announcement per arming, not one per countdown tick */}
+			<span role="status" className="sr-only">
+				{isConfirming
+					? `Click again to remove the answer, resets in ${CONFIRM_RESET_MS / 1000} seconds`
+					: ""}
+			</span>
 		</div>
 	);
 }

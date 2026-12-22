@@ -24,7 +24,6 @@ function renderSession(initial: ChatMessage[], overrides: Partial<ChatSessionOpt
 		ideaId: "idea-1",
 		onError: vi.fn(),
 		conversationEndCallbacks: () => {},
-		setSaveState: () => {},
 		saveResult: vi.fn(async () => {}),
 		setResult: vi.fn(),
 		...overrides
@@ -166,6 +165,60 @@ describe("useChatSession", () => {
 			expect(callsTo("generate_streaming_response")).toHaveLength(1);
 			expect(outcome).toBe("cancelled");
 			expect(opts.onError).not.toHaveBeenCalled();
+		});
+	});
+
+	describe("leaving the chat mid-generation", () => {
+		it("cancels a coach reply nobody will see", async () => {
+			let finish!: (v: unknown) => void;
+			mockInvoke({
+				generate_streaming_response: () => new Promise((res) => (finish = res)),
+				cancel_generation: () => null
+			});
+			const { result, unmount } = renderSession([q1, a1]);
+			let pending!: Promise<unknown>;
+			act(() => {
+				pending = result.current.handleGetResponse();
+			});
+			expect(callsTo("cancel_generation")).toHaveLength(0);
+			unmount();
+			expect(callsTo("cancel_generation")).toHaveLength(1);
+			finish({ response: "late" });
+			await pending;
+		});
+
+		it("cancels a running summary and never saves it afterwards", async () => {
+			let finish!: (v: unknown) => void;
+			mockInvoke({
+				generate_streaming_response: () => new Promise((res) => (finish = res)),
+				cancel_generation: () => null
+			});
+			const saveResult = vi.fn(async () => {});
+			const { result, unmount } = renderSession([q1, a1], { saveResult });
+			act(() => result.current.handleGetResult());
+			unmount();
+			expect(callsTo("cancel_generation")).toHaveLength(1);
+			// a cancel during the comment-card pass still resolves: the
+			// late result must not overwrite a draft reopened since
+			await act(async () => {
+				finish({ response: "# late summary", structured_result: null });
+				await Promise.resolve();
+				await Promise.resolve();
+			});
+			expect(saveResult).not.toHaveBeenCalled();
+		});
+
+		it("leaves the backend alone when nothing is generating", async () => {
+			mockInvoke({
+				generate_streaming_response: () => ({ response: "q2" }),
+				cancel_generation: () => null
+			});
+			const { result, unmount } = renderSession([q1, a1]);
+			await act(async () => {
+				await result.current.handleGetResponse();
+			});
+			unmount();
+			expect(callsTo("cancel_generation")).toHaveLength(0);
 		});
 	});
 
@@ -356,6 +409,149 @@ describe("useChatSession", () => {
 		});
 	});
 
+	describe("retrying a summary that stopped early", () => {
+		/** one deferred stream per generate call */
+		function deferredStreams() {
+			const rejects: ((e: unknown) => void)[] = [];
+			mockInvoke({
+				generate_streaming_response: () =>
+					new Promise((_res, rej) => {
+						rejects.push(rej);
+					})
+			});
+			return rejects;
+		}
+		const channelOf = (call: number) =>
+			(
+				callsTo("generate_streaming_response")[call]![1] as {
+					onEvent: { onmessage: (event: unknown) => void };
+				}
+			).onEvent;
+
+		async function stopEarly(
+			result: { current: ReturnType<typeof useChatSession> },
+			rejects: ((e: unknown) => void)[]
+		) {
+			act(() => result.current.handleGetResult());
+			act(() => channelOf(0).onmessage({ type: "chunk", content: "# 80 percent" }));
+			await act(async () => {
+				rejects[0]!("endpoint did not return an SSE stream");
+				await Promise.resolve();
+			});
+		}
+
+		it("says why the summary stopped", async () => {
+			const rejects = deferredStreams();
+			const { result } = renderSession([q1, a1]);
+			await stopEarly(result, rejects);
+			expect(result.current.resultStoppedEarly).toBe(true);
+			expect(result.current.resultStopReason).toMatch(/SSE stream|endpoint/i);
+		});
+
+		it("brings the earlier draft back when the retry is cancelled", async () => {
+			const rejects = deferredStreams();
+			const { result, opts } = renderSession([q1, a1]);
+			await stopEarly(result, rejects);
+
+			// retry: the new stream overwrites the text on screen...
+			act(() => result.current.handleGetResult());
+			expect(result.current.resultStoppedEarly).toBe(false);
+			act(() => channelOf(1).onmessage({ type: "chunk", content: "# again" }));
+			expect(opts.setResult).toHaveBeenLastCalledWith("# again");
+			// ...and cancelling it must not lose the draft the user came for
+			await act(async () => {
+				rejects[1]!("generation cancelled");
+				await Promise.resolve();
+			});
+			expect(opts.setResult).toHaveBeenLastCalledWith("# 80 percent");
+			expect(result.current.resultStoppedEarly).toBe(true);
+			expect(result.current.conversationState).toBe(CONVERSATION_STATE.Idle);
+		});
+
+		it("keeps the earlier draft when the retry fails before writing anything", async () => {
+			const rejects = deferredStreams();
+			const { result, opts } = renderSession([q1, a1]);
+			await stopEarly(result, rejects);
+			act(() => result.current.handleGetResult());
+			await act(async () => {
+				rejects[1]!("out of memory");
+				await Promise.resolve();
+			});
+			expect(opts.setResult).toHaveBeenLastCalledWith("# 80 percent");
+			expect(result.current.resultStoppedEarly).toBe(true);
+		});
+	});
+
+	describe("a message the coach never answered", () => {
+		it("can be sent again, edited or removed after the request failed", async () => {
+			vi.useFakeTimers();
+			let fail = true;
+			mockInvoke({
+				generate_streaming_response: () => {
+					if (fail) throw "endpoint down";
+					return { response: "q2" };
+				}
+			});
+			const { result } = renderSession([q1, a1]);
+			await act(async () => {
+				void result.current.handleGetResponse();
+				await vi.advanceTimersByTimeAsync(2000);
+			});
+			expect(result.current.conversation).toEqual([q1, a1]);
+			expect(result.current.hasUnansweredUserTurn).toBe(true);
+			// a dictated answer is in no composer: Edit / Remove must
+			// still be reachable
+			expect(result.current.canReviseLastAnswer).toBe(true);
+
+			fail = false;
+			await act(async () => {
+				result.current.retryCoachResponse();
+				await vi.advanceTimersByTimeAsync(0);
+			});
+			expect(result.current.conversation).toEqual([
+				q1,
+				a1,
+				{ role: "assistant", content: "q2" }
+			]);
+			expect(result.current.hasUnansweredUserTurn).toBe(false);
+		});
+
+		it("re-asks for a different question without stacking the marker", async () => {
+			vi.useFakeTimers();
+			mockInvoke({
+				generate_streaming_response: () => {
+					throw "endpoint down";
+				}
+			});
+			const { result } = renderSession([q1, a1, { role: "assistant", content: "q2" }]);
+			act(() => result.current.dispatch({ type: "draftRestored", lastRole: "assistant" }));
+			for (let attempt = 0; attempt < 3; attempt++) {
+				act(() => result.current.askADifferentQuestion());
+				await act(async () => {
+					void result.current.handleGetResponse();
+					await vi.advanceTimersByTimeAsync(2000);
+				});
+			}
+			expect(
+				result.current.conversation.filter((m) => m.content === ASK_A_DIFFERENT_QUESTION)
+			).toHaveLength(1);
+		});
+	});
+
+	describe("a chat about another idea", () => {
+		it("does not ask the coach for feedback before the idea has loaded", async () => {
+			mockInvoke({ generate_streaming_response: () => ({ response: "q2" }) });
+			const { result, opts } = renderSession([q1, a1], { chatType: "feedback" });
+			let outcome: CoachResponseOutcome | undefined;
+			await act(async () => {
+				outcome = await result.current.handleGetResponse();
+			});
+			expect(outcome).toBe("failed");
+			expect(callsTo("generate_streaming_response")).toHaveLength(0);
+			expect(opts.onError).toHaveBeenCalledTimes(1);
+		});
+	});
+
 	it("keeps handleGetResponse stable across re-renders of the same conversation", () => {
 		const { result, rerender } = renderSession([q1, a1]);
 		const first = result.current.handleGetResponse;
@@ -441,11 +637,89 @@ describe("useChatSession", () => {
 				run({ type: "transcriptionStarted" }, { type: "userMessageReady" })
 					.conversationState
 			).toBe(CONVERSATION_STATE.ReadyToSendUserTranscript);
-			expect(run({ type: "coachRequested" }).conversationState).toBe(
+			// the events exactly as the recorder dispatches them: it reports
+			// "transcription over" right after handing the transcript over,
+			// and that must not send the unsent message back to idle
+			const voiceTurn: ChatSessionEvent[] = [
+				{ type: "recordingStarted" },
+				{ type: "transcriptionStarted" },
+				{ type: "userMessageReady" },
+				{ type: "transcriptionFailed" }
+			];
+			expect(run(...voiceTurn).conversationState).toBe(
+				CONVERSATION_STATE.ReadyToSendUserTranscript
+			);
+			expect(run(...voiceTurn, { type: "coachRequested" }).conversationState).toBe(
 				CONVERSATION_STATE.WaitingForCoach
 			);
 			expect(
-				run({ type: "coachRequested" }, { type: "coachAnswered" }).conversationState
+				run(...voiceTurn, { type: "coachRequested" }, { type: "coachAnswered" })
+					.conversationState
+			).toBe(CONVERSATION_STATE.Idle);
+		});
+
+		it("returns to idle when a transcription produced no message", () => {
+			expect(
+				run({ type: "transcriptionStarted" }, { type: "transcriptionFailed" })
+					.conversationState
+			).toBe(CONVERSATION_STATE.Idle);
+			// ...but never pulls a running reply or summary back to idle
+			expect(
+				run({ type: "coachRequested" }, { type: "transcriptionFailed" }).conversationState
+			).toBe(CONVERSATION_STATE.WaitingForCoach);
+			expect(
+				run({ type: "resultRequested" }, { type: "transcriptionFailed" }).conversationState
+			).toBe(CONVERSATION_STATE.FinishWithResult);
+		});
+
+		it("tracks a recording until it ends, one way or the other", () => {
+			expect(run({ type: "recordingStarted" }).isRecording).toBe(true);
+			for (const end of [
+				"transcriptionStarted",
+				"transcriptionFailed",
+				"userMessageReady"
+			] as const) {
+				expect(run({ type: "recordingStarted" }, { type: end }).isRecording).toBe(false);
+			}
+		});
+
+		it("starts no new turn underneath a summary being written", () => {
+			for (const event of ["userMessageReady", "transcriptionStarted"] as const) {
+				expect(run({ type: "resultRequested" }, { type: event }).conversationState).toBe(
+					CONVERSATION_STATE.FinishWithResult
+				);
+			}
+		});
+
+		it("retires the 'flagged' notice once another message is on its way", () => {
+			const resent = run(
+				{ type: "coachRequested" },
+				{ type: "coachFlagged", transcript: "x" },
+				{ type: "userMessageReady" },
+				{ type: "coachRequested" }
+			);
+			expect(resent).toMatchObject({
+				isUserResendRequired: false,
+				inappropriateUserTranscript: null
+			});
+			// a failed or cancelled request does not bring it back
+			expect(chatSessionReducer(resent, { type: "coachFailed" })).toMatchObject({
+				isUserResendRequired: false
+			});
+		});
+
+		it("holds a restored draft's owed reply until the parent idea is there", () => {
+			const held = run({ type: "draftRestored", lastRole: "user", holdReply: true });
+			expect(held.conversationState).toBe(CONVERSATION_STATE.Idle);
+			expect(chatSessionReducer(held, { type: "parentReady" }).conversationState).toBe(
+				CONVERSATION_STATE.ReadyToSendUserTranscript
+			);
+			// nothing owed: the parent arriving changes nothing
+			expect(
+				run(
+					{ type: "draftRestored", lastRole: "assistant", holdReply: true },
+					{ type: "parentReady" }
+				).conversationState
 			).toBe(CONVERSATION_STATE.Idle);
 		});
 
@@ -493,6 +767,11 @@ describe("useChatSession", () => {
 					{ type: "resultFailed" }
 				)
 			).toMatchObject({ conversationState: CONVERSATION_STATE.Idle, resultComplete: false });
+			// a cancel is not a summary that "stopped early"
+			expect(run({ type: "resultRequested" }, { type: "resultCancelled" })).toMatchObject({
+				conversationState: CONVERSATION_STATE.Idle,
+				resultStoppedEarly: false
+			});
 			expect(
 				run(
 					{ type: "resultRequested" },

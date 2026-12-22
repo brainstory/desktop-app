@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import type { ChatMessage } from "@src/types";
 import type { ParentIdea } from "@components/chat/types";
 import { CONVERSATION_STATE, type ConversationState } from "@src/const";
@@ -7,6 +7,11 @@ import ParentIdeaText from "@components/global/ParentIdeaText";
 import Button from "@ds/Button";
 import EndChatButton from "./reusable/EndChatButton";
 import EarlyFinishButton from "./reusable/EarlyFinishButton";
+
+// The session re-renders this section on every streamed token of the
+// coach's reply; unmemoised, the whole idea document was parsed as
+// Markdown again each time. Its only prop is the document string.
+const MemoParentIdeaText = memo(ParentIdeaText);
 
 interface ChatFeedbackMainSectionProps {
 	showTranscript: boolean;
@@ -19,6 +24,9 @@ interface ChatFeedbackMainSectionProps {
 	handleEarlyFinish: () => void;
 	/** the early wrap-up is creating/saving the session */
 	isWrappingUp: boolean;
+	/** the finish buttons are shown but locked (an answer is being
+	 * recorded) */
+	finishDisabled?: boolean;
 	minConversationLenForEnd: number;
 	/** false hides both finish buttons (no answer worth saving yet) */
 	canFinish?: boolean;
@@ -34,6 +42,7 @@ export default function ChatFeedbackMainSection({
 	handleGetResult,
 	handleEarlyFinish,
 	isWrappingUp,
+	finishDisabled = false,
 	minConversationLenForEnd,
 	canFinish = true,
 	children
@@ -42,7 +51,7 @@ export default function ChatFeedbackMainSection({
 	return (
 		<div className="relative grid grid-cols-5 grid-flow-row lg:h-[calc(100vh-158px)] lg:overflow-hidden">
 			<div className="relative col-span-5 lg:col-span-3 lg:overflow-y-auto">
-				{parentIdea && <ParentIdeaText content={parentIdea?.summary} />}
+				{parentIdea && <MemoParentIdeaText content={parentIdea.summary} />}
 			</div>
 			<div
 				className={`${stickyStyle} p-5 col-span-5 lg:col-span-2 lg:border-l 2xl:border-r border-stone-200 lg:overflow-y-auto lg:overflow-x-hidden lg:border-t-0`}
@@ -53,6 +62,7 @@ export default function ChatFeedbackMainSection({
 						<EndChatButton
 							conversationState={conversationState}
 							handleGetResult={handleGetResult}
+							disabled={finishDisabled}
 							classes="flex flex-col items-center"
 						/>
 					) : currConversation.length > 1 ? (
@@ -60,6 +70,7 @@ export default function ChatFeedbackMainSection({
 							conversationState={conversationState}
 							handleEarlyFinish={handleEarlyFinish}
 							isWrappingUp={isWrappingUp}
+							disabled={finishDisabled}
 							classes="flex flex-col items-center"
 						/>
 					) : null}

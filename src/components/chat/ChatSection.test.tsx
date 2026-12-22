@@ -211,6 +211,8 @@ describe("ChatSection", () => {
 
 			await userEvent.setup().click(screen.getByRole("button", { name: "Send message" }));
 			expect(await screen.findByText("got it")).toBeInTheDocument();
+			// the coach answered: "the AI couldn't respond" is out of date
+			expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 			const lastCall = vi
 				.mocked(invoke)
 				.mock.calls.filter(([c]) => c === "generate_streaming_response")
@@ -367,88 +369,247 @@ describe("ChatSection", () => {
 		expect(alert).not.toHaveTextContent(/AI couldn/);
 	});
 
-	/** Astro's client router event, as the interceptor consumes it (the
-	 * loader performs the prepared page swap). */
-	function fireBeforePreparation(
-		to: string
-	): Event & { to: string; loader: ReturnType<typeof vi.fn> } {
-		const event = Object.assign(
-			new CustomEvent("astro:before-preparation", { cancelable: true }),
-			{ to, loader: vi.fn(async () => {}) }
-		);
-		document.dispatchEvent(event);
-		return event;
+	/**
+	 * Astro's client router, reduced to the parts the navigation guard
+	 * meets (astro 7 transitions/router.js + @astrojs/runtime events.js):
+	 * - its click listener (document, bubble phase) ignores a click that
+	 *   was already prevented, otherwise prevents it and navigates;
+	 * - doPreparation() dispatches a cancelable before-preparation event
+	 *   whose `to` is a fresh URL per navigation and awaits its `loader`;
+	 * - a prevented event is NOT a held navigation: transition() then
+	 *   assigns location.href (a full page load).
+	 */
+	function fakeClientRouter() {
+		const outcomes: { href: string; how: "swap" | "full-page-load" }[] = [];
+		const navigate = async (href: string): Promise<void> => {
+			const event = Object.assign(
+				new Event("astro:before-preparation", { cancelable: true }),
+				{
+					to: new URL(href, window.location.href),
+					loader: async () => {}
+				}
+			);
+			if (document.dispatchEvent(event)) await event.loader();
+			outcomes.push({ href, how: event.defaultPrevented ? "full-page-load" : "swap" });
+		};
+		const onClick = (event: MouseEvent) => {
+			const link = (event.target as Element).closest("a");
+			if (!link || event.defaultPrevented) return;
+			event.preventDefault();
+			void navigate(link.getAttribute("href")!);
+		};
+		document.addEventListener("click", onClick);
+		const link = document.createElement("a");
+		link.href = "/dashboard";
+		link.textContent = "Dashboard";
+		document.body.append(link);
+		return {
+			link,
+			outcomes,
+			navigate,
+			remove: () => {
+				document.removeEventListener("click", onClick);
+				link.remove();
+			}
+		};
 	}
 
-	it("holds a router navigation until an in-flight save lands, then runs it", async () => {
-		let landSave!: () => void;
-		mockChat({
-			create_idea: () => ({ id: "idea-1" }),
-			// a slow write: the navigation must wait for it
-			update_idea: () => new Promise((res) => (landSave = () => res({ id: "idea-1" }))),
-			generate_streaming_response: () => ({ response: "and then?" })
+	describe("leaving with unsaved work", () => {
+		let router: ReturnType<typeof fakeClientRouter>;
+		beforeEach(() => {
+			router = fakeClientRouter();
 		});
-		render(
-			<ChatSection
-				chatType="daily_intent"
-				dailyLogId={null}
-				conversationEndCallbacks={() => {}}
-			/>
-		);
-		await sendTyped("a calm day");
-		expect(await screen.findByText("and then?")).toBeInTheDocument();
-		// the exchange ended on an assistant reply: the save fired
-		// without waiting out the debounce
-		await waitFor(() =>
-			expect(vi.mocked(invoke).mock.calls.filter(([c]) => c === "update_idea")).toHaveLength(
-				1
-			)
-		);
+		afterEach(() => router.remove());
 
-		const event = fireBeforePreparation("/dashboard");
-		// the navigation was taken out of the router's hands while the
-		// write is in flight
-		expect(event.defaultPrevented).toBe(true);
-		expect(event.loader).not.toHaveBeenCalled();
+		/** one answered exchange whose autosave is still in flight */
+		async function chatWithSaveInFlight() {
+			let landSave!: () => void;
+			mockChat({
+				create_idea: () => ({ id: "idea-1" }),
+				// a slow write: the navigation must wait for it
+				update_idea: () => new Promise((res) => (landSave = () => res({ id: "idea-1" }))),
+				generate_streaming_response: () => ({ response: "and then?" })
+			});
+			render(
+				<ChatSection
+					chatType="daily_intent"
+					dailyLogId={null}
+					conversationEndCallbacks={() => {}}
+				/>
+			);
+			await sendTyped("a calm day");
+			expect(await screen.findByText("and then?")).toBeInTheDocument();
+			// the exchange ended on an assistant reply: the save fired
+			// without waiting out the debounce
+			await waitFor(() =>
+				expect(
+					vi.mocked(invoke).mock.calls.filter(([c]) => c === "update_idea")
+				).toHaveLength(1)
+			);
+			return () => landSave();
+		}
 
-		await act(async () => {
-			landSave();
-			await Promise.resolve();
+		it("holds a link click until an in-flight save lands, then lets the router run it", async () => {
+			const landSave = await chatWithSaveInFlight();
+
+			await userEvent.click(router.link);
+			// the click never reached the router while the write is in flight
+			expect(router.outcomes).toEqual([]);
+
+			await act(async () => {
+				landSave();
+				await Promise.resolve();
+			});
+			// the save landed: the click is replayed and the router swaps
+			// the page - a client-side swap, never a full page load
+			await waitFor(() =>
+				expect(router.outcomes).toEqual([{ href: "/dashboard", how: "swap" }])
+			);
+			expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 		});
-		// the save landed: the router's own loader performs the swap
-		await waitFor(() => expect(event.loader).toHaveBeenCalledTimes(1));
-	});
 
-	it("lets a second navigation leave when the session can't be saved", async () => {
-		vi.spyOn(console, "error").mockImplementation(() => {});
-		mockChat({
-			create_idea: () => {
-				throw "database is locked";
-			},
-			generate_streaming_response: () => ({ response: "and then?" })
+		it("never cancels the router's own event, and makes its loader wait for the save", async () => {
+			const landSave = await chatWithSaveInFlight();
+
+			// a navigation that is not a link click (Back, navigate())
+			const navigation = router.navigate("/dashboard");
+			await act(async () => {
+				await Promise.resolve();
+			});
+			// held in the loader, not prevented (prevented = full page load)
+			expect(router.outcomes).toEqual([]);
+
+			await act(async () => {
+				landSave();
+				await navigation;
+			});
+			expect(router.outcomes).toEqual([{ href: "/dashboard", how: "swap" }]);
 		});
-		render(
-			<ChatSection
-				chatType="daily_intent"
-				dailyLogId={null}
-				conversationEndCallbacks={() => {}}
-			/>
-		);
-		await sendTyped("a calm day");
-		expect(await screen.findByText("and then?")).toBeInTheDocument();
 
-		const first = fireBeforePreparation("/dashboard");
-		// held back, and the user is told why
-		expect(
-			await screen.findByText(/click the link again to leave without them/)
-		).toBeInTheDocument();
-		expect(first.defaultPrevented).toBe(true);
+		it("stays when the session can't be saved, and lets a second click leave", async () => {
+			vi.spyOn(console, "error").mockImplementation(() => {});
+			mockChat({
+				create_idea: () => {
+					throw "database is locked";
+				},
+				generate_streaming_response: () => ({ response: "and then?" })
+			});
+			render(
+				<ChatSection
+					chatType="daily_intent"
+					dailyLogId={null}
+					conversationEndCallbacks={() => {}}
+				/>
+			);
+			await sendTyped("a calm day");
+			expect(await screen.findByText("and then?")).toBeInTheDocument();
 
-		// the second attempt at the same destination proceeds untouched
-		const second = fireBeforePreparation("/dashboard");
-		expect(second.defaultPrevented).toBe(false);
-		expect(second.loader).not.toHaveBeenCalled();
-		vi.mocked(console.error).mockRestore();
+			await userEvent.click(router.link);
+			// held back, and the user is told why
+			expect(
+				await screen.findByText(/click the link again to leave without them/)
+			).toBeInTheDocument();
+			expect(router.outcomes).toEqual([]);
+
+			// the second click on the same link goes through to the router
+			await userEvent.click(router.link);
+			await waitFor(() =>
+				expect(router.outcomes).toEqual([{ href: "/dashboard", how: "swap" }])
+			);
+			vi.mocked(console.error).mockRestore();
+		});
+
+		it("holds the navigation while a generated summary is not saved", async () => {
+			vi.spyOn(console, "error").mockImplementation(() => {});
+			let failResultSave = true;
+			mockChat({
+				create_idea: () => ({ id: "idea-1" }),
+				update_idea: (args) => {
+					if ((args as { result?: string }).result && failResultSave) {
+						throw "database is locked";
+					}
+					return { id: "idea-1" };
+				},
+				generate_streaming_response: (args) =>
+					(args as { summarize?: boolean }).summarize
+						? { response: "# Summary", structured_result: null }
+						: { response: "and then?" }
+			});
+			render(
+				<ChatSection
+					chatType="daily_intent"
+					dailyLogId={null}
+					conversationEndCallbacks={() => {}}
+				/>
+			);
+			await sendTyped("a calm day");
+			await userEvent.click(
+				await screen.findByRole("button", { name: "Generate Summary & Save" })
+			);
+			expect(await screen.findByText("Couldn’t save your summary")).toBeInTheDocument();
+
+			// the summary exists only in memory: the link must not just leave
+			await userEvent.click(router.link);
+			expect(
+				await screen.findByText(/click the link again to leave without them/)
+			).toBeInTheDocument();
+			expect(router.outcomes).toEqual([]);
+
+			// the banner's retry saves the summary and takes the warning down
+			failResultSave = false;
+			await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+			expect(await screen.findByText("Finished! Saved your summary")).toBeInTheDocument();
+			expect(screen.queryByText(/click the link again/)).not.toBeInTheDocument();
+			vi.mocked(console.error).mockRestore();
+		});
+
+		it("warns before leaving while the summary is still being written", async () => {
+			mockChat({
+				create_idea: () => ({ id: "idea-1" }),
+				update_idea: () => ({ id: "idea-1" }),
+				generate_streaming_response: (args) =>
+					(args as { summarize?: boolean }).summarize
+						? new Promise(() => {})
+						: { response: "and then?" }
+			});
+			render(
+				<ChatSection
+					chatType="daily_intent"
+					dailyLogId={null}
+					conversationEndCallbacks={() => {}}
+				/>
+			);
+			await sendTyped("a calm day");
+			await userEvent.click(
+				await screen.findByRole("button", { name: "Generate Summary & Save" })
+			);
+			await userEvent.click(router.link);
+			expect(await screen.findByText(/summary is still being written/)).toBeInTheDocument();
+			expect(router.outcomes).toEqual([]);
+			await userEvent.click(router.link);
+			await waitFor(() => expect(router.outcomes).toHaveLength(1));
+		});
+
+		it("leaves at once when everything is saved", async () => {
+			mockChat({
+				create_idea: () => ({ id: "idea-1" }),
+				update_idea: () => ({ id: "idea-1" }),
+				generate_streaming_response: () => ({ response: "and then?" })
+			});
+			render(
+				<ChatSection
+					chatType="daily_intent"
+					dailyLogId={null}
+					conversationEndCallbacks={() => {}}
+				/>
+			);
+			await sendTyped("a calm day");
+			expect(await screen.findByText("Saved")).toBeInTheDocument();
+			await userEvent.click(router.link);
+			await waitFor(() =>
+				expect(router.outcomes).toEqual([{ href: "/dashboard", how: "swap" }])
+			);
+		});
 	});
 
 	it("offers no finish while every answer is a skip", async () => {
@@ -514,6 +675,9 @@ describe("ChatSection", () => {
 			.at(-1)![1] as { transcript: { content: string }[] };
 		expect(retry.transcript.map((m) => m.content)).toContain("a calm day");
 		expect(retry.transcript.map((m) => m.content)).toContain("and then?");
+		// saved now: the "Not saved yet" banner must not outlive that
+		await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+		expect(screen.getByText("Saved")).toBeInTheDocument();
 	});
 
 	describe("feedback on an idea", () => {
@@ -532,7 +696,8 @@ describe("ChatSection", () => {
 			// the feedback layout replaces the default one once the parent loads
 			await screen.findByText("Let's take this idea even further!");
 			const user = userEvent.setup();
-			await user.click(screen.getByText("Type instead"));
+			// the recorder mounts once the idea being discussed has loaded
+			await user.click(await screen.findByText("Type instead"));
 			await user.type(screen.getByLabelText("Type your response"), "I like it{Enter}");
 			await screen.findByText("what stands out?");
 			const call = vi
@@ -609,8 +774,10 @@ describe("ChatSection", () => {
 			await Promise.resolve();
 		});
 
-		// the partial stays on screen with the stopped-early panel
+		// the partial stays on screen with the stopped-early panel, which
+		// says what went wrong (the chat's error banner is not in this view)
 		expect(await screen.findByText("Generation stopped early")).toBeInTheDocument();
+		expect(screen.getByRole("alert")).toHaveTextContent(/SSE stream|endpoint/i);
 		expect(screen.getByText(/Half a summary/)).toBeInTheDocument();
 
 		await userEvent.click(screen.getByRole("button", { name: "Keep this draft" }));
@@ -844,6 +1011,285 @@ describe("ChatSection", () => {
 				vi.mocked(invoke).mock.calls.filter(([c]) => c === "generate_streaming_response")
 			).toHaveLength(2);
 			vi.mocked(console.error).mockRestore();
+		});
+	});
+	const generateCalls = () =>
+		vi.mocked(invoke).mock.calls.filter(([c]) => c === "generate_streaming_response");
+	const sentMessages = (call: number) =>
+		(generateCalls().at(call)![1] as { messages: { role: string; content: string }[] })
+			.messages;
+	const dailyIntentChat = () =>
+		render(
+			<ChatSection
+				chatType="daily_intent"
+				dailyLogId={null}
+				conversationEndCallbacks={() => {}}
+			/>
+		);
+
+	describe("voice input", () => {
+		it("sends a dictated answer to the coach (mic on, mic off, one reply)", async () => {
+			mockChat({
+				start_voice_capture: () => null,
+				stop_and_transcribe: () => ({ transcript: "a spoken answer" }),
+				create_idea: () => ({ id: "idea-1" }),
+				update_idea: () => ({ id: "idea-1" }),
+				generate_streaming_response: () => ({ response: "tell me more" })
+			});
+			render(<ChatSection conversationEndCallbacks={() => {}} />);
+			const user = userEvent.setup();
+			await user.click(await screen.findByRole("button", { name: "Start recording" }));
+			await user.click(await screen.findByRole("button", { name: "Stop recording" }));
+
+			expect(await screen.findByText("tell me more")).toBeInTheDocument();
+			expect(generateCalls()).toHaveLength(1);
+			expect(sentMessages(0).at(-1)).toEqual({ role: "user", content: "a spoken answer" });
+			// announced once for screen readers, as a finished reply
+			expect(screen.getByText("The coach replied: tell me more")).toHaveAttribute(
+				"role",
+				"status"
+			);
+		});
+
+		it("keeps the session from being finished while an answer is being recorded", async () => {
+			mockChat({
+				start_voice_capture: () => null,
+				stop_and_transcribe: () => ({ transcript: "one more thing" }),
+				create_idea: () => ({ id: "idea-1" }),
+				update_idea: () => ({ id: "idea-1" }),
+				generate_streaming_response: () => ({ response: "and then?" })
+			});
+			dailyIntentChat();
+			await sendTyped("a calm day");
+			const finish = await screen.findByRole("button", { name: "Generate Summary & Save" });
+			expect(finish).toBeEnabled();
+			await waitFor(() => expect(screen.getByText("Saved")).toBeInTheDocument());
+
+			const user = userEvent.setup();
+			await user.click(screen.getByText("Use the microphone"));
+			await user.click(await screen.findByRole("button", { name: "Start recording" }));
+			await screen.findByRole("button", { name: "Stop recording" });
+			// the answer being spoken is not in the conversation yet
+			expect(finish).toBeDisabled();
+			expect(screen.getByRole("button", { name: "Ask a different question" })).toBeDisabled();
+			expect(screen.queryByText("Edit")).not.toBeInTheDocument();
+			// (focus off the mic button: Enter on it is a click)
+			act(() => (document.activeElement as HTMLElement).blur());
+			await user.keyboard("{Meta>}{Enter}{/Meta}");
+			expect(generateCalls()).toHaveLength(1);
+			// recording is not "nothing stored yet"
+			expect(screen.getByText("Saved")).toBeInTheDocument();
+
+			await user.click(screen.getByRole("button", { name: "Stop recording" }));
+			await waitFor(() => expect(generateCalls()).toHaveLength(2));
+			expect(sentMessages(-1).at(-1)!.content).toBe("one more thing");
+		});
+	});
+
+	describe("while the summary is being prepared", () => {
+		it("shows progress with a cancel, and starts no coach turn underneath it", async () => {
+			mockChat({
+				create_idea: () => ({ id: "idea-1" }),
+				update_idea: () => ({ id: "idea-1" }),
+				cancel_generation: () => null,
+				generate_streaming_response: (args) =>
+					(args as { summarize?: boolean }).summarize
+						? new Promise(() => {})
+						: { response: "and then?" }
+			});
+			dailyIntentChat();
+			const box = await sendTyped("a calm day");
+			const user = userEvent.setup();
+			await user.click(
+				await screen.findByRole("button", { name: "Generate Summary & Save" })
+			);
+			// no text yet: the chat view is still up, and says what it is doing
+			expect(await screen.findByText("preparing your summary...")).toBeInTheDocument();
+			const summaryArgs = generateCalls().at(-1)![1] as {
+				onEvent: { onmessage: (event: unknown) => void };
+			};
+			act(() => summaryArgs.onEvent.onmessage({ type: "status", content: "thinking..." }));
+			expect(await screen.findByText("thinking...")).toBeInTheDocument();
+
+			// one more thought typed now must not cancel the summary by
+			// starting a coach turn
+			expect(screen.getByRole("button", { name: "Send message" })).toHaveAttribute(
+				"aria-disabled",
+				"true"
+			);
+			await user.type(box, "one more thought{Enter}");
+			expect(generateCalls()).toHaveLength(2);
+
+			await user.click(screen.getByRole("button", { name: "Cancel" }));
+			expect(
+				vi.mocked(invoke).mock.calls.filter(([c]) => c === "cancel_generation")
+			).toHaveLength(1);
+		});
+
+		it("says when the idea document was shortened to fit the model", async () => {
+			mockChat({
+				create_idea: () => ({ id: "idea-1" }),
+				update_idea: () => ({ id: "idea-1" }),
+				generate_streaming_response: (args) =>
+					(args as { summarize?: boolean }).summarize
+						? { response: "# Summary", structured_result: null, idea_truncated: true }
+						: { response: "and then?" }
+			});
+			dailyIntentChat();
+			await sendTyped("a calm day");
+			await userEvent.click(
+				await screen.findByRole("button", { name: "Generate Summary & Save" })
+			);
+			expect(await screen.findByText("Finished! Saved your summary")).toBeInTheDocument();
+			expect(screen.getByText(/idea document was shortened/)).toBeInTheDocument();
+		});
+
+		it("releases the early wrap-up button when the summary fails after the create", async () => {
+			vi.spyOn(console, "error").mockImplementation(() => {});
+			let allowCreate = false;
+			mockChat({
+				create_idea: () => {
+					if (!allowCreate) throw "database is locked";
+					return { id: "idea-1" };
+				},
+				update_idea: () => ({ id: "idea-1" }),
+				generate_streaming_response: (args) => {
+					if ((args as { summarize?: boolean }).summarize) throw "model crashed";
+					return { response: "tell me more" };
+				}
+			});
+			render(<ChatSection conversationEndCallbacks={() => {}} />);
+			await sendTyped("a quick thought");
+			expect(await screen.findByText("tell me more")).toBeInTheDocument();
+
+			allowCreate = true;
+			const user = userEvent.setup();
+			await user.click(await screen.findByRole("button", { name: /enough — summarize/ }));
+			// the create landed, the summary failed before writing anything
+			await waitFor(() => expect(generateCalls()).toHaveLength(2));
+			const button = await screen.findByRole("button", { name: /enough — summarize/ });
+			await waitFor(() => expect(button).toBeEnabled());
+			expect(screen.queryByText(/Wrapping up/)).not.toBeInTheDocument();
+			vi.mocked(console.error).mockRestore();
+		});
+	});
+
+	describe("a message the coach did not answer", () => {
+		it("offers to send it again from the error banner", async () => {
+			let attempts = 0;
+			mockChat({
+				create_idea: () => ({ id: "idea-1" }),
+				update_idea: () => ({ id: "idea-1" }),
+				generate_streaming_response: () => {
+					attempts++;
+					// the first send fails twice (call + its one retry)
+					if (attempts <= 2) throw "endpoint down";
+					return { response: "got it" };
+				}
+			});
+			render(<ChatSection conversationEndCallbacks={() => {}} />);
+			await sendTyped("my idea");
+			const banner = await screen.findByRole("alert");
+			expect(banner).toHaveTextContent("endpoint down");
+			// the unanswered message is shown, with its own actions
+			expect(screen.getByText(/not answered yet/)).toBeInTheDocument();
+			expect(screen.getByRole("button", { name: "Send again" })).toBeInTheDocument();
+
+			await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+			expect(await screen.findByText("got it")).toBeInTheDocument();
+			expect(sentMessages(-1).filter((m) => m.content === "my idea")).toHaveLength(1);
+			expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+		});
+
+		it("replaces it with the corrected text instead of sending both", async () => {
+			let attempts = 0;
+			mockChat({
+				create_idea: () => ({ id: "idea-1" }),
+				update_idea: () => ({ id: "idea-1" }),
+				generate_streaming_response: () => {
+					attempts++;
+					if (attempts <= 2) throw "endpoint down";
+					return { response: "got it" };
+				}
+			});
+			render(<ChatSection conversationEndCallbacks={() => {}} />);
+			const box = await sendTyped("I want to by a boat");
+			await screen.findByRole("alert");
+			expect(box).toHaveValue("I want to by a boat");
+
+			const user = userEvent.setup();
+			await user.clear(box);
+			await user.type(box, "I want to buy a boat{Enter}");
+			expect(await screen.findByText("got it")).toBeInTheDocument();
+			expect(sentMessages(-1).filter((m) => m.role === "user")).toEqual([
+				{ role: "user", content: "I want to buy a boat" }
+			]);
+		});
+	});
+
+	it("does not offer another question while no model could answer it", async () => {
+		setUrl("?id=draft-1");
+		mockInvoke({
+			get_runtime_status: () => ({ llm: { state: "missing" }, stt: { state: "ready" } }),
+			get_idea: () => ({
+				id: "draft-1",
+				transcript: [
+					{ role: "assistant", content: "q1" },
+					{ role: "user", content: "a1" },
+					{ role: "assistant", content: "q2" }
+				]
+			})
+		});
+		render(<ChatSection draftId="draft-1" conversationEndCallbacks={() => {}} />);
+		expect(await screen.findByText("q2")).toBeInTheDocument();
+		await screen.findByRole("link", { name: "Download a model in Settings" });
+		expect(screen.getByRole("button", { name: "Ask a different question" })).toBeDisabled();
+	});
+
+	describe("a feedback draft that still owes a reply", () => {
+		it("asks the coach only once the idea being discussed has loaded", async () => {
+			const parent = { id: "party", title: "Party", result: "# Party plan" };
+			let deliverParent!: (v: unknown) => void;
+			mockChat({
+				get_idea: (args) =>
+					(args as { ideaId: string }).ideaId === "fb-draft"
+						? {
+								id: "fb-draft",
+								type: "feedback",
+								transcript: [
+									{ role: "assistant", content: "What do you think?" },
+									{ role: "user", content: "invite the neighbours" }
+								],
+								parent_idea: parent
+							}
+						: new Promise((res) => (deliverParent = res)),
+				update_idea: () => ({ id: "fb-draft" }),
+				generate_streaming_response: () => ({ response: "Who else?" })
+			});
+			setUrl("?parentId=party&id=fb-draft");
+			render(
+				<ChatSection
+					draftId="fb-draft"
+					chatType="feedback"
+					parentIdParam="party"
+					conversationEndCallbacks={() => {}}
+				/>
+			);
+			// the draft is restored; its parent is still on the way
+			await waitFor(() => expect(deliverParent).toBeDefined());
+			expect(await screen.findByText("Loading the original idea…")).toBeInTheDocument();
+			await act(async () => {
+				await new Promise((r) => setTimeout(r, 20));
+			});
+			expect(generateCalls()).toHaveLength(0);
+
+			await act(async () => {
+				deliverParent(parent);
+				await Promise.resolve();
+			});
+			expect(await screen.findByText("Who else?")).toBeInTheDocument();
+			expect(generateCalls()).toHaveLength(1);
+			expect(generateCalls()[0]![1]).toMatchObject({ reactTo: "# Party plan" });
 		});
 	});
 });

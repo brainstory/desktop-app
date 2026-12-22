@@ -19,6 +19,18 @@ export function CancelGenerationButton() {
 	);
 }
 
+/** The summary was requested and the model is still reading the
+ * conversation (no text yet, so the result view has not taken over):
+ * say so, show the generation's status line, and offer the cancel. */
+export function SummaryPendingNotice({ statusText }: { statusText?: string | null }) {
+	return (
+		<div className="mx-auto text-center flex flex-col items-center gap-2 mb-4">
+			<LoadingAnimation isVertical={true} text={statusText ?? "preparing your summary..."} />
+			<CancelGenerationButton />
+		</div>
+	);
+}
+
 function RenderFromState({ conversationState }: { conversationState: ConversationState }) {
 	const renderList: (string | ReactNode)[] = [];
 

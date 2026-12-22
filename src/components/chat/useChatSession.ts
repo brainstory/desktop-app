@@ -4,14 +4,13 @@
  * Extracted from ChatSection.
  */
 
-import { useCallback, useMemo, useReducer, useRef } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import type { ChatMessage } from "@src/types";
 import type { ChatErrorSource, ParentIdea } from "@components/chat/types";
 import {
 	CONVERSATION_STATE,
 	CHAT_TYPE,
 	ASK_A_DIFFERENT_QUESTION,
-	type ChatSaveState,
 	type ChatType,
 	type ConversationState
 } from "@src/const";
@@ -23,7 +22,11 @@ import {
 	type GenerationResult,
 	type StreamChunk
 } from "@helpers/chat";
-import { generateResponseStreamApi, type GenerateOptions } from "@helpers/api/ai";
+import {
+	cancelGenerationApi,
+	generateResponseStreamApi,
+	type GenerateOptions
+} from "@helpers/api/ai";
 import { callApiWithRetry, normalizeApiError, isModerationError } from "@helpers/helpers";
 import { describeError } from "@helpers/describeError";
 import { markGettingStartedDone } from "@helpers/storage";
@@ -42,8 +45,10 @@ export interface ChatSessionOptions {
 	fromGuideParam?: string | null;
 	/** report an error; `source` defaults to "ai" */
 	onError: (message: string, source?: ChatErrorSource) => void;
+	/** a new AI request (coach turn or summary) is starting: an error
+	 * shown for an earlier one is out of date */
+	onAiRequestStarted?: () => void;
 	conversationEndCallbacks: () => void;
-	setSaveState: (state: ChatSaveState) => void;
 	/** persist the final result (ordered after in-flight autosaves) */
 	saveResult: (
 		ideaId: string,
@@ -75,9 +80,32 @@ function lastUserIndex(conversation: ChatMessage[]): number {
 	return -1;
 }
 
+/** Chats that react to another idea cannot ask the model anything
+ * before that idea is loaded: a continuation needs its document, and a
+ * feedback prompt without one is built around an empty idea. */
+function isMissingParent(chatType: ChatType, parentIdea: ParentIdea | undefined): boolean {
+	if (chatType === CHAT_TYPE.CONTINUATION) return !parentIdea?.summary;
+	if (chatType === CHAT_TYPE.FEEDBACK) return !parentIdea;
+	return false;
+}
+
+function describedMessage(err: unknown): string {
+	const described = describeError(err);
+	return described.kind === "unknown"
+		? described.message
+		: `${described.message} ${described.action ?? ""}`.trim();
+}
+
 /** Everything the session tracks besides the conversation itself. */
 export interface ChatSessionState {
 	conversationState: ConversationState;
+	/** the microphone is capturing an answer that is not in the
+	 * conversation yet: finishing, skipping or revising now would leave
+	 * it out (and unmounting the recorder discards the audio) */
+	isRecording: boolean;
+	/** a restored draft ends on the user's turn, but the idea this chat
+	 * reacts to is still loading: the reply is asked for once it arrives */
+	replyOwed: boolean;
 	/** moderation removed the last message; the user must reword it */
 	isUserResendRequired: boolean;
 	inappropriateUserTranscript: string | null;
@@ -99,6 +127,8 @@ export interface ChatSessionState {
 	/** the summary stream failed partway: the partial text is kept for a
 	 * retry or a "keep this draft" decision */
 	resultStoppedEarly: boolean;
+	/** why the summary stopped early (the described error) */
+	resultStopReason: string | null;
 	/** how many turns resultTruncated dropped */
 	resultDroppedTurns: number;
 	/** the feedback idea document was shortened for the context window */
@@ -110,10 +140,18 @@ export interface ChatSessionState {
 
 /** The events that move the session between CONVERSATION_STATE values. */
 export type ChatSessionEvent =
+	| { type: "recordingStarted" }
 	| { type: "transcriptionStarted" }
 	| { type: "transcriptionFailed" }
 	| { type: "userMessageReady" }
-	| { type: "draftRestored"; lastRole: ChatMessage["role"] | undefined }
+	| {
+			type: "draftRestored";
+			lastRole: ChatMessage["role"] | undefined;
+			/** the idea this chat reacts to is not loaded yet: a reply the
+			 * draft still owes waits for `parentReady` */
+			holdReply?: boolean;
+	  }
+	| { type: "parentReady" }
 	| { type: "coachRequested" }
 	| { type: "coachStreaming"; text: string }
 	| { type: "coachAnswered" }
@@ -129,10 +167,13 @@ export type ChatSessionEvent =
 	| { type: "resultSaved" }
 	| { type: "resultSaveFailed"; message?: string }
 	| { type: "resultSaveRetried" }
-	| { type: "resultFailed" };
+	| { type: "resultFailed"; message?: string }
+	| { type: "resultCancelled" };
 
 export const initialChatSessionState: ChatSessionState = {
 	conversationState: CONVERSATION_STATE.Start,
+	isRecording: false,
+	replyOwed: false,
 	isUserResendRequired: false,
 	inappropriateUserTranscript: null,
 	streamingReply: null,
@@ -144,6 +185,7 @@ export const initialChatSessionState: ChatSessionState = {
 	resultStatus: null,
 	resultCardsMissing: false,
 	resultStoppedEarly: false,
+	resultStopReason: null,
 	resultSaveError: null
 };
 
@@ -152,26 +194,86 @@ export function chatSessionReducer(
 	event: ChatSessionEvent
 ): ChatSessionState {
 	switch (event.type) {
+		case "recordingStarted":
+			return { ...state, isRecording: true };
 		case "transcriptionStarted":
-			return { ...state, conversationState: CONVERSATION_STATE.TranscribingUser };
+			// a summary is being written: no new turn may start under it
+			if (state.conversationState === CONVERSATION_STATE.FinishWithResult) {
+				return { ...state, isRecording: false };
+			}
+			return {
+				...state,
+				isRecording: false,
+				conversationState: CONVERSATION_STATE.TranscribingUser
+			};
 		case "transcriptionFailed":
+			// "The transcription is over", which the recorder also reports
+			// right after a SUCCESSFUL transcript was handed over
+			// (userMessageReady): that message still has to be sent, and
+			// a reply or summary already running must not be released to
+			// idle underneath itself. Only a transcription that produced
+			// nothing returns the session to idle.
+			if (
+				state.conversationState === CONVERSATION_STATE.ReadyToSendUserTranscript ||
+				state.conversationState === CONVERSATION_STATE.WaitingForCoach ||
+				state.conversationState === CONVERSATION_STATE.FinishWithResult
+			) {
+				return { ...state, isRecording: false };
+			}
+			return {
+				...state,
+				isRecording: false,
+				conversationState: CONVERSATION_STATE.Idle,
+				streamingReply: null
+			};
 		case "coachFailed":
 			return { ...state, conversationState: CONVERSATION_STATE.Idle, streamingReply: null };
 		case "userMessageReady":
-			return { ...state, conversationState: CONVERSATION_STATE.ReadyToSendUserTranscript };
-		case "draftRestored":
-			// a draft that ends on the user's turn still owes them an answer
+			// a summary is being written: a coach turn started now would
+			// cancel it (one generation at a time in the backend)
+			if (state.conversationState === CONVERSATION_STATE.FinishWithResult) {
+				return { ...state, isRecording: false };
+			}
 			return {
 				...state,
-				conversationState:
-					event.lastRole === "user"
-						? CONVERSATION_STATE.ReadyToSendUserTranscript
-						: CONVERSATION_STATE.Idle
+				isRecording: false,
+				conversationState: CONVERSATION_STATE.ReadyToSendUserTranscript
+			};
+		case "draftRestored": {
+			// a draft that ends on the user's turn still owes them an answer
+			const owesReply = event.lastRole === "user";
+			if (owesReply && event.holdReply) {
+				return { ...state, conversationState: CONVERSATION_STATE.Idle, replyOwed: true };
+			}
+			return {
+				...state,
+				replyOwed: false,
+				conversationState: owesReply
+					? CONVERSATION_STATE.ReadyToSendUserTranscript
+					: CONVERSATION_STATE.Idle
+			};
+		}
+		case "parentReady":
+			// the held reply (see draftRestored) can be asked for now -
+			// unless the user already moved the conversation on
+			if (!state.replyOwed) return state;
+			if (state.conversationState !== CONVERSATION_STATE.Idle) {
+				return { ...state, replyOwed: false };
+			}
+			return {
+				...state,
+				replyOwed: false,
+				conversationState: CONVERSATION_STATE.ReadyToSendUserTranscript
 			};
 		case "coachRequested":
+			// a new message is on its way: the "your message was flagged"
+			// notice belongs to the previous one
 			return {
 				...state,
 				conversationState: CONVERSATION_STATE.WaitingForCoach,
+				replyOwed: false,
+				isUserResendRequired: false,
+				inappropriateUserTranscript: null,
 				streamingReply: null
 			};
 		case "coachStreaming":
@@ -210,6 +312,7 @@ export function chatSessionReducer(
 				resultDroppedTurns: 0,
 				resultIdeaCapped: false,
 				resultStoppedEarly: false,
+				resultStopReason: null,
 				resultStatus: null,
 				resultCardsMissing: false,
 				resultSaveError: null
@@ -233,7 +336,8 @@ export function chatSessionReducer(
 				...state,
 				readyToSave: true,
 				resultSaveError: null,
-				resultStoppedEarly: false
+				resultStoppedEarly: false,
+				resultStopReason: null
 			};
 		case "resultSaveFailed":
 			return {
@@ -248,7 +352,18 @@ export function chatSessionReducer(
 				...state,
 				conversationState: CONVERSATION_STATE.Idle,
 				resultComplete: false,
-				resultStoppedEarly: true
+				resultStoppedEarly: true,
+				resultStopReason: event.message ?? null
+			};
+		case "resultCancelled":
+			// the user cancelled before anything worth keeping existed:
+			// back to the chat, nothing stopped "early"
+			return {
+				...state,
+				conversationState: CONVERSATION_STATE.Idle,
+				resultComplete: false,
+				resultStoppedEarly: false,
+				resultStopReason: null
 			};
 	}
 }
@@ -264,6 +379,7 @@ export function useChatSession(
 		ideaId,
 		fromGuideParam,
 		onError,
+		onAiRequestStarted,
 		conversationEndCallbacks,
 		saveResult,
 		setResult
@@ -272,6 +388,24 @@ export function useChatSession(
 	const [state, dispatch] = useReducer(chatSessionReducer, initialChatSessionState);
 	// leaving the chat cancels a pending coach retry
 	const unmountSignal = useUnmountSignal();
+
+	/** generations (coach turns and summaries) this session started that
+	 * have not settled yet */
+	const generationsInFlightRef = useRef(0);
+	// Leaving the chat stops its generation. The client router keeps the
+	// document (and so the IPC channel) alive across a page swap, so the
+	// backend would otherwise keep generating for nobody: a coach reply
+	// that is thrown away, or a summary whose late save overwrites the
+	// transcript of a draft that was reopened in the meantime - while
+	// the running generation blocks quick capture.
+	useEffect(
+		() => () => {
+			if (generationsInFlightRef.current > 0) {
+				cancelGenerationApi().catch((e) => console.error("cancel failed", e));
+			}
+		},
+		[]
+	);
 
 	/** Generate the assistant's next response for `conversation`. NOT for
 	 * the final outline result. Resolves with what happened to the user's
@@ -283,11 +417,12 @@ export function useChatSession(
 	// and effect dependencies
 	const respondTo = useCallback(
 		async (conversation: ChatMessage[]): Promise<CoachResponseOutcome> => {
-			if (chatType === CHAT_TYPE.CONTINUATION && !parentIdea?.summary) {
+			if (isMissingParent(chatType, parentIdea)) {
 				onError("The parent document is not available yet. Try again after it loads.");
 				dispatch({ type: "coachFailed" });
 				return "failed";
 			}
+			onAiRequestStarted?.();
 			dispatch({ type: "coachRequested" });
 			// Streamed: the reply renders piece by piece (a partial reply is
 			// session state only - the conversation, and with it the
@@ -314,6 +449,7 @@ export function useChatSession(
 				return result.response ?? "";
 			};
 			const signal = unmountSignal();
+			generationsInFlightRef.current += 1;
 			try {
 				// a cancel must stay cancelled: retrying would start a fresh
 				// generation with a new cancel token 500 ms later
@@ -346,17 +482,14 @@ export function useChatSession(
 					dispatch({ type: "coachFlagged", transcript: removedMessage });
 					return "flagged";
 				}
-				const described = describeError(err);
-				onError(
-					described.kind === "unknown"
-						? described.message
-						: `${described.message} ${described.action ?? ""}`.trim()
-				);
+				onError(describedMessage(err));
 				dispatch({ type: "coachFailed" });
 				return "failed";
+			} finally {
+				generationsInFlightRef.current -= 1;
 			}
 		},
-		[setCurrConversation, parentIdea, chatType, onError, unmountSignal]
+		[setCurrConversation, parentIdea, chatType, onError, onAiRequestStarted, unmountSignal]
 	);
 
 	const handleGetResponse = useCallback(
@@ -364,30 +497,45 @@ export function useChatSession(
 		[respondTo, currConversation]
 	);
 
+	/** nothing is generating, transcribing or being recorded, and no
+	 * flagged message is waiting to be reworded */
+	const isSettled =
+		state.conversationState === CONVERSATION_STATE.Idle &&
+		!state.isUserResendRequired &&
+		!state.isRecording;
+
+	/** The conversation ends on a user message the coach never answered
+	 * (the request failed or was cancelled): it can be sent again. */
+	const hasUnansweredUserTurn =
+		isSettled && !state.replyOwed && currConversation.at(-1)?.role === "user";
+
 	/** True when the user's last answer can still be corrected: the
-	 * exchange is settled (coach replied, nothing generating) and the
-	 * last user message is a real answer (not "ask a different
-	 * question"). */
+	 * exchange is settled (coach replied or failed to, nothing
+	 * generating) and the last user message is a real answer (not "ask a
+	 * different question"). */
 	const canReviseLastAnswer = (() => {
-		if (state.conversationState !== CONVERSATION_STATE.Idle || state.isUserResendRequired) {
-			return false;
-		}
+		if (!isSettled) return false;
 		const idx = lastUserIndex(currConversation);
 		return (
 			idx >= 0 &&
-			idx === currConversation.length - 2 &&
+			// answered (the reply follows it) or still unanswered (last)
+			idx >= currConversation.length - 2 &&
 			currConversation[idx]!.content !== ASK_A_DIFFERENT_QUESTION
 		);
 	})();
+
+	/** Ask the coach again for the unanswered last message. */
+	const retryCoachResponse = useCallback((): void => {
+		if (!hasUnansweredUserTurn) return;
+		void respondTo(currConversation);
+	}, [hasUnansweredUserTurn, respondTo, currConversation]);
 
 	/** Replace the last answer and ask the coach again from there. A
 	 * mis-transcribed answer poisons the conversation, so it must be
 	 * fixable (and the reply based on it retired, not kept). */
 	const editLastUserMessage = useCallback(
 		async (newText: string): Promise<void> => {
-			if (state.conversationState !== CONVERSATION_STATE.Idle || state.isUserResendRequired) {
-				return;
-			}
+			if (!isSettled) return;
 			const idx = lastUserIndex(currConversation);
 			if (idx < 0) return;
 			const next = [
@@ -397,32 +545,19 @@ export function useChatSession(
 			setCurrConversation(next);
 			await respondTo(next);
 		},
-		[
-			state.conversationState,
-			state.isUserResendRequired,
-			currConversation,
-			setCurrConversation,
-			respondTo
-		]
+		[isSettled, currConversation, setCurrConversation, respondTo]
 	);
 
 	/** Undo the last answer and the coach's reply to it: the previous
 	 * question is on screen again, ready to be answered (this time
 	 * differently). */
 	const removeLastUserTurn = useCallback((): void => {
-		if (state.conversationState !== CONVERSATION_STATE.Idle || state.isUserResendRequired) {
-			return;
-		}
+		if (!isSettled) return;
 		const idx = lastUserIndex(currConversation);
 		if (idx < 0) return;
 		setCurrConversation(currConversation.slice(0, idx));
 		dispatch({ type: "userTurnRemoved" });
-	}, [
-		state.conversationState,
-		state.isUserResendRequired,
-		currConversation,
-		setCurrConversation
-	]);
+	}, [isSettled, currConversation, setCurrConversation]);
 
 	/** the generated summary whose save failed, kept for a retry */
 	const unsavedResultRef = useRef<{
@@ -431,6 +566,10 @@ export function useChatSession(
 		result: string;
 		structuredResult: unknown;
 	} | null>(null);
+	/** the partial summary of a generation that stopped early, kept while
+	 * a retry runs: cancelling (or failing) that retry before it wrote
+	 * anything must bring the draft back, not lose it */
+	const stoppedPartialRef = useRef<{ text: string; reason: string | null } | null>(null);
 
 	const persistResult = useCallback(
 		async (job: NonNullable<typeof unsavedResultRef.current>) => {
@@ -444,6 +583,7 @@ export function useChatSession(
 				return;
 			}
 			unsavedResultRef.current = null;
+			stoppedPartialRef.current = null;
 			dispatch({ type: "resultSaved" });
 			if (fromGuideParam) {
 				markGettingStartedDone();
@@ -477,7 +617,7 @@ export function useChatSession(
 
 	/** Generate idea summary result */
 	const handleGetResult = useCallback(() => {
-		if (chatType === CHAT_TYPE.CONTINUATION && !parentIdea?.summary) {
+		if (isMissingParent(chatType, parentIdea)) {
 			onError("The parent document is not available yet. Try again after it loads.");
 			return;
 		}
@@ -486,12 +626,30 @@ export function useChatSession(
 			return;
 		}
 		conversationEndCallbacks();
+		onAiRequestStarted?.();
 		dispatch({ type: "resultRequested" });
+		const signal = unmountSignal();
+		generationsInFlightRef.current += 1;
+		let settled = false;
+		const settle = (): void => {
+			if (settled) return;
+			settled = true;
+			generationsInFlightRef.current -= 1;
+		};
+		/** what this generation has written so far */
+		let streamed = "";
+		const previousPartial = stoppedPartialRef.current;
 		const resultFinishedCallbacks = async (
 			result: string,
 			structuredResult: unknown,
 			generation: GenerationResult | null
 		): Promise<void> => {
+			settle();
+			// The chat was left while the summary was being written (the
+			// unmount cancelled it; a cancel during the comment-card pass
+			// still resolves). Saving now would overwrite whatever the
+			// reopened draft holds by then with this older transcript.
+			if (signal.aborted) return;
 			// normally already dispatched by the cumulative event; repeated
 			// for any stream that ends without one
 			dispatch({ type: "resultStreamed" });
@@ -529,26 +687,47 @@ export function useChatSession(
 					chatType,
 					...reactionOptions(parentIdea)
 				}),
-			setResult,
+			(text) => {
+				streamed = text;
+				setResult(text);
+			},
 			resultFinishedCallbacks,
 			(err) => {
+				settle();
+				// the chat is gone: nobody to show anything to
+				if (signal.aborted) return;
 				if (isGenerationCancelled(err)) {
-					// the user asked to leave: drop the partial and return
-					// to the chat
-					setResult("");
-				} else {
-					// a failure keeps the partial text: minutes of streamed
-					// output are a usable draft, and the stopped-early
-					// panel offers the retry/keep decision (a retry or a
-					// save clears it)
-					const described = describeError(err);
-					onError(
-						described.kind === "unknown"
-							? described.message
-							: `${described.message} ${described.action ?? ""}`.trim()
-					);
+					if (previousPartial) {
+						// a cancelled RETRY: back to the draft the earlier
+						// attempt left, with its retry/keep decision
+						setResult(previousPartial.text);
+						dispatch({
+							type: "resultFailed",
+							message: previousPartial.reason ?? undefined
+						});
+					} else {
+						// the user asked to leave: drop the partial and
+						// return to the chat
+						setResult("");
+						dispatch({ type: "resultCancelled" });
+					}
+					return;
 				}
-				dispatch({ type: "resultFailed" });
+				// a failure keeps the partial text: minutes of streamed
+				// output are a usable draft, and the stopped-early panel
+				// offers the retry/keep decision (a retry or a save
+				// clears it). The reason goes to that panel too: the
+				// result view replaces the chat and its error banner.
+				const message = describedMessage(err);
+				onError(message);
+				if (streamed) {
+					stoppedPartialRef.current = { text: streamed, reason: message };
+				} else if (previousPartial) {
+					// the retry failed before writing anything: the earlier
+					// draft is still the best there is
+					setResult(previousPartial.text);
+				}
+				dispatch({ type: "resultFailed", message });
 			},
 			{
 				// the prose pass finished: render the markdown at once,
@@ -562,22 +741,32 @@ export function useChatSession(
 		parentIdea,
 		ideaId,
 		onError,
+		onAiRequestStarted,
 		conversationEndCallbacks,
 		currConversation,
 		setResult,
-		persistResult
+		persistResult,
+		unmountSignal
 	]);
 
 	const askADifferentQuestion = useCallback((): void => {
-		const isUser = true;
-		addConversationMessage(
-			ASK_A_DIFFERENT_QUESTION,
-			isUser,
-			currConversation,
-			setCurrConversation
-		);
+		if (!isSettled) return;
+		// an earlier request for a different question went unanswered
+		// (the coach call failed): ask again instead of stacking a second
+		// copy of the sentinel into the transcript
+		const last = currConversation.at(-1);
+		const alreadyAsked = last?.role === "user" && last.content === ASK_A_DIFFERENT_QUESTION;
+		if (!alreadyAsked) {
+			const isUser = true;
+			addConversationMessage(
+				ASK_A_DIFFERENT_QUESTION,
+				isUser,
+				currConversation,
+				setCurrConversation
+			);
+		}
 		dispatch({ type: "userMessageReady" });
-	}, [currConversation, setCurrConversation]);
+	}, [isSettled, currConversation, setCurrConversation]);
 
 	// one identity while the contents are unchanged (see the matching
 	// memo in useIdeaPersistence): the state fields still re-key the
@@ -594,6 +783,8 @@ export function useChatSession(
 			retrySaveResult,
 			askADifferentQuestion,
 			canReviseLastAnswer,
+			hasUnansweredUserTurn,
+			retryCoachResponse,
 			editLastUserMessage,
 			removeLastUserTurn
 		}),
@@ -605,6 +796,8 @@ export function useChatSession(
 			retrySaveResult,
 			askADifferentQuestion,
 			canReviseLastAnswer,
+			hasUnansweredUserTurn,
+			retryCoachResponse,
 			editLastUserMessage,
 			removeLastUserTurn
 		]
