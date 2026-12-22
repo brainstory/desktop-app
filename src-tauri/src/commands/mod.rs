@@ -30,9 +30,12 @@ pub(crate) async fn run_blocking_write<T: Send + 'static>(
 	label: &'static str,
 	work: impl FnOnce(&crate::AppState) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
+	// counted from here, not from when the blocking pool gets to it: a
+	// write still queued is one the exit path has to wait for too
+	let in_flight = crate::app::begin_write();
 	tauri::async_runtime::spawn_blocking(move || {
 		let state = app.state::<crate::AppState>();
-		guarded_write(&state, work)
+		guarded_write(in_flight, &state, work)
 	})
 	.await
 	.map_err(|e| format!("{label} task failed: {e}"))?
@@ -41,7 +44,11 @@ pub(crate) async fn run_blocking_write<T: Send + 'static>(
 /// The guard seam inside every `run_blocking_write` body: refuse once
 /// shutdown began, else run the body against the resolved state. Split
 /// out so the refusal itself is unit-testable without a Tauri app.
+/// `_in_flight` keeps the write counted until the body has returned; it
+/// was taken before the flag is read here, so the exit path (flag first,
+/// then wait for the count) either sees this write or has it refused.
 fn guarded_write<T>(
+	_in_flight: crate::app::WriteInFlight,
 	state: &crate::AppState,
 	work: impl FnOnce(&crate::AppState) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -52,6 +59,7 @@ fn guarded_write<T>(
 #[cfg(test)]
 mod shutdown_guard_tests {
 	use super::guarded_write;
+	use crate::app::{begin_write, writes_in_flight};
 	use crate::AppState;
 
 	#[test]
@@ -64,7 +72,9 @@ mod shutdown_guard_tests {
 		// before shutdown a guarded write body runs and writes
 		let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 		let ran_for_body = std::sync::Arc::clone(&ran);
-		guarded_write(&state, |state| {
+		guarded_write(begin_write(), &state, |state| {
+			// what the exit path waits for while this body runs
+			assert!(writes_in_flight() > 0, "a running write must be counted");
 			state
 				.db
 				.set_setting(crate::keys::setting::USER_NAME, "Ada")?;
@@ -81,7 +91,7 @@ mod shutdown_guard_tests {
 			.store(true, std::sync::atomic::Ordering::SeqCst);
 		let ran_for_body = std::sync::Arc::clone(&ran);
 		ran.store(false, std::sync::atomic::Ordering::SeqCst);
-		let err = guarded_write(&state, |state| {
+		let err = guarded_write(begin_write(), &state, |state| {
 			state
 				.db
 				.set_setting(crate::keys::setting::USER_NAME, "late")?;

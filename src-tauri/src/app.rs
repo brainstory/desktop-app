@@ -249,18 +249,21 @@ pub(crate) fn note_restart_requested() {
 static WRITES_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// One running guarded write; dropping it ends the count.
-// (allow: the write guard in commands/mod.rs is the intended caller)
-#[allow(dead_code)]
 pub(crate) struct WriteInFlight(());
 
 /// Count a guarded write as in flight. Take this BEFORE checking the
 /// shutdown flag: a write that then sees the flag clear is already
 /// visible to the exit path, which raises the flag first and only then
 /// waits for the count to drain.
-#[allow(dead_code)]
 pub(crate) fn begin_write() -> WriteInFlight {
 	WRITES_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 	WriteInFlight(())
+}
+
+/// How many guarded writes are running right now.
+#[cfg(test)]
+pub(crate) fn writes_in_flight() -> usize {
+	WRITES_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 impl Drop for WriteInFlight {
