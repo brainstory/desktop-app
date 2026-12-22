@@ -5,9 +5,11 @@
 //! `LlamaContext` borrows `LlamaModel`, so the two cannot both be
 //! fields of one struct - the constructor moves them into a worker
 //! thread instead, and [`LocalLlm`] keeps a request sender. The worker
-//! creates the context on its first request (the full-window KV
-//! allocation - 1.5-2.35 GB at 16k ctx - happens once per engine, not
-//! once per call) and reuses it: each request keeps the longest token
+//! creates the context as it starts, while the load still waits for it
+//! (the full-window KV allocation - 1.5-2.35 GB at 16k ctx - happens
+//! once per engine, not once per call, and a window that does not fit
+//! fails the LOAD, where the loader can roll back, instead of every
+//! later request) and reuses it: each request keeps the longest token
 //! prefix it shares with what the context already holds, drops the KV
 //! cells from the first differing token on, and decodes only the new
 //! tail. No per-call context build, and no `state_seq_get`/`state_seq_set`
@@ -39,33 +41,82 @@ use llama_cpp_2::token::LlamaToken;
 
 use super::external::truncate_at_boundary;
 use super::{
-	approx_tokens, effective_ctx_for, neutralize_turn_markers, prompt_budget,
-	MAX_NEW_TOKENS_RESPONSE, MAX_NEW_TOKENS_RESULT,
+	approx_tokens, effective_ctx_for, neutralize_turn_markers, prompt_budget, result_token_cap,
+	GenerationOutcome, StopReason, CONTEXT_TOO_SMALL_ERROR, MAX_NEW_TOKENS_RESPONSE,
 };
 use crate::types::ChatMessage;
 
-/// If no token completes for this long the generation is treated as
-/// stalled and aborted. Generously above even slow-CPU token times.
+/// If the worker reports no progress (a decoded prompt chunk or a
+/// sampled token) for this long, the generation is treated as stalled.
+/// Generously above even slow-CPU token and chunk times. The waiting
+/// side enforces it (see [`pump_reply`]): the worker is inside
+/// `llama_decode` while it matters and cannot check anything there.
 const GENERATION_IDLE_TIMEOUT_SECS: u64 = 120;
-/// Hard ceiling for one generation as a backstop; large enough that a
-/// healthy max-length result on a slow machine still finishes.
-const GENERATION_MAX_TOTAL_SECS: u64 = 900;
+/// The floor of the time ceiling for one generation; the ceiling itself
+/// grows with the work to do, see [`generation_time_ceiling`].
+const GENERATION_BASE_SECS: u64 = 900;
 /// Thinking models (MiniCPM5) emit `<think>` reasoning before the answer;
 /// reasoning tokens don't count against the answer budget but get this
 /// separate allowance so a model reasoning forever can't stall a chat.
 const MAX_THINK_TOKENS: u32 = 4096;
-/// Prompt tokens are decoded in chunks of this size so cancel/timeout
-/// checks stay responsive during long prompts.
+/// Prompt tokens are decoded in chunks of this size. The worker can
+/// only notice a cancel between two `llama_decode` calls (the pinned
+/// llama-cpp-2 exposes no abort callback), so the chunk bounds both the
+/// cancel delay and the gap between progress reports. Metal decodes 512
+/// tokens in well under a second; the CPU-only builds (everything but
+/// Apple Silicon - no GPU backend is compiled in there) use a small
+/// chunk, so a slow laptop at ~20 prompt tokens per second still reacts
+/// within a few seconds instead of 25.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const PROMPT_DECODE_CHUNK: usize = 512;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+const PROMPT_DECODE_CHUNK: usize = 64;
 /// How often the calling side of `generate()` polls the cancel flag
 /// while waiting for worker output. The worker cannot see the caller's
 /// `&AtomicBool` (it must not outlive the call), so cancellation is
 /// bridged: the caller copies the flag into the request's shared abort
-/// flag at this cadence - and on every arriving chunk - while the
-/// worker checks abort at every decode step the pre-thread code checked
-/// cancel at. Cancellation therefore stays as responsive as before,
-/// plus at most one interval.
+/// flag at this cadence - and on every arriving message - while the
+/// worker checks abort between decode steps.
 const CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long a cancelled call still waits for the worker to acknowledge
+/// (it notices between two decode steps). Past this the call returns
+/// "generation cancelled" on its own, so a decode that is slow - or
+/// never returns - cannot hold the caller.
+const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The time ceiling for one generation: a backstop only - stalls are
+/// caught by the idle timeout - so it scales with the work instead of
+/// ending healthy runs on slow machines. A fixed 900 s covered reading
+/// the prompt AND writing a 4096-token document, which needs 4.6
+/// tokens/s with no prompt at all. The base plus a second per four
+/// prompt tokens still to decode and a second per token the model may
+/// write keeps any machine that manages 4 prompt tokens/s and 1 output
+/// token/s inside it.
+pub(super) fn generation_time_ceiling(
+	prompt_tokens: usize,
+	output_cap: u32,
+) -> std::time::Duration {
+	std::time::Duration::from_secs(
+		GENERATION_BASE_SECS
+			.saturating_add(prompt_tokens as u64 / 4)
+			.saturating_add(u64::from(output_cap)),
+	)
+}
+
+/// Prompt room reserved for hidden reasoning, on top of the answer
+/// budget. Without it a chat that fills the window to its budget leaves
+/// a reasoning model ~300 tokens for reasoning AND answer, which it
+/// spends on the reasoning. Gemma does not reason, and Qwen3.5 prompts
+/// close an empty think block (see [`skip_default_thinking`]); every
+/// other architecture gets an eighth of the window, capped at the
+/// reasoning allowance itself.
+pub(super) fn think_reserve_for(architecture: &str, built_ctx: u32) -> u32 {
+	if architecture.starts_with("gemma") || architecture.starts_with("qwen35") {
+		0
+	} else {
+		MAX_THINK_TOKENS.min(built_ctx / 8)
+	}
+}
 
 /// How a live KV cache lines up with the next prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +129,20 @@ pub(super) struct KvReuse {
 }
 
 impl KvReuse {
+	/// The plan once the context was asked to drop its cells from
+	/// `decode_from` on. `removed` is llama.cpp's answer: recurrent and
+	/// hybrid memories (Qwen3.5) refuse a partial tail removal and then
+	/// remove NOTHING, so the only consistent continuation is a full
+	/// clear and a full decode - decoding from the split against cells
+	/// that are still there fails with inconsistent positions.
+	pub(super) fn after_tail_removal(self, removed: bool) -> KvReuse {
+		if removed {
+			self
+		} else {
+			KvReuse { decode_from: 0 }
+		}
+	}
+
 	/// The cells the context holds once the tail has decoded through
 	/// prompt position `decoded_to`: the surviving prefix plus however
 	/// much of the tail actually decoded. The worker maintains this same
@@ -162,8 +227,57 @@ struct GenRequest {
 enum WorkerMsg {
 	/// One think-filtered piece of the response, delivered as produced.
 	Chunk(String),
-	/// The generation outcome: final text plus prompt token count.
-	Done(Result<(String, usize), String>),
+	/// The worker made progress without visible text: it picked the
+	/// request up, decoded a prompt chunk, or sampled a reasoning token.
+	/// Feeds the caller's idle timeout.
+	Progress,
+	/// The generation outcome.
+	Done(Result<WorkerDone, String>),
+}
+
+/// What the worker hands back for a finished generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkerDone {
+	/// The final, think-filtered text.
+	text: String,
+	/// Prompt token count.
+	n_prompt: usize,
+	stop: StopReason,
+}
+
+/// A failed generation on the worker.
+struct WorkerFailure {
+	message: String,
+	/// The context can no longer be trusted (a failed decode: Metal
+	/// latches an error state that only a new context clears) and must
+	/// be rebuilt before the next request.
+	reset_context: bool,
+}
+
+impl From<String> for WorkerFailure {
+	fn from(message: String) -> Self {
+		Self {
+			message,
+			reset_context: false,
+		}
+	}
+}
+
+impl From<&str> for WorkerFailure {
+	fn from(message: &str) -> Self {
+		message.to_string().into()
+	}
+}
+
+impl WorkerFailure {
+	/// A failed `llama_decode`. Only "no KV slot" leaves the context
+	/// usable; any other failure may have poisoned the backend.
+	fn decode(what: &str, error: llama_cpp_2::DecodeError) -> Self {
+		Self {
+			message: format!("{what}: {error}"),
+			reset_context: !matches!(error, llama_cpp_2::DecodeError::NoKvCacheSlot),
+		}
+	}
 }
 
 pub struct LocalLlm {
@@ -211,8 +325,10 @@ impl LocalLlm {
 		requested_ctx: u32,
 		on_progress: Option<Box<dyn FnMut(f32) -> bool + Send>>,
 	) -> Result<Self, String> {
-		// Offload every layer to the GPU when a backend (Metal/Vulkan) exists;
-		// llama.cpp falls back to CPU compute automatically otherwise.
+		// Ask for every layer on the GPU. Only the Apple Silicon build has
+		// a GPU backend (llama-cpp-2 enables Metal there by itself); no
+		// Vulkan or CUDA feature is compiled in, so on Windows, Linux and
+		// Intel Macs this is a no-op and everything runs on the CPU.
 		let mut params = LlamaModelParams::default().with_n_gpu_layers(u32::MAX);
 		if let Some(on_progress) = on_progress {
 			params = params.with_progress_callback(on_progress);
@@ -237,18 +353,54 @@ impl LocalLlm {
 				 effective context: {built_ctx}"
 			);
 		}
-		// The worker owns model + backend and, from its first request,
-		// the persistent context (they cannot live in this struct:
-		// LlamaContext borrows LlamaModel - see the module doc).
+		// Which device the model actually runs on, for bug reports: a slow
+		// machine cannot be diagnosed from "model loaded" alone.
+		let devices: Vec<String> = llama_cpp_2::list_llama_ggml_backend_devices()
+			.into_iter()
+			.map(|device| format!("{} ({})", device.name, device.backend))
+			.collect();
+		log::info!(
+			"model {model_id} loaded; GPU offload {}; compute devices: {}",
+			if backend.supports_gpu_offload() {
+				"available"
+			} else {
+				"unavailable (CPU only)"
+			},
+			if devices.is_empty() {
+				"none listed".to_string()
+			} else {
+				devices.join(", ")
+			}
+		);
+		// The worker owns model + backend and the persistent context
+		// (they cannot live in this struct: LlamaContext borrows
+		// LlamaModel - see the module doc).
 		let (tx, rx) = mpsc::channel();
+		let (ready_tx, ready_rx) = mpsc::channel();
 		std::thread::Builder::new()
 			.name("llm-inference".to_string())
 			.spawn({
 				let model = Arc::clone(&model);
 				let backend = Arc::clone(&backend);
-				move || inference_worker(&model, &backend, built_ctx, rx)
+				move || inference_worker(&model, &backend, built_ctx, rx, &ready_tx)
 			})
 			.map_err(|e| format!("failed to spawn the inference thread: {e}"))?;
+		// The context (KV cache and compute buffers for the whole window)
+		// is allocated by the worker before it serves anything. Wait for
+		// it: a window this machine cannot hold must fail the load - where
+		// the caller can report it and roll back to the previous engine -
+		// not every later message.
+		match ready_rx.recv() {
+			Ok(Ok(())) => {}
+			Ok(Err(e)) => {
+				return Err(format!(
+					"failed to create a {built_ctx}-token context for {model_id} ({e}). \
+					 The context window may be too large for this machine's memory; \
+					 choose a smaller one under Settings > AI Models."
+				));
+			}
+			Err(_) => return Err("the inference thread stopped while starting".into()),
+		}
 		Ok(Self {
 			model,
 			model_id: model_id.to_string(),
@@ -392,16 +544,22 @@ impl LocalLlm {
 	}
 
 	/// Build the final prompt, dropping older middle messages until it fits
-	/// into the context window this engine was built for, with room for
-	/// `max_new_tokens`. The budget derives from `built_ctx`, so a larger
-	/// configured window automatically truncates less.
+	/// `budget` tokens (the window this engine was built for minus the
+	/// generation budget, so a larger configured window automatically
+	/// truncates less).
+	///
+	/// `truncate_last` allows the last resort of cutting the final
+	/// message's tail. That is right for a chat (one oversized paste) and
+	/// wrong for a summary, whose single message ends with the newest
+	/// turns and the closing `</t>`: a summary that still does not fit
+	/// after its own fit is an error.
 	fn build_prompt(
 		&self,
 		system: &str,
 		messages: &[ChatMessage],
-		max_new_tokens: u32,
+		budget: usize,
+		truncate_last: bool,
 	) -> Result<String, String> {
-		let budget = prompt_budget(self.built_ctx, max_new_tokens);
 		// An oversized system prompt (a huge feedback idea) can never be
 		// trimmed by dropping turns: say so instead of failing inside the
 		// decoder with a cryptic error.
@@ -426,6 +584,9 @@ impl LocalLlm {
 		let mut msgs: Vec<ChatMessage> = fitted;
 		let mut prompt = self.apply_template(system, &msgs)?;
 		let mut n_tokens = self.count_tokens(&prompt)?;
+		if n_tokens > budget && !truncate_last {
+			return Err(CONTEXT_TOO_SMALL_ERROR.into());
+		}
 
 		// Even with only the opening + final message left, one oversized
 		// paste can exceed the budget. Hard-truncate the final message
@@ -463,21 +624,9 @@ impl LocalLlm {
 		Ok(prompt)
 	}
 
-	/// Run generation, streaming pieces through `on_chunk`. Blocking and
-	/// CPU/GPU heavy; run on a dedicated thread. Returns the final text,
-	/// the prompt token count (for the telemetry fields the command layer
-	/// reports) and how many transcript turns a summary fit had to drop
-	/// (0 for chat turns).
-	///
-	/// `summary_render` (Some = this is a summary generation) serializes the
-	/// fitted conversation into the single summary message: the turns are
-	/// fitted to this engine's context BEFORE serialization (see
-	/// [`crate::llm::fit_summary_turns`]), so an oversized session loses
-	/// its oldest turns instead of having its newest cut off mid-JSON.
-	///
-	/// The prompt is assembled here (the model is Sync); the tokens then
-	/// go to the persistent-context worker, and this call blocks in
-	/// [`pump_reply`] streaming the worker's chunks back out.
+	/// [`Self::generate_detailed`] in the tuple shape the command layer
+	/// consumes: the final text, the prompt token count and how many
+	/// transcript turns a summary fit had to drop (0 for chat turns).
 	#[allow(clippy::too_many_arguments)]
 	pub fn generate(
 		&self,
@@ -486,44 +635,109 @@ impl LocalLlm {
 		summary_render: Option<super::SummaryRenderRef<'_>>,
 		cancel: &AtomicBool,
 		temperature_override: Option<f32>,
-		mut on_chunk: impl FnMut(String),
+		on_chunk: impl FnMut(String),
 	) -> Result<(String, usize, usize), String> {
+		let outcome = self.generate_detailed(
+			system,
+			messages,
+			summary_render,
+			cancel,
+			temperature_override,
+			on_chunk,
+		)?;
+		Ok((
+			outcome.text,
+			outcome.prompt_tokens.unwrap_or(0),
+			outcome.dropped_turns,
+		))
+	}
+
+	/// Run generation, streaming pieces through `on_chunk`. Blocking and
+	/// CPU/GPU heavy; run on a dedicated thread. Returns the final text
+	/// with the prompt token count, what a summary fit had to drop or
+	/// shorten, and why the output ended.
+	///
+	/// `summary_render` (Some = this is a summary generation) serializes the
+	/// fitted conversation into the single summary message: the turns are
+	/// fitted to this engine's context BEFORE serialization (see
+	/// [`crate::llm::fit_summary_turns`]), so an oversized session loses
+	/// its oldest turns instead of having its newest cut off mid-JSON. The
+	/// fit measures the whole templated prompt - system prompt and chat
+	/// scaffolding included - so what it accepts is what gets decoded.
+	///
+	/// The prompt is assembled here (the model is Sync); the tokens then
+	/// go to the persistent-context worker, and this call blocks in
+	/// [`pump_reply`] streaming the worker's chunks back out.
+	#[allow(clippy::too_many_arguments)]
+	pub fn generate_detailed(
+		&self,
+		system: &str,
+		messages: &[ChatMessage],
+		summary_render: Option<super::SummaryRenderRef<'_>>,
+		cancel: &AtomicBool,
+		temperature_override: Option<f32>,
+		mut on_chunk: impl FnMut(String),
+	) -> Result<GenerationOutcome, String> {
 		let summarize = summary_render.is_some();
 		let max_new = if summarize {
-			MAX_NEW_TOKENS_RESULT
+			result_token_cap(self.built_ctx)
 		} else {
 			MAX_NEW_TOKENS_RESPONSE
 		};
-		let (messages, dropped_turns) = match summary_render {
-			Some(render) => {
-				let budget = prompt_budget(self.built_ctx, max_new);
-				let count = |s: &str| self.count_tokens(s).unwrap_or_else(|_| approx_tokens(s));
-				let (fitted, dropped) =
-					crate::llm::fit_summary_turns(messages, budget, &count, render);
-				(
-					vec![ChatMessage {
-						role: "user".into(),
-						content: render(&fitted),
-					}],
-					dropped,
-				)
-			}
-			None => (messages.to_vec(), 0),
-		};
+		let budget = prompt_budget(
+			self.built_ctx,
+			max_new.saturating_add(think_reserve_for(&self.architecture, self.built_ctx)),
+		);
 		// User/imported content must never tokenize into control tokens:
 		// the pinned llama-cpp-2 tokenizes with parse_special=true and has
 		// no special-off API, so neutralize the marker spellings in the
 		// content (our own scaffolding is added by the chat template,
 		// after this point, and stays intact).
 		let system = neutralize_turn_markers(system);
-		let messages: Vec<ChatMessage> = messages
-			.iter()
-			.map(|m| ChatMessage {
-				role: m.role.clone(),
-				content: neutralize_turn_markers(&m.content),
-			})
-			.collect();
-		let prompt = self.build_prompt(&system, &messages, max_new)?;
+		let as_user_message = |content: &str| {
+			vec![ChatMessage {
+				role: "user".into(),
+				content: neutralize_turn_markers(content),
+			}]
+		};
+		let (messages, dropped_turns, shortened_turns) = match summary_render {
+			Some(render) => {
+				// Count what will really be decoded: the rendered message
+				// inside the chat template, beside the system prompt. Fitting
+				// the bare message against the whole budget let the system
+				// prompt (which carries the parent idea in a continuation)
+				// push the newest turns back out.
+				let count = |rendered: &str| {
+					self.apply_template(&system, &as_user_message(rendered))
+						.and_then(|prompt| self.count_tokens(&prompt))
+						.unwrap_or_else(|_| approx_tokens(&system) + approx_tokens(rendered))
+				};
+				let fit = crate::llm::fit_summary_turns(messages, budget, &count, render)?;
+				if fit.shortened > 0 {
+					log::warn!(
+						"shortened {} oversized turn(s) to fit the summary into the context",
+						fit.shortened
+					);
+				}
+				(
+					as_user_message(&render(&fit.turns)),
+					fit.dropped,
+					fit.shortened,
+				)
+			}
+			None => (
+				messages
+					.iter()
+					.map(|m| ChatMessage {
+						role: m.role.clone(),
+						content: neutralize_turn_markers(&m.content),
+					})
+					.collect(),
+				0,
+				0,
+			),
+		};
+		let prompt = self.build_prompt(&system, &messages, budget, !summarize)?;
 		let tokens = self.tokenize_prompt(&prompt);
 		if tokens.is_empty() {
 			return Err(
@@ -546,8 +760,44 @@ impl LocalLlm {
 				reply: reply_tx,
 			})
 			.map_err(|_| "the inference worker is not running".to_string())?;
-		let (output, n_prompt) = pump_reply(reply_rx, cancel, &abort, &mut on_chunk)?;
-		Ok((output, n_prompt, dropped_turns))
+		let done = pump_reply(
+			reply_rx,
+			cancel,
+			&abort,
+			&mut on_chunk,
+			PumpLimits::production(),
+		)?;
+		if done.stop != StopReason::Complete {
+			log::warn!(
+				"generation ended before the model finished ({:?}); the text may be cut off",
+				done.stop
+			);
+		}
+		Ok(GenerationOutcome {
+			text: done.text,
+			prompt_tokens: Some(done.n_prompt),
+			dropped_turns,
+			shortened_turns,
+			stop: done.stop,
+		})
+	}
+}
+
+/// The waits [`pump_reply`] enforces; tests inject small ones.
+#[derive(Clone, Copy)]
+struct PumpLimits {
+	/// Longest silence from a worker that has started on the request.
+	idle: std::time::Duration,
+	/// Longest wait for a cancelled worker to acknowledge.
+	cancel_grace: std::time::Duration,
+}
+
+impl PumpLimits {
+	fn production() -> Self {
+		Self {
+			idle: std::time::Duration::from_secs(GENERATION_IDLE_TIMEOUT_SECS),
+			cancel_grace: CANCEL_GRACE,
+		}
 	}
 }
 
@@ -557,59 +807,96 @@ impl LocalLlm {
 ///
 /// While waiting, the call's `cancel` flag is polled and copied into
 /// `abort`, which is what the worker checks - see
-/// [`CANCEL_POLL_INTERVAL`]. Once abort is set the loop still waits for
-/// the worker's `Done` (it notices abort at its next decode-step check,
-/// bounded by one chunk), so a cancelled call returns the same
-/// "generation cancelled" error the inline loop used to.
+/// [`CANCEL_POLL_INTERVAL`]. The worker notices abort between two decode
+/// steps and answers with its own "generation cancelled"; the loop
+/// waits for that for [`PumpLimits::cancel_grace`] at most (a request
+/// the worker has not even started on returns at once), then returns
+/// the same error itself.
+///
+/// The idle timeout lives here too. The worker is inside `llama_decode`
+/// while a decode stalls and can check nothing; this side sees that no
+/// message arrived. The clock starts with the worker's first message,
+/// so a request queued behind another generation is not "stalled". On
+/// expiry the abort flag is raised - if the decode ever returns, the
+/// worker drops the request - and the call fails.
 fn pump_reply(
 	reply: mpsc::Receiver<WorkerMsg>,
 	cancel: &AtomicBool,
 	abort: &AtomicBool,
 	on_chunk: &mut dyn FnMut(String),
-) -> Result<(String, usize), String> {
-	let cancelled = || {
-		if cancel.load(Ordering::Relaxed) {
-			abort.store(true, Ordering::Relaxed);
-		}
-	};
+	limits: PumpLimits,
+) -> Result<WorkerDone, String> {
+	// when the worker last reported anything (None: still queued)
+	let mut last_progress: Option<std::time::Instant> = None;
+	let mut cancelled_at: Option<std::time::Instant> = None;
 	loop {
 		// The short timeout keeps the cancel poll running even while the
 		// worker is deep in a (chunked) prompt decode and emits nothing.
 		match reply.recv_timeout(CANCEL_POLL_INTERVAL) {
 			Ok(WorkerMsg::Chunk(piece)) => {
-				cancelled();
+				last_progress = Some(std::time::Instant::now());
 				on_chunk(piece);
 			}
+			Ok(WorkerMsg::Progress) => last_progress = Some(std::time::Instant::now()),
 			Ok(WorkerMsg::Done(result)) => return result,
-			Err(mpsc::RecvTimeoutError::Timeout) => cancelled(),
-			// The worker thread died mid-request - only a panic can do
-			// this; every decode error is a normal Done - and its context
-			// died with it. Fail instead of hanging; later calls fail at
-			// send with "the inference worker is not running".
+			Err(mpsc::RecvTimeoutError::Timeout) => {}
+			// The worker thread died mid-request and its context died
+			// with it. Fail instead of hanging; later calls fail at send
+			// with "the inference worker is not running".
 			Err(mpsc::RecvTimeoutError::Disconnected) => {
 				return Err("the inference worker stopped unexpectedly".into());
 			}
 		}
+		if cancel.load(Ordering::Relaxed) {
+			abort.store(true, Ordering::Relaxed);
+			let since = *cancelled_at.get_or_insert_with(std::time::Instant::now);
+			// not started: the worker drops an aborted request as soon as
+			// it reaches it, nothing to wait for
+			if last_progress.is_none() || since.elapsed() >= limits.cancel_grace {
+				return Err("generation cancelled".into());
+			}
+		} else if last_progress.is_some_and(|at| at.elapsed() > limits.idle) {
+			abort.store(true, Ordering::Relaxed);
+			return Err(format!(
+				"generation stalled (no progress for {}s)",
+				limits.idle.as_secs()
+			));
+		}
 	}
 }
 
-/// The inference worker: owns the model and (from its first request on)
-/// the persistent context, serving requests strictly one at a time in
-/// channel order. Exits when every request sender drops - the last
-/// `Arc<LocalLlm>` going away - after finishing any in-flight request
-/// (see the module doc). Nothing here blocks on anything but the
-/// channel, so shutdown is prompt.
+/// The inference worker: owns the model and the persistent context,
+/// serving requests strictly one at a time in channel order. Exits when
+/// every request sender drops - the last `Arc<LocalLlm>` going away -
+/// after finishing any in-flight request (see the module doc). Nothing
+/// here blocks on anything but the channel, so shutdown is prompt.
+///
+/// The context is created before the first request is served and the
+/// result reported through `ready`: the load waits for it, so a window
+/// that cannot be allocated fails the load (see
+/// [`LocalLlm::load_with_progress`]).
 fn inference_worker(
 	model: &LlamaModel,
 	backend: &LlamaBackend,
 	built_ctx: u32,
 	requests: mpsc::Receiver<GenRequest>,
+	ready: &mpsc::Sender<Result<(), String>>,
 ) {
-	// Created on the first request (and retried if creation fails): the
-	// full-window KV allocation happens once per engine, not per call.
-	// The context borrows `model`, which is why all of this lives on
-	// this thread rather than in LocalLlm.
-	let mut ctx: Option<LlamaContext> = None;
+	// The full-window KV allocation happens once per engine, not per
+	// call. The context borrows `model`, which is why all of this lives
+	// on this thread rather than in LocalLlm. The slot is emptied when a
+	// failed decode or a panic leaves the context untrustworthy; the
+	// next request then builds a fresh one.
+	let mut ctx: Option<LlamaContext> = match new_context(backend, model, built_ctx) {
+		Ok(ctx) => {
+			let _ = ready.send(Ok(()));
+			Some(ctx)
+		}
+		Err(e) => {
+			let _ = ready.send(Err(e.to_string()));
+			return;
+		}
+	};
 	// Mirror of the cells the context actually holds (seq 0, positions
 	// 0..len) - the prefix the next request reuses. It replaces the old
 	// captured-state `GenerationState` and is only ever extended as
@@ -626,22 +913,48 @@ fn inference_worker(
 			abort: cancel,
 			reply,
 		} = req;
-		let result = generate_on_context(
-			model,
-			backend,
-			built_ctx,
-			&mut ctx,
-			&mut held,
-			&tokens,
-			max_new,
-			summarize,
-			temperature_override,
-			&cancel,
-			&reply,
-		);
-		// A dropped receiver (the caller's thread panicked) is not an
-		// error for the worker: the context is simply done with this
-		// request and moves on.
+		// A panic must not take the worker down: the engine would stay in
+		// its slot looking ready while every later request failed, and
+		// re-selecting the same model would not reload it. Catch it, give
+		// up the context it happened on, and keep serving.
+		let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			generate_on_context(
+				model,
+				backend,
+				built_ctx,
+				&mut ctx,
+				&mut held,
+				&tokens,
+				max_new,
+				summarize,
+				temperature_override,
+				&cancel,
+				&reply,
+			)
+		}));
+		let result = match outcome {
+			Ok(Ok(done)) => Ok(done),
+			Ok(Err(failure)) => {
+				if failure.reset_context {
+					log::warn!(
+						"rebuilding the inference context after: {}",
+						failure.message
+					);
+					ctx = None;
+					held.clear();
+				}
+				Err(failure.message)
+			}
+			Err(_) => {
+				log::error!("the inference worker panicked; rebuilding its context");
+				ctx = None;
+				held.clear();
+				Err("the model hit an internal error; please try again".to_string())
+			}
+		};
+		// A dropped receiver (the caller's thread panicked, or it stopped
+		// waiting after a cancel) is not an error for the worker: the
+		// context is simply done with this request and moves on.
 		let _ = reply.send(WorkerMsg::Done(result));
 	}
 }
@@ -676,10 +989,13 @@ fn new_context<'m>(
 
 /// Decode + sample one request against the persistent context. This is
 /// the worker half of the old `generate()`: KV reuse from the first
-/// differing token, chunked prompt decode with cancel/stall/total-time
-/// checks, the sampling chain, and the think-filtered streaming loop.
-/// On cancel or failure the context simply keeps the cells it decoded
-/// (`held` records exactly those), so the next request reuses them.
+/// differing token, chunked prompt decode with cancel and time-ceiling
+/// checks between chunks (stalls are caught by the caller, see
+/// [`pump_reply`]), the sampling chain, and the think-filtered
+/// streaming loop.
+/// On cancel the context simply keeps the cells it decoded (`held`
+/// records exactly those), so the next request reuses them; a failed
+/// decode instead asks the worker to rebuild the context.
 #[allow(clippy::too_many_arguments)]
 fn generate_on_context<'m>(
 	model: &'m LlamaModel,
@@ -693,25 +1009,25 @@ fn generate_on_context<'m>(
 	temperature_override: Option<f32>,
 	cancel: &AtomicBool,
 	reply: &mpsc::Sender<WorkerMsg>,
-) -> Result<(String, usize), String> {
+) -> Result<WorkerDone, WorkerFailure> {
 	let n_prompt = tokens.len();
+	// picked up: the caller's idle clock starts now
+	let _ = reply.send(WorkerMsg::Progress);
+	if cancel.load(Ordering::Relaxed) {
+		return Err("generation cancelled".into());
+	}
 	let ctx = match ctx_slot {
 		Some(ctx) => ctx,
 		None => {
-			// A failed creation leaves the slot empty, so the next
-			// request retries - matching the per-call creation this
-			// replaced, where every generate() got its own chance.
+			// The slot is empty after a failed decode or a panic gave the
+			// previous context up. A failed creation leaves it empty, so
+			// the next request retries.
 			let ctx = new_context(backend, model, built_ctx)
 				.map_err(|e| format!("failed to create context: {e}"))?;
 			ctx_slot.insert(ctx)
 		}
 	};
-
-	let started = std::time::Instant::now();
-	let mut last_progress = std::time::Instant::now();
-	let stalled =
-		|| format!("generation stalled (no progress for {GENERATION_IDLE_TIMEOUT_SECS}s)");
-	let overdue = || format!("generation timed out after {GENERATION_MAX_TOTAL_SECS}s");
+	let _ = reply.send(WorkerMsg::Progress);
 
 	// Reuse the live KV from the first differing token: keep the common
 	// prefix (minus its final token, which re-decodes for fresh logits),
@@ -719,10 +1035,24 @@ fn generate_on_context<'m>(
 	// (or an empty cache) keeps nothing - the equivalent of the fresh
 	// context this path used to build, expressed as the same clear from
 	// position 0.
-	let mut reuse = plan_kv_reuse(held, tokens).unwrap_or(KvReuse { decode_from: 0 });
-	if let Err(e) = ctx.clear_kv_cache_seq(Some(0), Some(reuse.decode_from as u32), None) {
-		log::warn!("KV truncation failed; decoding full prompt: {e:?}");
-		reuse.decode_from = 0;
+	let planned = plan_kv_reuse(held, tokens).unwrap_or(KvReuse { decode_from: 0 });
+	// Ok(false) is llama.cpp refusing the removal (and removing nothing):
+	// recurrent/hybrid memories such as Qwen3.5's cannot roll back a
+	// partial tail. Err is only an out-of-range position. Either way the
+	// cells past the split are still there, so decoding from it would be
+	// rejected as inconsistent positions: clear everything and decode
+	// the whole prompt.
+	let removed = ctx.clear_kv_cache_seq(Some(0), Some(planned.decode_from as u32), None);
+	let tail_removed = matches!(removed, Ok(true));
+	let reuse = planned.after_tail_removal(tail_removed);
+	if !tail_removed {
+		log::info!(
+			"the context could not drop its cells from position {} ({removed:?}); \
+			 clearing it and decoding the full prompt",
+			planned.decode_from
+		);
+		ctx.clear_kv_cache();
+		held.clear();
 	} else if reuse.decode_from > 0 {
 		log::info!(
 			"reusing KV cache: {} cached tokens, decoding {} new",
@@ -736,9 +1066,19 @@ fn generate_on_context<'m>(
 	*held = reuse.mirror_after(held, tokens, reuse.decode_from);
 	let decode_from = reuse.decode_from;
 
-	// Decode the (possibly partial) prompt in chunks: cancel stays
-	// responsive and a stalled decode aborts instead of hanging the
-	// whole budget. The KV prefix is already in the context.
+	// Absolute backstop across answer + reasoning tokens; can never
+	// overflow the context window regardless of prompt length.
+	let total_cap = max_new
+		.saturating_add(MAX_THINK_TOKENS)
+		.min((built_ctx - 1).saturating_sub(tokens.len() as u32));
+	let started = std::time::Instant::now();
+	let ceiling = generation_time_ceiling(n_prompt - decode_from, total_cap);
+	let overdue = || format!("generation timed out after {}s", ceiling.as_secs());
+
+	// Decode the (possibly partial) prompt in chunks: the cancel flag is
+	// checked between chunks, and each decoded chunk is reported so the
+	// caller's idle timeout can tell a slow prompt from a stalled decode.
+	// The KV prefix is already in the context.
 	let mut batch = LlamaBatch::new(PROMPT_DECODE_CHUNK, 1);
 	for (offset, chunk) in tokens[decode_from..]
 		.chunks(PROMPT_DECODE_CHUNK)
@@ -747,11 +1087,8 @@ fn generate_on_context<'m>(
 		if cancel.load(Ordering::Relaxed) {
 			return Err("generation cancelled".into());
 		}
-		if last_progress.elapsed() > std::time::Duration::from_secs(GENERATION_IDLE_TIMEOUT_SECS) {
-			return Err(stalled());
-		}
-		if started.elapsed() > std::time::Duration::from_secs(GENERATION_MAX_TOTAL_SECS) {
-			return Err(overdue());
+		if started.elapsed() > ceiling {
+			return Err(overdue().into());
 		}
 		batch.clear();
 		for (i, token) in chunk.iter().enumerate() {
@@ -762,10 +1099,10 @@ fn generate_on_context<'m>(
 				.map_err(|e| e.to_string())?;
 		}
 		ctx.decode(&mut batch)
-			.map_err(|e| format!("prompt decode failed: {e}"))?;
+			.map_err(|e| WorkerFailure::decode("prompt decode failed", e))?;
 		// the chunk's cells are now live in the context
 		held.extend_from_slice(chunk);
-		last_progress = std::time::Instant::now();
+		let _ = reply.send(WorkerMsg::Progress);
 	}
 
 	// The shared sampling profile (llm::Sampling): penalties and
@@ -796,28 +1133,30 @@ fn generate_on_context<'m>(
 	let mut think_filter = ThinkFilter::new();
 	let mut generated: u32 = 0;
 	let mut answer_tokens: u32 = 0;
-	// Absolute backstop across answer + reasoning tokens; can never
-	// overflow the context window regardless of prompt length.
-	let total_cap = max_new
-		.saturating_add(MAX_THINK_TOKENS)
-		.min((built_ctx - 1).saturating_sub(tokens.len() as u32));
 	let mut pos = tokens.len() as i32;
+	// why the loop ended; every break below sets it
+	let stop;
 
 	loop {
 		if cancel.load(Ordering::Relaxed) {
 			return Err("generation cancelled".into());
 		}
-		if last_progress.elapsed() > std::time::Duration::from_secs(GENERATION_IDLE_TIMEOUT_SECS) {
-			return Err(stalled());
-		}
-		if started.elapsed() > std::time::Duration::from_secs(GENERATION_MAX_TOTAL_SECS) {
-			return Err(overdue());
+		if started.elapsed() > ceiling {
+			// the backstop, not a stall: keep what was written and say it
+			// is incomplete rather than throw a long document away
+			if output.trim().is_empty() {
+				return Err(overdue().into());
+			}
+			stop = StopReason::Incomplete;
+			break;
 		}
 		let token = sampler.sample(ctx, -1);
 		if vocab.is_eog(token) {
+			stop = StopReason::Complete;
 			break;
 		}
 		// a token with no text piece yields no bytes; it is still fed back
+		let mut streamed = false;
 		let piece = decode_piece(&mut decoder, &vocab.token_to_piece(token, false, None))?;
 		if !piece.is_empty() {
 			let safe = think_filter.push(&piece);
@@ -828,11 +1167,16 @@ fn generate_on_context<'m>(
 				output.push_str(&safe);
 				let _ = reply.send(WorkerMsg::Chunk(safe));
 				answer_tokens += 1;
+				streamed = true;
 			}
 		}
+		if !streamed {
+			// a reasoning (or textless) token: still progress
+			let _ = reply.send(WorkerMsg::Progress);
+		}
 		generated += 1;
-		last_progress = std::time::Instant::now();
 		if answer_tokens >= max_new || generated >= total_cap {
+			stop = StopReason::Length;
 			break;
 		}
 
@@ -841,18 +1185,36 @@ fn generate_on_context<'m>(
 			.add(token, pos, &[0], true)
 			.map_err(|e| e.to_string())?;
 		ctx.decode(&mut batch)
-			.map_err(|e| format!("decode failed: {e}"))?;
+			.map_err(|e| WorkerFailure::decode("decode failed", e))?;
 		held.push(token);
 		pos += 1;
 	}
 
+	let unfinished_reasoning = think_filter.in_think();
 	let tail = think_filter.finish();
 	if !tail.is_empty() {
 		output.push_str(&tail);
 		let _ = reply.send(WorkerMsg::Chunk(tail));
 	}
 
-	Ok((output, n_prompt))
+	// An empty reply is a failed generation, as it is for the external
+	// engine: the model ended at once, or spent the whole budget inside
+	// an unterminated reasoning block. Returning Ok would store an empty
+	// assistant message.
+	if output.trim().is_empty() {
+		return Err(if unfinished_reasoning {
+			"the model ran out of room while reasoning and wrote no answer; please try again"
+		} else {
+			"the model returned an empty reply; please try again"
+		}
+		.into());
+	}
+
+	Ok(WorkerDone {
+		text: output,
+		n_prompt,
+		stop,
+	})
 }
 
 /// Qwen3.5 reasons in a `<think>` block before every answer unless its
@@ -879,6 +1241,11 @@ fn skip_default_thinking(architecture: &str, mut prompt: String) -> String {
 pub(super) struct ThinkFilter {
 	buffer: String,
 	in_think: bool,
+	/// A think block just closed: whitespace is dropped until the answer's
+	/// first visible character, also when it arrives in later pieces.
+	skip_whitespace: bool,
+	/// Whether any think block was opened.
+	saw_think: bool,
 }
 
 const THINK_OPEN: &str = "<think>";
@@ -889,7 +1256,19 @@ impl ThinkFilter {
 		Self {
 			buffer: String::new(),
 			in_think: false,
+			skip_whitespace: false,
+			saw_think: false,
 		}
+	}
+
+	/// Inside a think block that has not closed (yet).
+	pub(super) fn in_think(&self) -> bool {
+		self.in_think
+	}
+
+	/// Whether the stream carried any reasoning block so far.
+	pub(super) fn saw_think(&self) -> bool {
+		self.saw_think
 	}
 
 	/// Feed one decoded piece; returns whatever is now safe to emit.
@@ -911,15 +1290,24 @@ impl ThinkFilter {
 				};
 				self.buffer.drain(..i + THINK_CLOSE.len());
 				self.in_think = false;
-				// The answer starts after the whitespace following the tag.
+				// The answer starts after the whitespace following the tag,
+				// which usually arrives as a piece of its own.
+				self.skip_whitespace = true;
+				continue;
+			}
+			if self.skip_whitespace {
 				let ws = self.buffer.len() - self.buffer.trim_start().len();
 				self.buffer.drain(..ws);
-				continue;
+				if self.buffer.is_empty() {
+					break; // nothing but whitespace so far
+				}
+				self.skip_whitespace = false;
 			}
 			if let Some(i) = self.buffer.find(THINK_OPEN) {
 				out.push_str(&self.buffer[..i]);
 				self.buffer.drain(..i + THINK_OPEN.len());
 				self.in_think = true;
+				self.saw_think = true;
 				continue;
 			}
 			// Hold back a suffix that could be the start of `<think>`; the
@@ -956,7 +1344,7 @@ impl ThinkFilter {
 /// the worker's side of the reply channel.
 #[cfg(test)]
 mod pump_tests {
-	use super::{pump_reply, WorkerMsg};
+	use super::{pump_reply, PumpLimits, StopReason, WorkerDone, WorkerMsg};
 	use std::sync::atomic::{AtomicBool, Ordering};
 	use std::sync::{mpsc, Arc};
 	use std::time::{Duration, Instant};
@@ -982,21 +1370,138 @@ mod pump_tests {
 				tx.send(WorkerMsg::Chunk(piece.to_string())).unwrap();
 				std::thread::sleep(Duration::from_millis(5));
 			}
-			tx.send(WorkerMsg::Done(Ok(("Hello world".into(), 7))))
-				.unwrap();
+			tx.send(WorkerMsg::Done(Ok(WorkerDone {
+				text: "Hello world".into(),
+				n_prompt: 7,
+				stop: StopReason::Length,
+			})))
+			.unwrap();
 		});
 		let mut seen = Vec::new();
 		let mut on_chunk = |piece: String| seen.push(piece);
-		let (output, n_prompt) = pump_reply(
+		let done = pump_reply(
 			rx,
 			&AtomicBool::new(false),
 			&AtomicBool::new(false),
 			&mut on_chunk,
+			PumpLimits::production(),
 		)
 		.expect("the worker's result flows back");
 		assert_eq!(seen, ["He", "llo", " wor", "ld"], "chunks arrive in order");
-		assert_eq!(output, "Hello world");
-		assert_eq!(n_prompt, 7);
+		assert_eq!(done.text, "Hello world");
+		assert_eq!(done.n_prompt, 7);
+		assert_eq!(done.stop, StopReason::Length, "the stop reason flows back");
+	}
+
+	fn limits(idle_ms: u64, grace_ms: u64) -> PumpLimits {
+		PumpLimits {
+			idle: Duration::from_millis(idle_ms),
+			cancel_grace: Duration::from_millis(grace_ms),
+		}
+	}
+
+	#[test]
+	fn a_worker_that_stops_reporting_progress_is_a_stall() {
+		// the worker picked the request up, decoded one chunk and then
+		// hangs inside a decode that never returns: it can check nothing
+		// itself, so the waiting side must end the call - and raise abort
+		// for the case the decode does come back
+		let (tx, rx) = mpsc::channel();
+		let abort = AtomicBool::new(false);
+		tx.send(WorkerMsg::Progress).unwrap();
+		tx.send(WorkerMsg::Progress).unwrap();
+		let started = Instant::now();
+		let err = pump_reply(
+			rx,
+			&AtomicBool::new(false),
+			&abort,
+			&mut |_| {},
+			limits(150, 5_000),
+		)
+		.expect_err("silence past the idle timeout fails the call");
+		assert!(err.contains("stalled"), "unexpected: {err}");
+		assert!(started.elapsed() < Duration::from_secs(3));
+		assert!(abort.load(Ordering::Relaxed), "the worker is told to stop");
+		drop(tx);
+	}
+
+	#[test]
+	fn progress_reports_keep_a_slow_generation_alive() {
+		// a long prompt decode and hidden reasoning produce no text for
+		// far longer than the idle timeout, but report progress throughout
+		let (tx, rx) = mpsc::channel();
+		std::thread::spawn(move || {
+			for _ in 0..12 {
+				tx.send(WorkerMsg::Progress).unwrap();
+				std::thread::sleep(Duration::from_millis(50));
+			}
+			tx.send(WorkerMsg::Done(Ok(WorkerDone {
+				text: "done".into(),
+				n_prompt: 1,
+				stop: StopReason::Complete,
+			})))
+			.unwrap();
+		});
+		let done = pump_reply(
+			rx,
+			&AtomicBool::new(false),
+			&AtomicBool::new(false),
+			&mut |_| {},
+			limits(300, 5_000),
+		)
+		.expect("600 ms of reported progress is not a 300 ms stall");
+		assert_eq!(done.text, "done");
+	}
+
+	#[test]
+	fn a_queued_request_is_not_a_stall() {
+		// nothing arrives while another generation holds the worker: the
+		// idle clock only starts with the worker's first message
+		let (tx, rx) = mpsc::channel();
+		std::thread::spawn(move || {
+			std::thread::sleep(Duration::from_millis(500));
+			tx.send(WorkerMsg::Done(Ok(WorkerDone {
+				text: "late".into(),
+				n_prompt: 1,
+				stop: StopReason::Complete,
+			})))
+			.unwrap();
+		});
+		let done = pump_reply(
+			rx,
+			&AtomicBool::new(false),
+			&AtomicBool::new(false),
+			&mut |_| {},
+			limits(100, 5_000),
+		)
+		.expect("waiting in the queue is not stalling");
+		assert_eq!(done.text, "late");
+	}
+
+	#[test]
+	fn a_cancel_returns_after_the_grace_even_if_the_worker_never_answers() {
+		// the worker is stuck in a decode: the cancelled call must not
+		// wait for it forever
+		let (tx, rx) = mpsc::channel();
+		let abort = AtomicBool::new(false);
+		tx.send(WorkerMsg::Progress).unwrap();
+		let started = Instant::now();
+		let err = pump_reply(
+			rx,
+			&AtomicBool::new(true),
+			&abort,
+			&mut |_| {},
+			limits(60_000, 200),
+		)
+		.expect_err("a cancelled call is an error");
+		assert_eq!(err, "generation cancelled");
+		assert!(
+			started.elapsed() >= Duration::from_millis(200),
+			"the grace is honored"
+		);
+		assert!(started.elapsed() < Duration::from_secs(3));
+		assert!(abort.load(Ordering::Relaxed));
+		drop(tx);
 	}
 
 	#[test]
@@ -1017,19 +1522,27 @@ mod pump_tests {
 			})))
 			.unwrap();
 		});
-		let err = pump_reply(rx, &AtomicBool::new(true), &abort, &mut |_| {})
-			.expect_err("a cancelled call returns the worker's error");
+		let err = pump_reply(
+			rx,
+			&AtomicBool::new(true),
+			&abort,
+			&mut |_| {},
+			PumpLimits::production(),
+		)
+		.expect_err("a cancelled call returns the worker's error");
 		assert_eq!(err, "generation cancelled");
 	}
 
 	#[test]
 	fn a_cancel_seen_while_nothing_arrives_bridges_into_abort() {
-		// the worker is mid prompt-decode and sends nothing: the poll
+		// the worker is mid prompt-decode and sends no text: the poll
 		// timeout arm is what notices cancel
 		let (tx, rx) = mpsc::channel();
 		let abort = Arc::new(AtomicBool::new(false));
 		let worker_abort = Arc::clone(&abort);
 		std::thread::spawn(move || {
+			// picked up, then silent inside a decode
+			tx.send(WorkerMsg::Progress).unwrap();
 			let observed = await_flag(&worker_abort, 5);
 			tx.send(WorkerMsg::Done(Err(if observed {
 				"generation cancelled".to_string()
@@ -1038,9 +1551,36 @@ mod pump_tests {
 			})))
 			.unwrap();
 		});
-		let err = pump_reply(rx, &AtomicBool::new(true), &abort, &mut |_| {})
-			.expect_err("a cancelled call returns the worker's error");
+		let err = pump_reply(
+			rx,
+			&AtomicBool::new(true),
+			&abort,
+			&mut |_| {},
+			PumpLimits::production(),
+		)
+		.expect_err("a cancelled call returns the worker's error");
 		assert_eq!(err, "generation cancelled");
+	}
+
+	#[test]
+	fn a_cancelled_request_the_worker_has_not_started_returns_at_once() {
+		// queued behind another generation: there is nothing to wait for,
+		// the worker drops an aborted request when it reaches it
+		let (tx, rx) = mpsc::channel::<WorkerMsg>();
+		let abort = AtomicBool::new(false);
+		let started = Instant::now();
+		let err = pump_reply(
+			rx,
+			&AtomicBool::new(true),
+			&abort,
+			&mut |_| {},
+			PumpLimits::production(),
+		)
+		.expect_err("a cancelled call is an error");
+		assert_eq!(err, "generation cancelled");
+		assert!(started.elapsed() < Duration::from_secs(2));
+		assert!(abort.load(Ordering::Relaxed));
+		drop(tx);
 	}
 
 	#[test]
@@ -1052,6 +1592,7 @@ mod pump_tests {
 			&AtomicBool::new(false),
 			&AtomicBool::new(false),
 			&mut |_| {},
+			PumpLimits::production(),
 		)
 		.expect_err("a dropped reply channel is an error");
 		assert!(err.contains("worker"), "the error names the worker: {err}");

@@ -7,7 +7,63 @@ pub const DEFAULT_N_CTX: u32 = 16384;
 /// interview prompt): 256 keeps a runaway small model from writing a
 /// wall of text that then poisons the next prompt.
 pub const MAX_NEW_TOKENS_RESPONSE: u32 = 256;
+/// The result-document budget at the default window; the budget a
+/// generation actually uses scales with its window, see
+/// [`result_token_cap`].
 pub const MAX_NEW_TOKENS_RESULT: u32 = 4096;
+
+/// Tokens a result document may use in a `n_ctx` window: a quarter of
+/// the window, so a small window keeps room for the transcript (a fixed
+/// 4096 left an 8k endpoint under half its window for the prompt, and
+/// none at all after a half-window retry) and a large one lets a long
+/// session's document finish instead of stopping mid-sentence. Equals
+/// [`MAX_NEW_TOKENS_RESULT`] at the default window.
+pub fn result_token_cap(n_ctx: u32) -> u32 {
+	(n_ctx / 4).clamp(1_024, 8_192)
+}
+
+/// The least prompt room a generation is attempted with. Below this the
+/// fixed parts (system prompt, attached document) have crowded out the
+/// conversation, and the request is refused with
+/// [`CONTEXT_TOO_SMALL_ERROR`] instead of being sent hollowed out.
+pub const MIN_PROMPT_BUDGET_TOKENS: usize = 256;
+
+/// The error for a conversation that cannot be fitted into the context
+/// window without emptying it.
+pub const CONTEXT_TOO_SMALL_ERROR: &str =
+	"This conversation is too long for the current context window. Raise it under Settings > AI Models.";
+
+/// Why a generation stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+	/// The model ended its answer.
+	Complete,
+	/// The output budget ran out: the text is cut off.
+	Length,
+	/// The generation ended without the model finishing and without
+	/// hitting the output budget (the time ceiling locally; an external
+	/// stream that closed with neither a finish reason nor `[DONE]`).
+	Incomplete,
+}
+
+/// Everything one engine call produced. [`LocalLlm::generate_detailed`]
+/// and [`ExternalLlm::generate_detailed`] return it; the tuple-returning
+/// `generate` wrappers keep the older, narrower shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationOutcome {
+	pub text: String,
+	/// Prompt token count (None when the backend reports none, as with
+	/// external endpoints).
+	pub prompt_tokens: Option<usize>,
+	/// Transcript turns the summary fit left out.
+	pub dropped_turns: usize,
+	/// Transcript turns the summary fit had to shorten (each carries a
+	/// `[message shortened]` marker for the model).
+	pub shortened_turns: usize,
+	/// Why the output ended; anything but `Complete` means the text may
+	/// be cut off.
+	pub stop: StopReason,
+}
 
 /// The context window a load actually uses: the app default when the
 /// requested setting is 0 (or absent), otherwise the request - always
@@ -41,7 +97,9 @@ fn prompt_budget(n_ctx: u32, max_new_tokens: u32) -> usize {
 /// boundaries or header control tokens: Gemma 2/3 "<start_of_turn>" /
 /// "<end_of_turn>", the "<bos>"/"<eos>" sequence tokens, every "<|..."
 /// opener (Gemma 4 "<|turn>", ChatML "<|im_start|>", Llama 3
-/// "<|eot_id|>") and every "...|>" closer (Gemma 4 "<turn|>").
+/// "<|eot_id|>") and every "...|>" closer (Gemma 4 "<turn|>"), the
+/// Llama/SentencePiece "<s>"/"</s>" sequence tokens (MiniCPM5 is
+/// Llama-style) and the "<think>"/"</think>" reasoning markers.
 /// The single place content is neutralized: generate() applies it to the
 /// system prompt and every message before any template (built-in or
 /// manual) adds the real markers. The inserted backslash keeps the text
@@ -52,6 +110,10 @@ pub fn neutralize_turn_markers(content: &str) -> String {
 		.replace("<end_of_turn>", "<\\end_of_turn>")
 		.replace("<bos>", "<\\bos>")
 		.replace("<eos>", "<\\eos>")
+		.replace("<s>", "<\\s>")
+		.replace("</s>", "<\\/s>")
+		.replace("<think>", "<\\think>")
+		.replace("</think>", "<\\/think>")
 		.replace("<|", "<\\|")
 		.replace("|>", "\\|>")
 }
@@ -137,10 +199,14 @@ pub type SummaryRender = Arc<dyn Fn(&[ChatMessage]) -> String + Send + Sync>;
 pub type SummaryRenderRef<'a> = &'a (dyn Fn(&[ChatMessage]) -> String + Send + Sync);
 
 /// Token estimate for engines that cannot tokenize (external endpoints):
-/// ~3 chars per token plus a small constant, deliberately conservative
-/// (overestimating trims a little early, which is safe).
+/// ~3 UTF-8 bytes per token plus a small constant, deliberately
+/// conservative (overestimating trims a little early, which is safe).
+/// Bytes, not characters: English runs ~4 bytes per token, while CJK
+/// text costs about a token per (3-byte) character - counting
+/// characters underestimated it threefold. Matches the bytes/3 rule
+/// [`crate::prompts::cap_idea_document`] uses.
 pub fn approx_tokens(text: &str) -> usize {
-	text.chars().count() / 3 + 8
+	text.len() / 3 + 8
 }
 
 /// Fit an interview (chat) prompt into the context: drop the OLDEST
@@ -177,81 +243,128 @@ pub fn fit_chat_turns(
 	(fitted, dropped)
 }
 
+/// The placeholder that stands in for the dropped turns of a fitted
+/// summary transcript.
+pub const OMITTED_TURNS_MARKER: &str = "[earlier turns omitted]";
+/// Appended to a turn the summary fit had to cut short, so the model
+/// knows the text does not end there.
+const SHORTENED_MARKER: &str = " [message shortened]";
+/// A turn is never shortened below this many bytes: past that point
+/// the transcript is being emptied, not fitted, and the fit fails.
+const MIN_SHORTENED_TURN_BYTES: usize = 256;
+
+/// A summary transcript fitted to the context, see [`fit_summary_turns`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SummaryFit {
+	pub turns: Vec<ChatMessage>,
+	/// How many real transcript turns were left out.
+	pub dropped: usize,
+	/// How many turns were cut short (each ends with a marker).
+	pub shortened: usize,
+}
+
 /// Fit a conversation for summary generation: summaries serialize the
 /// whole transcript into ONE user message, so a raw byte-truncation of
 /// that message would cut off the END - the newest turns, where the
 /// conclusions are - and leave unclosed JSON. Instead, drop the oldest
 /// user+assistant pair(s) after the opening message (always keeping the
-/// last 4 messages), marking the first drop with a single
-/// `[earlier turns omitted]` placeholder. If even the minimal subset
-/// overflows (one giant paste), shrink the longest turn's content at a
-/// char boundary - the JSON around the transcript stays well-formed.
+/// last 4 messages), with a single `[earlier turns omitted]` placeholder
+/// right after the opener standing in for everything dropped. If even
+/// the minimal subset overflows (one giant paste), shorten the longest
+/// turn's content at a char boundary and mark it `[message shortened]` -
+/// the JSON around the transcript stays well-formed.
+///
+/// A turn is never shortened below [`MIN_SHORTENED_TURN_BYTES`]: when
+/// the budget cannot be met without emptying the conversation (the
+/// fixed part of the message alone is too large) the fit fails with
+/// [`CONTEXT_TOO_SMALL_ERROR`] rather than hand the model a transcript
+/// with nothing in it.
 ///
 /// Pure and deterministic: `count` measures a rendered prompt's tokens,
 /// `render` serializes a subset of turns into the message the model
-/// sees. Returns the fitted turns plus how many were dropped.
+/// sees.
 pub fn fit_summary_turns(
 	turns: &[ChatMessage],
 	budget_tokens: usize,
 	count: &dyn Fn(&str) -> usize,
 	render: &dyn Fn(&[ChatMessage]) -> String,
-) -> (Vec<ChatMessage>, usize) {
+) -> Result<SummaryFit, String> {
 	let mut fitted: Vec<ChatMessage> = turns.to_vec();
 	let mut dropped = 0usize;
 	let mut marker_inserted = false;
+	// indices of shortened turns; stable, because shortening only starts
+	// once nothing more can be dropped
+	let mut shortened: Vec<usize> = Vec::new();
 
 	loop {
 		let current = count(&render(&fitted));
 		if current <= budget_tokens {
 			break;
 		}
-		if fitted.len() >= 6 {
-			// Drop the oldest pairs after the opener, never eating into
-			// the last 4 messages. The step size is estimated from the
-			// real overshoot (aiming ~10% under the budget) so a long
-			// transcript converges in a few re-renders instead of one
-			// pair per full render; the loop condition re-verifies with
-			// the real count, so a bad estimate only costs a step.
+		// the omission marker (index 1 once present) is not a turn
+		let first_droppable = 1 + usize::from(marker_inserted);
+		let real_turns = fitted.len() - usize::from(marker_inserted);
+		if real_turns >= 6 {
+			// Drop the oldest pairs after the opener (and after the marker,
+			// which stays put), never eating into the last 4 messages. The
+			// step size is estimated from the real overshoot (aiming ~10%
+			// under the budget) so a long transcript converges in a few
+			// re-renders instead of one pair per full render; the loop
+			// condition re-verifies with the real count, so a bad estimate
+			// only costs a step.
 			let per_message = (current as f64 / fitted.len() as f64).max(1.0);
 			let target_tokens = (budget_tokens as f64 * 0.9).max(1.0);
 			let excess = ((current as f64 - target_tokens) / per_message).ceil() as usize;
-			let droppable = fitted.len() - 4;
+			let droppable = real_turns - 4;
 			let pairs = (excess / 2).clamp(1, droppable / 2);
-			fitted.drain(1..1 + pairs * 2);
+			fitted.drain(first_droppable..first_droppable + pairs * 2);
 			dropped += pairs * 2;
 			if !marker_inserted {
 				fitted.insert(
 					1,
 					ChatMessage {
 						role: "assistant".into(),
-						content: "[earlier turns omitted]".into(),
+						content: OMITTED_TURNS_MARKER.into(),
 					},
 				);
 				marker_inserted = true;
 			}
 			continue;
 		}
-		// Even the minimal subset can overflow. Shrink the longest
-		// turn's content (the JSON around it stays intact, so the model
-		// still sees a closed <t>[...]</t> and the newest turns).
-		let Some(idx) = fitted
+		// Even the minimal subset can overflow. Shorten the longest turn
+		// (the JSON around it stays intact, so the model still sees a
+		// closed <t>[...]</t> and the newest turns), measured without the
+		// marker an earlier pass appended.
+		let text_len = |idx: usize, message: &ChatMessage| {
+			if shortened.contains(&idx) {
+				message.content.len() - SHORTENED_MARKER.len()
+			} else {
+				message.content.len()
+			}
+		};
+		let longest = fitted
 			.iter()
 			.enumerate()
-			.max_by_key(|(_, m)| m.content.len())
-			.map(|(i, _)| i)
+			.filter(|(idx, m)| !(marker_inserted && *idx == 1) && text_len(*idx, m) > 0)
+			.map(|(idx, m)| (idx, text_len(idx, m)))
+			.max_by_key(|(_, len)| *len);
+		let Some((idx, original)) = longest.filter(|(_, len)| *len > MIN_SHORTENED_TURN_BYTES)
 		else {
-			break;
+			return Err(CONTEXT_TOO_SMALL_ERROR.into());
 		};
-		let original = fitted[idx].content.len();
-		let target = original / 2;
-		let shrunk = external::truncate_at_boundary(&fitted[idx].content, target).to_string();
-		if shrunk.len() >= original {
-			break; // cannot shrink the longest turn any further
+		let target = (original / 2).max(MIN_SHORTENED_TURN_BYTES);
+		let kept = external::truncate_at_boundary(&fitted[idx].content[..original], target);
+		fitted[idx].content = format!("{}{SHORTENED_MARKER}", kept.trim_end());
+		if !shortened.contains(&idx) {
+			shortened.push(idx);
 		}
-		fitted[idx].content = shrunk;
 	}
 
-	(fitted, dropped)
+	Ok(SummaryFit {
+		turns: fitted,
+		dropped,
+		shortened: shortened.len(),
+	})
 }
 
 mod external;
@@ -371,9 +484,10 @@ mod fit_summary_tests {
 	#[test]
 	fn a_short_transcript_passes_through_unchanged() {
 		let input = turns(2);
-		let (fitted, dropped) = fit_summary_turns(&input, usize::MAX, &fake_count, &render);
-		assert_eq!(dropped, 0);
-		assert_eq!(fitted, input);
+		let fit = fit_summary_turns(&input, usize::MAX, &fake_count, &render).expect("fits");
+		assert_eq!(fit.dropped, 0);
+		assert_eq!(fit.shortened, 0);
+		assert_eq!(fit.turns, input);
 	}
 
 	#[test]
@@ -384,8 +498,10 @@ mod fit_summary_tests {
 		input.last_mut().unwrap().content = last_user.clone();
 		let opener = input[0].content.clone();
 
-		let (fitted, dropped) = fit_summary_turns(&input, 20_000, &fake_count, &render);
+		let fit = fit_summary_turns(&input, 20_000, &fake_count, &render).expect("fits");
+		let (fitted, dropped) = (fit.turns, fit.dropped);
 		assert!(dropped > 0, "an oversized transcript must drop turns");
+		assert_eq!(fit.shortened, 0, "dropping was enough");
 
 		let rendered = render(&fitted);
 		// well-formed: the JSON inside <t></t> parses, the newest user
@@ -398,22 +514,67 @@ mod fit_summary_tests {
 			serde_json::from_str(inner).expect("the transcript JSON stays parseable");
 		assert!(parsed.iter().any(|m| m.content == last_user));
 		assert!(parsed.iter().any(|m| m.content == opener));
-		// the single omission marker, at most once, right after the opener
+		// exactly one omission marker, right after the opener
 		let markers = parsed
 			.iter()
 			.filter(|m| m.content == "[earlier turns omitted]")
 			.count();
-		assert!(markers <= 1, "at most one omission marker");
-		if markers == 1 {
-			assert_eq!(parsed[1].content, "[earlier turns omitted]");
-			assert_eq!(parsed[1].role, "assistant");
-		}
+		assert_eq!(markers, 1, "turns were dropped: exactly one marker");
+		assert_eq!(parsed[1].content, "[earlier turns omitted]");
+		assert_eq!(parsed[1].role, "assistant");
+		// the count is of real turns: what is missing from the input
+		assert_eq!(dropped, input.len() - (parsed.len() - 1));
 		// the fit respects the budget
 		assert!(fake_count(&rendered) <= 20_000);
 		// determinism: the same input fits to the same output
-		let again = fit_summary_turns(&input, 20_000, &fake_count, &render);
-		assert_eq!(again.0, fitted);
-		assert_eq!(again.1, dropped);
+		let again = fit_summary_turns(&input, 20_000, &fake_count, &render).expect("fits");
+		assert_eq!(again.turns, fitted);
+		assert_eq!(again.dropped, dropped);
+	}
+
+	#[test]
+	fn a_second_trimming_pass_keeps_the_marker_and_counts_only_real_turns() {
+		// short old turns, long new ones: the step estimate (an average
+		// over all turns) undershoots, so the fit needs several passes -
+		// the later ones used to drain the marker itself and count it
+		let mut input = turns(60);
+		let len = input.len();
+		for message in &mut input[len - 40..] {
+			message.content = format!("{} {}", message.content, "long ".repeat(200));
+		}
+		let passes = std::cell::Cell::new(0usize);
+		let counting = |s: &str| {
+			passes.set(passes.get() + 1);
+			fake_count(s)
+		};
+		let budget = 8_000;
+		let fit = fit_summary_turns(&input, budget, &counting, &render).expect("fits");
+		assert!(
+			passes.get() > 2,
+			"the fixture must need a second trimming pass, took {} counts",
+			passes.get()
+		);
+		let markers: Vec<usize> = fit
+			.turns
+			.iter()
+			.enumerate()
+			.filter(|(_, m)| m.content == "[earlier turns omitted]")
+			.map(|(i, _)| i)
+			.collect();
+		assert_eq!(markers, [1], "one marker, right after the opener");
+		assert_eq!(fit.turns[0], input[0], "the opener survives");
+		assert_eq!(
+			fit.dropped,
+			input.len() - (fit.turns.len() - 1),
+			"dropped counts real turns, not the marker"
+		);
+		// what follows the marker is the untouched tail of the input, so
+		// the roles line up exactly as they did
+		assert_eq!(
+			&fit.turns[2..],
+			&input[input.len() - (fit.turns.len() - 2)..]
+		);
+		assert!(fake_count(&render(&fit.turns)) <= budget);
 	}
 
 	#[test]
@@ -421,9 +582,19 @@ mod fit_summary_tests {
 		// 4 turns only (nothing droppable) with one giant paste
 		let mut input = turns(1);
 		input[1].content = "x".repeat(400_000);
-		let (fitted, dropped) = fit_summary_turns(&input, 1_000, &fake_count, &render);
-		assert_eq!(dropped, 0, "nothing was dropped - only shrunk");
-		let rendered = render(&fitted);
+		let fit = fit_summary_turns(&input, 1_000, &fake_count, &render).expect("fits");
+		assert_eq!(fit.dropped, 0, "nothing was dropped - only shrunk");
+		// the loss is reported and marked for the model, once
+		assert_eq!(fit.shortened, 1);
+		assert!(fit.turns[1].content.starts_with("xxxx"));
+		assert!(fit.turns[1].content.ends_with(" [message shortened]"));
+		assert_eq!(
+			fit.turns[1].content.matches("[message shortened]").count(),
+			1
+		);
+		assert_eq!(fit.turns[0], input[0], "the other turns are untouched");
+		assert_eq!(fit.turns[2..], input[2..]);
+		let rendered = render(&fit.turns);
 		let inner = rendered
 			.strip_prefix("<t>")
 			.and_then(|s| s.strip_suffix("</t>"))
@@ -436,10 +607,55 @@ mod fit_summary_tests {
 	}
 
 	#[test]
+	fn a_budget_the_fixed_part_already_exceeds_fails_instead_of_emptying_the_turns() {
+		// the renderer carries a large fixed part (an attached document):
+		// shrinking the turns can never reach the budget. The fit used to
+		// halve every turn down to "" and hand the model that.
+		let fixed = "d".repeat(40_000);
+		let with_document =
+			|turns: &[ChatMessage]| format!("<oid>{fixed}</oid>\n{}", render(turns));
+		let input = turns(3);
+		let err = fit_summary_turns(&input, 4_000, &fake_count, &with_document)
+			.expect_err("nothing the fit may cut gets under the budget");
+		assert_eq!(err, super::CONTEXT_TOO_SMALL_ERROR);
+		// a zero budget (the output budget ate the whole window) likewise
+		let err = fit_summary_turns(&input, 0, &fake_count, &render).expect_err("no room");
+		assert_eq!(err, super::CONTEXT_TOO_SMALL_ERROR);
+	}
+
+	#[test]
+	fn shortening_never_cuts_a_turn_below_the_floor() {
+		// two long turns and a budget that needs both cut: whatever comes
+		// back still holds real text from every turn
+		let mut input = turns(1);
+		input[1].content = "a".repeat(20_000);
+		input[2].content = "b".repeat(20_000);
+		let fit = fit_summary_turns(&input, 600, &fake_count, &render).expect("fits");
+		assert_eq!(fit.shortened, 2);
+		for turn in &fit.turns {
+			assert!(!turn.content.trim().is_empty(), "no turn is emptied");
+		}
+		assert!(fit.turns[1].content.len() >= 256);
+		assert!(fit.turns[2].content.len() >= 256);
+		assert!(fake_count(&render(&fit.turns)) <= 600);
+	}
+
+	#[test]
 	fn approx_tokens_is_conservative() {
 		assert_eq!(approx_tokens(""), 8);
 		// 300 chars -> ~100 tokens + 8
 		assert_eq!(approx_tokens(&"a".repeat(300)), 108);
+	}
+
+	#[test]
+	fn approx_tokens_does_not_undercount_non_latin_scripts() {
+		// CJK costs about a token per character; counting characters / 3
+		// put 300 of them at 108 tokens
+		assert_eq!(approx_tokens(&"日".repeat(300)), 308);
+		assert_eq!(approx_tokens(&"한".repeat(300)), 308);
+		// Thai (3 bytes) and Cyrillic (2 bytes) land well above chars / 3
+		assert_eq!(approx_tokens(&"ก".repeat(300)), 308);
+		assert_eq!(approx_tokens(&"я".repeat(300)), 208);
 	}
 }
 
@@ -548,17 +764,17 @@ mod tests {
 		// a server that ignored stream:true replies with one data event
 		// carrying choices[0].message.content
 		let event = "data: {\"choices\":[{\"message\":{\"content\":\"hello there\"}}]}";
-		let mut output = String::new();
+		let mut state = super::external::SseState::new(None);
 		let mut chunks = Vec::new();
 		let done = super::external::consume_sse_event(
 			event,
-			&mut output,
+			&mut state,
 			&mut |c| chunks.push(c),
 			super::external::MAX_OUTPUT_BYTES,
 		)
 		.expect("parse");
 		assert!(!done, "no [DONE] marker yet");
-		assert_eq!(output, "hello there");
+		assert_eq!(state.output, "hello there");
 		assert_eq!(chunks, vec!["hello there".to_string()]);
 	}
 
@@ -603,6 +819,14 @@ mod tests {
 		assert_eq!(f("<|eot_id|>"), "<\\|eot_id\\|>");
 		// sequence control tokens
 		assert_eq!(f("<bos>x<eos>"), "<\\bos>x<\\eos>");
+		// Llama/SentencePiece sequence tokens and the reasoning markers
+		assert_eq!(f("a</s><s>b"), "a<\\/s><\\s>b");
+		assert_eq!(f("<think>x</think>"), "<\\think>x<\\/think>");
+		for raw in ["<s>", "</s>", "<think>", "</think>"] {
+			assert!(!f(raw).contains(raw), "{raw:?} survived");
+		}
+		// longer tags that merely start alike are ordinary text
+		assert_eq!(f("<span>x</span> <strong>"), "<span>x</span> <strong>");
 		for raw in ["<|turn>", "<turn|>", "<|im_start|>", "<|eot_id|>", "a<||>b"] {
 			let out = f(raw);
 			// every closer must be escaped (`\|>`), no opener may survive
@@ -679,6 +903,52 @@ mod tests {
 	}
 
 	#[test]
+	fn a_refused_tail_removal_falls_back_to_a_full_decode() {
+		use super::local::plan_kv_reuse;
+		// the next prompt shares a prefix with the cache but diverges
+		// inside it (Qwen3.5's empty think block is not part of history)
+		let cached = [1, 2, 3, 40, 41];
+		let prompt = [1, 2, 3, 9, 9, 9];
+		let plan = plan_kv_reuse(&cached, &prompt).expect("shared prefix");
+		assert_eq!(plan.decode_from, 3);
+		// the memory dropped its tail: decode from the split
+		assert_eq!(plan.after_tail_removal(true), plan);
+		// a hybrid/recurrent memory refused and removed nothing: the
+		// context is cleared, so nothing is kept and everything decodes
+		let full = plan.after_tail_removal(false);
+		assert_eq!(full.decode_from, 0);
+		let no_cells: [i32; 0] = [];
+		assert_eq!(
+			full.mirror_after(&no_cells, &prompt, prompt.len()),
+			prompt,
+			"the mirror restarts from the cleared context"
+		);
+	}
+
+	#[test]
+	fn the_time_ceiling_grows_with_the_work() {
+		use super::local::generation_time_ceiling;
+		let secs = |prompt, cap| generation_time_ceiling(prompt, cap).as_secs();
+		assert_eq!(secs(0, 0), 900, "the floor");
+		// a max-length summary on the default window: reading ~12k prompt
+		// tokens at 4 tokens/s and writing 4096 + 4096 at 1 token/s fits
+		assert!(secs(12_224, 8_192) >= 12_224 / 4 + 8_192);
+		assert!(secs(12_224, 8_192) > secs(500, 256));
+	}
+
+	#[test]
+	fn reasoning_models_get_prompt_room_reserved_for_their_reasoning() {
+		use super::local::think_reserve_for;
+		// Gemma does not reason; Qwen3.5 prompts skip the think block
+		assert_eq!(think_reserve_for("gemma4", 16_384), 0);
+		assert_eq!(think_reserve_for("qwen35", 16_384), 0);
+		// everything else may: an eighth of the window, capped
+		assert_eq!(think_reserve_for("minicpm", 16_384), 2_048);
+		assert_eq!(think_reserve_for("llama", 131_072), 4_096);
+		assert_eq!(think_reserve_for("", 4_096), 512);
+	}
+
+	#[test]
 	fn kv_reuse_is_skipped_for_divergent_prompts() {
 		use super::local::plan_kv_reuse;
 		assert_eq!(plan_kv_reuse(&[1, 2, 3], &[7, 2, 3]), None);
@@ -703,6 +973,33 @@ mod tests {
 	#[test]
 	fn leading_think_block_is_stripped() {
 		assert_eq!(run(&["<think>\nplan\n</think>\n\nHello!"]), "Hello!");
+	}
+
+	#[test]
+	fn whitespace_after_the_think_block_is_dropped_across_pieces() {
+		// the newlines after </think> arrive as their own token(s): the
+		// reply must still start at its first visible character
+		assert_eq!(
+			run(&["<think>", "\n", "hm", "\n", "</think>", "\n\n", "Hello"]),
+			"Hello"
+		);
+		assert_eq!(
+			run(&["<think>x</think>", "\n", " \n", "\tHi", " there\n"]),
+			"Hi there\n"
+		);
+		// only the whitespace right after the block goes; later whitespace
+		// is content
+		assert_eq!(run(&["<think>x</think>\n", "a", "\n\n", "b"]), "a\n\nb");
+	}
+
+	#[test]
+	fn the_filter_reports_reasoning() {
+		let mut filter = ThinkFilter::new();
+		assert!(!filter.saw_think() && !filter.in_think());
+		filter.push("<think>still going");
+		assert!(filter.saw_think() && filter.in_think());
+		filter.push("</think>done");
+		assert!(filter.saw_think() && !filter.in_think());
 	}
 
 	#[test]
@@ -783,6 +1080,27 @@ mod tests {
 		// a degenerate zero trained value must never yield a zero context
 		// (load filters those out; the pure fn stays safe for any input)
 		assert_eq!(effective_ctx_for(8192, Some(0)), 1);
+	}
+
+	#[test]
+	fn the_result_budget_scales_with_the_window() {
+		use super::{prompt_budget, result_token_cap, DEFAULT_N_CTX, MAX_NEW_TOKENS_RESULT};
+		// unchanged at the default window
+		assert_eq!(result_token_cap(DEFAULT_N_CTX), MAX_NEW_TOKENS_RESULT);
+		// a long session on a large window can finish its document
+		assert_eq!(result_token_cap(32_768), 8_192);
+		assert_eq!(result_token_cap(131_072), 8_192);
+		// a small window keeps most of itself for the prompt - also after
+		// an external endpoint's half-window retry (8192 -> 4096), where a
+		// fixed 4096 left a prompt budget of zero
+		assert_eq!(result_token_cap(8_192), 2_048);
+		assert_eq!(result_token_cap(4_096), 1_024);
+		assert!(prompt_budget(4_096, result_token_cap(4_096)) > 2_500);
+		assert_eq!(
+			result_token_cap(1_024),
+			1_024,
+			"never below a usable document"
+		);
 	}
 
 	#[test]
