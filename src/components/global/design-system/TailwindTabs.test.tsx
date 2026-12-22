@@ -93,6 +93,20 @@ describe("TailwindComposedTabs", () => {
 		expect(new URLSearchParams(window.location.search).get("tab")).toBe("transcript");
 	});
 
+	it("keeps the history entry's state when it rewrites the URL", async () => {
+		const user = userEvent.setup();
+		// the client router keeps its index and scroll position in the
+		// entry's state and ignores popstate for entries without it
+		const routerState = { index: 3, scrollX: 0, scrollY: 120 };
+		window.history.replaceState(routerState, "", "/idea?id=x");
+		render(
+			<TailwindComposedTabs data={data} activeTab={0} tabParams={["summary", "transcript"]} />
+		);
+		await user.click(screen.getByRole("tab", { name: "Transcript" }));
+		expect(new URLSearchParams(window.location.search).get("tab")).toBe("transcript");
+		expect(window.history.state).toEqual(routerState);
+	});
+
 	it("disabled tabs are not clickable", async () => {
 		const user = userEvent.setup();
 		render(

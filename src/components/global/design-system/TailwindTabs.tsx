@@ -63,7 +63,10 @@ function TailwindTabs({ children, activeTab = 0, tabParams }: TailwindTabsProps)
 		if (param) {
 			const url = new URL(window.location.href);
 			url.searchParams.set(QUERY_PARAMS.tab, param);
-			history.replaceState(null, "", url);
+			// keep the entry's state: the client router stores its index
+			// and scroll position there and ignores popstate for entries
+			// without it (Back would change the URL but not the page)
+			history.replaceState(history.state, "", url);
 		}
 	};
 
