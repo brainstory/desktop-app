@@ -31,7 +31,7 @@ pub async fn get_user_settings(app: tauri::AppHandle) -> Result<UserSettings, St
 			.db
 			.get_setting(keys::setting::REMINDER_TIME)
 			.filter(|s| !s.is_empty())
-			.unwrap_or_else(|| "09:00".into());
+			.unwrap_or_else(|| DEFAULT_REMINDER_TIME.into());
 		let presence = AppPresence {
 			dock: state
 				.db
@@ -75,7 +75,10 @@ pub async fn get_user_settings(app: tauri::AppHandle) -> Result<UserSettings, St
 			updates: UpdatesSettings {
 				enabled: updates_enabled(&state),
 			},
-			quick_capture: crate::quick_capture_enabled(&state.db),
+			// a shortcut this session cannot deliver is not "on", whatever
+			// the (default-on) setting says
+			quick_capture: crate::quick_capture_enabled(&state.db)
+				&& quick_capture_unsupported().is_none(),
 		})
 	})
 	.await
@@ -140,30 +143,98 @@ fn persist_user_settings(
 	notifications: Option<&[serde_json::Value]>,
 ) -> Result<UserSettingsUpdate, String> {
 	let mut update = collect_user_settings(user, enabled_log_question_ids, notifications)?;
-	// Enabling the reminder after today's time already passed must not
-	// fire a notification the moment the toggle lands: mark today as
-	// handled, in the same transaction as the enable itself.
-	if update.reminder_enabled_after == Some(true) {
-		let was_enabled = db
-			.get_setting(keys::setting::REMINDER_ENABLED)
-			.map(|v| v == "true")
-			.unwrap_or(false);
-		if !was_enabled {
-			let time_in_batch = update
-				.kv
-				.iter()
-				.find(|(key, _)| *key == keys::setting::REMINDER_TIME)
-				.map(|(_, value)| value.as_str());
-			if let Some(today) = crate::reminders::initial_last_fired_for_enable(db, time_in_batch)
-			{
-				update.kv.push((keys::setting::REMINDER_LAST_FIRED, today));
+	// A save that turns the reminder on, moves its time or moves the
+	// zone re-decides whether today still counts as handled, in the same
+	// transaction as the change itself (see `reminder_last_fired_after`).
+	let in_batch = |wanted: &str| {
+		update
+			.kv
+			.iter()
+			.find(|(key, _)| *key == wanted)
+			.map(|(_, value)| value.clone())
+	};
+	let was_enabled = db
+		.get_setting(keys::setting::REMINDER_ENABLED)
+		.map(|v| v == "true")
+		.unwrap_or(false);
+	if update.reminder_enabled_after.unwrap_or(was_enabled) {
+		let time_in_batch = in_batch(keys::setting::REMINDER_TIME);
+		let zone_in_batch = in_batch(keys::setting::USER_TIMEZONE);
+		// the form re-sends unchanged fields: only a real change counts
+		let stored_time = db
+			.get_setting(keys::setting::REMINDER_TIME)
+			.and_then(|stored| normalize_reminder_time(&stored))
+			.unwrap_or_else(|| DEFAULT_REMINDER_TIME.into());
+		let time_moved = time_in_batch
+			.as_deref()
+			.is_some_and(|time| time != stored_time);
+		let stored_zone = db
+			.get_setting(keys::setting::USER_TIMEZONE)
+			.unwrap_or_default();
+		let zone_moved = zone_in_batch
+			.as_deref()
+			.is_some_and(|zone| zone != stored_zone);
+		// today's date when the (new) reminder time has already passed.
+		// A zone arriving in this save is not active yet, so the clock is
+		// read in it directly.
+		let handled_today = match zone_in_batch.as_deref().filter(|_| zone_moved) {
+			None => crate::reminders::initial_last_fired_for_enable(db, time_in_batch.as_deref()),
+			Some(zone) => {
+				let (hour, minute) =
+					parse_hhmm(time_in_batch.as_deref().unwrap_or(&stored_time)).unwrap_or((9, 0));
+				crate::reminders::decide_initial_last_fired(
+					crate::reminders::wall_clock(
+						crate::db::parse_zone(zone),
+						&jiff::Timestamp::now(),
+					),
+					hour,
+					minute,
+				)
 			}
+		};
+		if let Some(last_fired) =
+			reminder_last_fired_after(!was_enabled, time_moved, zone_moved, handled_today)
+		{
+			update
+				.kv
+				.push((keys::setting::REMINDER_LAST_FIRED, last_fired));
 		}
 	}
 	if !update.kv.is_empty() {
 		db.set_settings(&update.kv)?;
 	}
 	Ok(update)
+}
+
+/// The reminder time a fresh install uses until one is saved.
+const DEFAULT_REMINDER_TIME: &str = "09:00";
+
+/// What `reminder_last_fired` must become when a save leaves the
+/// reminder enabled, or None to leave the row alone. `handled_today` is
+/// today's date when the reminder time in force after the save has
+/// already passed (None while it is still ahead).
+///
+/// - Turned on, or its time moved: a time already past must not fire the
+///   moment the save lands, so today is marked handled; a time still
+///   ahead must fire today, so an earlier "handled today" mark (from the
+///   old time, or from enabling after it) is cleared.
+/// - Only the zone moved: a time already past in the new zone is marked
+///   handled for the same reason, but an existing mark is kept - today's
+///   reminder may really have fired, and must not fire a second time
+///   because the wall clock was moved back.
+fn reminder_last_fired_after(
+	turned_on: bool,
+	time_moved: bool,
+	zone_moved: bool,
+	handled_today: Option<String>,
+) -> Option<String> {
+	if turned_on || time_moved {
+		Some(handled_today.unwrap_or_default())
+	} else if zone_moved {
+		handled_today
+	} else {
+		None
+	}
 }
 
 fn collect_user_settings(
@@ -302,8 +373,10 @@ pub async fn save_ai_settings(app: tauri::AppHandle, ai: serde_json::Value) -> R
 			use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 			let confirmed = work_app
 				.dialog()
+				// `target` names every endpoint this save repoints, so
+				// nothing is saved that the person did not see
 				.message(format!(
-					"Your saved API key would be sent to {target}.\n\nSave this change?"
+					"Your saved API key or access token would be sent to {target}.\n\nSave this change?"
 				))
 				.title("Change AI endpoint")
 				.buttons(MessageDialogButtons::OkCancelCustom(
@@ -457,16 +530,64 @@ pub async fn set_app_presence(app: tauri::AppHandle, dock: bool, tray: bool) -> 
 	Ok(())
 }
 
+/// Why a global shortcut cannot work in a Linux session with these
+/// environment values, if it cannot. The shortcut backend on Linux is
+/// X11-only, and it reports success in both failing cases: under Wayland
+/// the key grab lands on XWayland and only sees keys while an X11 window
+/// has the focus, and without any X display its worker exits while
+/// `register` still returns Ok. Pure, for tests.
+fn linux_shortcut_blocker(
+	session_type: Option<&str>,
+	wayland_display: Option<&str>,
+	x_display: Option<&str>,
+) -> Option<&'static str> {
+	let set = |value: Option<&str>| value.is_some_and(|v| !v.trim().is_empty());
+	let wayland = set(wayland_display)
+		|| session_type.is_some_and(|kind| kind.trim().eq_ignore_ascii_case("wayland"));
+	if wayland {
+		return Some(
+			"The quick capture shortcut is not available in a Wayland session: apps cannot register global shortcuts there. Use New Idea in the tray menu, or add a keyboard shortcut for Brainstory in your desktop's settings.",
+		);
+	}
+	if !set(x_display) {
+		return Some(
+			"The quick capture shortcut is not available in this session: no X11 display was found to register it on. Use New Idea in the tray menu instead.",
+		);
+	}
+	None
+}
+
+/// Why the global quick capture shortcut cannot work in the session this
+/// process runs in, or None when it can be registered. Always None on
+/// macOS and Windows. Callers that register the shortcut (here, and at
+/// startup) check this first, because on Linux the registration itself
+/// never reports the failure.
+pub(crate) fn quick_capture_unsupported() -> Option<&'static str> {
+	if !cfg!(target_os = "linux") {
+		return None;
+	}
+	let var = |name: &str| std::env::var(name).ok();
+	linux_shortcut_blocker(
+		var("XDG_SESSION_TYPE").as_deref(),
+		var("WAYLAND_DISPLAY").as_deref(),
+		var("DISPLAY").as_deref(),
+	)
+}
+
 /// Enable or release the global quick capture shortcut. Registering can
-/// fail when another app already owns the combination; that failure is
-/// surfaced and the setting stays off, instead of pretending the
-/// shortcut exists.
+/// fail when another app already owns the combination, or when the
+/// session cannot deliver global shortcuts at all (Linux under Wayland);
+/// that failure is surfaced and the setting is left alone, instead of
+/// pretending the shortcut exists.
 #[tauri::command]
 pub async fn set_quick_capture_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
 	let work_app = app.clone();
 	run_blocking_write(app, "set quick capture", move |state| {
 		use tauri_plugin_global_shortcut::GlobalShortcutExt;
 		if enabled {
+			if let Some(reason) = quick_capture_unsupported() {
+				return Err(reason.into());
+			}
 			work_app
 				.global_shortcut()
 				.register(crate::QUICK_CAPTURE_SHORTCUT)
@@ -546,6 +667,33 @@ mod updates_tests {
 			.set_setting(crate::keys::setting::QUICK_CAPTURE_ENABLED, "false")
 			.expect("store");
 		assert!(!crate::quick_capture_enabled(&state.db));
+	}
+
+	#[test]
+	fn a_wayland_or_display_less_session_cannot_take_the_global_shortcut() {
+		use super::linux_shortcut_blocker as blocker;
+		// a plain X11 session can
+		assert_eq!(blocker(Some("x11"), None, Some(":0")), None);
+		assert_eq!(blocker(None, Some(""), Some(":1")), None);
+		// Wayland, by either sign - even with XWayland's DISPLAY set
+		for (session, wayland) in [
+			(Some("wayland"), Some("wayland-0")),
+			(Some("Wayland"), None),
+			(None, Some("wayland-0")),
+			(Some("x11"), Some("wayland-1")),
+		] {
+			let reason =
+				blocker(session, wayland, Some(":0")).expect("a Wayland session must be reported");
+			assert!(reason.contains("Wayland"), "{reason}");
+			assert!(
+				reason.contains("tray"),
+				"names the working alternative: {reason}"
+			);
+		}
+		// no display at all (tty, headless): the backend's worker is dead
+		let reason = blocker(Some("tty"), None, None).expect("no display");
+		assert!(reason.contains("X11"), "{reason}");
+		assert!(blocker(None, None, Some(" ")).is_some());
 	}
 
 	#[test]
@@ -664,6 +812,115 @@ mod tests {
 		] {
 			assert_eq!(parse_hhmm(invalid), None, "{invalid:?} must be rejected");
 		}
+	}
+
+	/// A reminder time that is still ahead of the local clock, or None in
+	/// the last minutes of the day (when no such time exists).
+	fn a_time_still_ahead() -> Option<&'static str> {
+		let now = crate::reminders::wall_clock(None, &jiff::Timestamp::now());
+		(now.hour() < 23 || now.minute() < 58).then_some("23:59")
+	}
+
+	fn today() -> String {
+		crate::reminders::wall_clock(None, &jiff::Timestamp::now())
+			.date()
+			.to_string()
+	}
+
+	fn time_only(value: &str) -> Vec<serde_json::Value> {
+		vec![json!({ "title": "Daily intention reminder", "value": value })]
+	}
+
+	#[test]
+	fn last_fired_follows_the_rule_for_each_kind_of_change() {
+		use super::reminder_last_fired_after as decide;
+		let today = || Some("2026-09-30".to_string());
+		// turned on / time moved: past -> handled, ahead -> cleared
+		assert_eq!(decide(true, false, false, today()), today());
+		assert_eq!(decide(true, false, false, None), Some(String::new()));
+		assert_eq!(decide(false, true, false, today()), today());
+		assert_eq!(decide(false, true, false, None), Some(String::new()));
+		// zone only: past -> handled, ahead -> an existing mark is kept
+		assert_eq!(decide(false, false, true, today()), today());
+		assert_eq!(decide(false, false, true, None), None);
+		// nothing relevant changed: untouched
+		assert_eq!(decide(false, false, false, today()), None);
+	}
+
+	#[test]
+	fn moving_an_enabled_reminder_to_a_passed_time_does_not_fire_on_save() {
+		// reminder already on, today not handled yet; the new time (00:00)
+		// has passed whenever this runs
+		let (db, _path, _dir) = temp_db();
+		db.set_setting(setting::REMINDER_ENABLED, "true").unwrap();
+		db.set_setting(setting::REMINDER_TIME, "23:59").unwrap();
+		db.set_setting(setting::REMINDER_LAST_FIRED, "2000-01-01")
+			.unwrap();
+		persist_user_settings(&db, None, None, Some(&time_only("00:00"))).expect("save");
+		assert_eq!(
+			db.get_setting(setting::REMINDER_LAST_FIRED),
+			Some(today()),
+			"today is handled in the same save, so the woken scheduler waits"
+		);
+	}
+
+	#[test]
+	fn moving_an_enabled_reminder_to_a_later_time_today_still_fires_today() {
+		let Some(later) = a_time_still_ahead() else {
+			return;
+		};
+		// enabled after the default time: today was marked handled
+		let (db, _path, _dir) = temp_db();
+		db.set_setting(setting::REMINDER_TIME, "00:00").unwrap();
+		persist_user_settings(
+			&db,
+			None,
+			None,
+			Some(&[json!({ "title": "Daily intention reminder", "enabled": true })]),
+		)
+		.expect("enable");
+		assert_eq!(db.get_setting(setting::REMINDER_LAST_FIRED), Some(today()));
+		// a second save picks a time that is still ahead
+		persist_user_settings(&db, None, None, Some(&time_only(later))).expect("move");
+		assert_eq!(
+			db.get_setting(setting::REMINDER_LAST_FIRED).as_deref(),
+			Some(""),
+			"the handled mark is cleared, or the new time would be skipped today"
+		);
+	}
+
+	#[test]
+	fn re_sending_the_same_time_leaves_todays_mark_alone() {
+		// the form sends the time on every save: a reminder that already
+		// fired today must not be re-armed by saving something else
+		let (db, _path, _dir) = temp_db();
+		db.set_setting(setting::REMINDER_ENABLED, "true").unwrap();
+		db.set_setting(setting::REMINDER_TIME, "23:59").unwrap();
+		db.set_setting(setting::REMINDER_LAST_FIRED, "fired-marker")
+			.unwrap();
+		persist_user_settings(
+			&db,
+			Some(&json!({ "name": "Ada" })),
+			None,
+			Some(&reminder("23:59:00")),
+		)
+		.expect("save");
+		assert_eq!(
+			db.get_setting(setting::REMINDER_LAST_FIRED).as_deref(),
+			Some("fired-marker")
+		);
+	}
+
+	#[test]
+	fn a_disabled_reminder_never_touches_the_mark() {
+		let (db, _path, _dir) = temp_db();
+		db.set_setting(setting::REMINDER_LAST_FIRED, "fired-marker")
+			.unwrap();
+		persist_user_settings(&db, None, None, Some(&time_only("00:00"))).expect("save");
+		assert_eq!(
+			db.get_setting(setting::REMINDER_LAST_FIRED).as_deref(),
+			Some("fired-marker")
+		);
 	}
 
 	#[test]
