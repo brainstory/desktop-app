@@ -170,6 +170,7 @@ export type ChatSessionEvent =
 	| { type: "resultIdeaCapped" }
 	| { type: "resultStatus"; text: string }
 	| { type: "resultCardsMissing" }
+	| { type: "partialResultKept" }
 	| { type: "resultSaved" }
 	| { type: "resultSaveFailed"; message?: string }
 	| { type: "resultSaveRetried" }
@@ -344,6 +345,15 @@ export function chatSessionReducer(
 			return { ...state, resultIncomplete: true };
 		case "resultIdeaCapped":
 			return { ...state, resultIdeaCapped: true };
+		case "partialResultKept":
+			// the partial text is the final result now, on its way to the
+			// database: the retry/keep decision has been made
+			return {
+				...state,
+				resultComplete: true,
+				resultStoppedEarly: false,
+				resultStopReason: null
+			};
 		case "resultSaved":
 			return {
 				...state,
@@ -510,12 +520,10 @@ export function useChatSession(
 		[respondTo, currConversation]
 	);
 
-	/** nothing is generating, transcribing or being recorded, and no
-	 * flagged message is waiting to be reworded */
-	const isSettled =
-		state.conversationState === CONVERSATION_STATE.Idle &&
-		!state.isUserResendRequired &&
-		!state.isRecording;
+	/** nothing is generating, transcribing or being recorded */
+	const isIdle = state.conversationState === CONVERSATION_STATE.Idle && !state.isRecording;
+	/** ...and no flagged message is waiting to be reworded */
+	const isSettled = isIdle && !state.isUserResendRequired;
 
 	/** The conversation ends on a user message the coach never answered
 	 * (the request failed or was cancelled): it can be sent again. */
@@ -537,28 +545,30 @@ export function useChatSession(
 		);
 	})();
 
-	/** Ask the coach again for the unanswered last message. */
+	/** Ask the coach again for the unanswered last message. Goes through
+	 * the recorder's send path like every other message, which clears the
+	 * composer (it still holds the failed text) once it is answered. */
 	const retryCoachResponse = useCallback((): void => {
 		if (!hasUnansweredUserTurn) return;
-		void respondTo(currConversation);
-	}, [hasUnansweredUserTurn, respondTo, currConversation]);
+		dispatch({ type: "userMessageReady" });
+	}, [hasUnansweredUserTurn]);
 
 	/** Replace the last answer and ask the coach again from there. A
 	 * mis-transcribed answer poisons the conversation, so it must be
-	 * fixable (and the reply based on it retired, not kept). */
+	 * fixable (and the reply based on it retired, not kept). Sent like
+	 * retryCoachResponse. */
 	const editLastUserMessage = useCallback(
-		async (newText: string): Promise<void> => {
+		(newText: string): void => {
 			if (!isSettled) return;
 			const idx = lastUserIndex(currConversation);
 			if (idx < 0) return;
-			const next = [
+			setCurrConversation([
 				...currConversation.slice(0, idx),
-				{ role: "user" as const, content: newText }
-			];
-			setCurrConversation(next);
-			await respondTo(next);
+				{ role: "user", content: newText }
+			]);
+			dispatch({ type: "userMessageReady" });
 		},
-		[isSettled, currConversation, setCurrConversation, respondTo]
+		[isSettled, currConversation, setCurrConversation]
 	);
 
 	/** Undo the last answer and the coach's reply to it: the previous
@@ -610,6 +620,7 @@ export function useChatSession(
 	const keepPartialResult = useCallback(
 		(text: string) => {
 			if (!ideaId || !text.trim()) return;
+			dispatch({ type: "partialResultKept" });
 			void persistResult({
 				ideaId,
 				conversation: currConversation,
@@ -767,7 +778,9 @@ export function useChatSession(
 	]);
 
 	const askADifferentQuestion = useCallback((): void => {
-		if (!isSettled) return;
+		// (a flagged message does not stand in the way: asking for another
+		// question is how to move on from it)
+		if (!isIdle) return;
 		// an earlier request for a different question went unanswered
 		// (the coach call failed): ask again instead of stacking a second
 		// copy of the sentinel into the transcript
@@ -783,7 +796,7 @@ export function useChatSession(
 			);
 		}
 		dispatch({ type: "userMessageReady" });
-	}, [isSettled, currConversation, setCurrConversation]);
+	}, [isIdle, currConversation, setCurrConversation]);
 
 	// one identity while the contents are unchanged (see the matching
 	// memo in useIdeaPersistence): the state fields still re-key the

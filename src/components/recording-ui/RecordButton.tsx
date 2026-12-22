@@ -81,6 +81,9 @@ function RecordButton({
 	const [storedTextMode] = useState(() => getInputMode() === "text");
 	const [chosenMode, setChosenMode] = useState<"text" | "voice" | null>(null);
 	const [userTextInput, setUserTextInput] = useState("");
+	/** the text last sent from the composer, which keeps it until the
+	 * coach has answered */
+	const sentTextRef = useRef<string | null>(null);
 	const context = useContext(AppContext);
 	const { warningType, setWarningType, errorMessage, setErrorMessage, dismiss } =
 		useRecordingWarnings();
@@ -330,9 +333,13 @@ function RecordButton({
 				.then((outcome) => {
 					// the coach answered - clear the composer for the next
 					// message. Otherwise (flagged, failed, cancelled) the
-					// text stays so the user can edit and resend it.
+					// text stays so the user can edit and resend it. Text
+					// that was never sent (typed since, while a failed
+					// message was sent again) is not this answer's to clear.
 					if (outcome === "sent") {
-						setUserTextInput("");
+						setUserTextInput((current) =>
+							current.trim() === sentTextRef.current ? "" : current
+						);
 					}
 				})
 				.catch((err) => console.error("coach response failed", err));
@@ -349,6 +356,7 @@ function RecordButton({
 		// a sent message leaves the last recording's error behind (and
 		// with it the audio kept for a retry)
 		handleDismissWarning();
+		sentTextRef.current = trimmed;
 		onTranscript(trimmed);
 	}
 

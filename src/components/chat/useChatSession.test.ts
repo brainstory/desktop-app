@@ -540,6 +540,14 @@ describe("useChatSession", () => {
 				result.current.retryCoachResponse();
 				await vi.advanceTimersByTimeAsync(0);
 			});
+			// handed to the recorder, which sends it like any message
+			expect(result.current.conversationState).toBe(
+				CONVERSATION_STATE.ReadyToSendUserTranscript
+			);
+			await act(async () => {
+				void result.current.handleGetResponse();
+				await vi.advanceTimersByTimeAsync(0);
+			});
 			expect(result.current.conversation).toEqual([
 				q1,
 				a1,
@@ -607,8 +615,13 @@ describe("useChatSession", () => {
 			const { result } = renderSession([q1, a1, q2, a2, q3]);
 			settle(result);
 			expect(result.current.canReviseLastAnswer).toBe(true);
+			act(() => result.current.editLastUserMessage("a2 fixed"));
+			// handed to the recorder, which sends it like any message
+			expect(result.current.conversationState).toBe(
+				CONVERSATION_STATE.ReadyToSendUserTranscript
+			);
 			await act(async () => {
-				await result.current.editLastUserMessage("a2 fixed");
+				await result.current.handleGetResponse();
 			});
 			expect(result.current.conversation).toEqual([
 				q1,
@@ -632,9 +645,8 @@ describe("useChatSession", () => {
 			expect(result.current.conversationState).toBe(CONVERSATION_STATE.WaitingForCoach);
 			expect(result.current.canReviseLastAnswer).toBe(false);
 			// and a direct call is a no-op, not a second generation
-			await act(async () => {
-				await result.current.editLastUserMessage("too late");
-			});
+			act(() => result.current.editLastUserMessage("too late"));
+			expect(result.current.conversation).toEqual([q1, a1]);
 			expect(callsTo("generate_streaming_response")).toHaveLength(1);
 		});
 
