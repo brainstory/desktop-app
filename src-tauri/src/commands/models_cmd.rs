@@ -6,8 +6,8 @@ use tauri::ipc::Channel;
 use tauri::{Emitter, Manager, State};
 
 use crate::models::{
-	download_model_file_with_pause, find_model, kv_bytes_per_token, model_url, part_path,
-	DownloadEvent, ModelKind, PauseEntry,
+	download_model_file_with_pause, find_model, kv_bytes_per_token, model_url, DownloadEvent,
+	ModelKind, PauseEntry,
 };
 use crate::types::ModelStatus;
 use crate::AppState;
@@ -275,15 +275,21 @@ struct DownloadGuard {
 }
 
 /// Bytes-per-second and ETA from consecutive progress reports. Progress
-/// arrives a few times a second while bytes flow (and once up front for
-/// a resumed transfer, which makes that report the baseline), so each
-/// delta is a meaningful sample; the rate is lightly smoothed so the
-/// label does not flicker, and the ETA derives from the smoothed rate.
+/// arrives a few times a second while bytes flow, so each delta is a
+/// meaningful sample; the rate is lightly smoothed so the label does not
+/// flicker, and the ETA derives from the smoothed rate. A resumed
+/// transfer reports its position before AND after re-hashing the staged
+/// prefix; the repeat moves the baseline to where bytes start to flow.
 struct ProgressRate {
 	total: u64,
 	last: Option<(std::time::Instant, u64)>,
 	smoothed: Option<f64>,
 }
+
+/// The shortest interval that may seed the smoothed rate: the first
+/// chunk of a resumed transfer lands right after its baseline, and one
+/// chunk over a few microseconds is no speed.
+const MIN_FIRST_RATE_SAMPLE_SECS: f64 = 0.1;
 
 impl ProgressRate {
 	fn new(total: u64) -> Self {
@@ -317,6 +323,17 @@ impl ProgressRate {
 		};
 		let elapsed = now.duration_since(previous_at).as_secs_f64();
 		let advanced = bytes.saturating_sub(previous_bytes) as f64;
+		if self.smoothed.is_none() {
+			if advanced <= 0.0 {
+				// nothing has flowed yet: the wait so far (hashing the
+				// staged prefix) is not transfer time
+				self.last = Some((now, bytes));
+				return None;
+			}
+			if elapsed < MIN_FIRST_RATE_SAMPLE_SECS {
+				return None;
+			}
+		}
 		// a non-advancing sample keeps the old baseline, so the next
 		// advancing report still spans the original interval
 		if elapsed <= 0.0 || advanced <= 0.0 {
@@ -545,18 +562,15 @@ pub async fn download_model(
 			// Pre-flight free space: a staged `.part` that can grow past
 			// the volume's limit fails late (ENOSPC mid-transfer). Refuse
 			// up front when even the model plus a 64 MiB scratch margin
-			// does not fit, crediting whatever the leftover `.part`
-			// files already hold.
-			let existing_part_len: u64 = pending
+			// does not fit, crediting what an earlier attempt already
+			// left on disk (a `.part` prefix, or a finished blob that
+			// only lacks its snapshot entry).
+			let already_on_disk: u64 = pending
 				.iter()
-				.map(|file| {
-					std::fs::metadata(part_path(&crate::models::hf_blob_path(&cache, file)))
-						.map(|meta| meta.len())
-						.unwrap_or(0)
-				})
+				.map(|file| crate::models::download_bytes_on_disk(&cache, file))
 				.sum();
 			let needed = pending_bytes
-				.saturating_sub(existing_part_len)
+				.saturating_sub(already_on_disk)
 				.saturating_add(64 * 1024 * 1024);
 			let available = fs4::available_space(&cache).map_err(|e| e.to_string())?;
 			if available < needed {
@@ -1830,6 +1844,20 @@ mod tests {
 		assert_eq!(unknown.update(10.0), None);
 		let mut known = super::ProgressRate::new(1_000);
 		assert_eq!(known.update(-1.0), None);
+	}
+
+	#[test]
+	fn hashing_a_resumed_prefix_does_not_count_as_transfer_time() {
+		let mut rate = super::ProgressRate::new(5_000_000);
+		let start = std::time::Instant::now();
+		let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+		// the resume position, 10 s of hashing, the position again
+		assert_eq!(rate.update_at(4_000_000, at(0)), None);
+		assert_eq!(rate.update_at(4_000_000, at(10_000)), None);
+		// the first chunk follows at once: too short to be a sample
+		assert_eq!(rate.update_at(4_016_000, at(10_001)), None);
+		// 100 kB in the 500 ms since the hashing ended -> 200 kB/s
+		assert_eq!(rate.update_at(4_100_000, at(10_500)), Some((200_000.0, 5)));
 	}
 
 	struct RecordingEvents(std::sync::Mutex<Vec<String>>);

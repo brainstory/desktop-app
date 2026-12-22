@@ -20,11 +20,11 @@ pub use catalog::{
 	SttBackend, DEFAULT_STT_MODEL, LLM_MODELS, STT_MODELS,
 };
 pub use download::{
-	download_model_file, download_model_file_with_pause, hf_blob_path, hf_cache_model_path,
-	hf_hub_cache_candidates, materialize_snapshot, materialize_snapshot_in, migrate_legacy_models,
-	model_url, part_path, primary_hub_cache, remove_cached_model, remove_staged_part,
-	sweep_stale_part_files, verified_snapshot_files, DownloadEvent, VerifiedSnapshotFiles,
-	DOWNLOAD_CANCELLED, DOWNLOAD_PAUSED,
+	download_bytes_on_disk, download_model_file, download_model_file_with_pause, hf_blob_path,
+	hf_cache_model_path, hf_hub_cache_candidates, materialize_snapshot, materialize_snapshot_in,
+	migrate_legacy_models, model_url, part_path, primary_hub_cache, remove_cached_model,
+	remove_staged_part, sweep_stale_part_files, verified_snapshot_files, DownloadEvent,
+	VerifiedSnapshotFiles, DOWNLOAD_CANCELLED, DOWNLOAD_PAUSED,
 };
 pub(crate) use state::{unload_after, StartupLoad, GENERATION_BUSY, LOAD_CANCELLED};
 pub use state::{

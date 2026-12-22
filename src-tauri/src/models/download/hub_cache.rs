@@ -168,7 +168,8 @@ pub fn hf_blob_path(cache: &Path, spec: &ModelSpec) -> PathBuf {
 /// hardlink (Windows without symlink privileges, a filesystem without
 /// symlinks such as exFAT, or a symlink that doesn't resolve), then a
 /// copy - on every platform. Idempotent; a dead link, or a regular
-/// entry that is not a full copy of the blob, is replaced.
+/// entry that does not hold the pinned bytes, is replaced. The caller
+/// vouches for the blob: it was verified (or just downloaded) before.
 pub fn materialize_snapshot(cache: &Path, spec: &ModelSpec) -> Result<(), String> {
 	materialize_snapshot_in(cache, spec, spec.sha256)
 }
@@ -188,13 +189,14 @@ pub fn materialize_snapshot_in(
 	let link = snapshot_dir.join(spec.filename);
 	let blob = hf_blob_path(cache, spec);
 	if let Ok(meta) = link.symlink_metadata() {
-		if snapshot_entry_is_current(&link, &meta, &blob) {
+		if snapshot_entry_is_current(&link, &meta, &blob, spec) {
 			return Ok(());
 		}
 		// a link that doesn't resolve (e.g. an older build's Windows link
-		// with `/` separators), or a copy that was cut short (a full
-		// disk or a crash mid-copy): replace it rather than keep a dead
-		// or truncated entry the resolver would hand to a model parser
+		// with `/` separators), a copy that was cut short (a full disk
+		// or a crash mid-copy), or a hardlink/copy of a corrupt blob
+		// that has since been replaced: drop it rather than keep a dead
+		// or damaged entry the resolver would hand to a model parser
 		std::fs::remove_file(&link).map_err(|e| e.to_string())?;
 	}
 	if !blob.is_file() {
@@ -209,10 +211,17 @@ pub fn materialize_snapshot_in(
 
 /// Whether an existing snapshot entry already publishes the blob: a
 /// link that resolves, or a regular file (the hardlink/copy fallback)
-/// as long as the blob - a hardlink of it has, by definition, the same
-/// length; a copy that stopped early does not. With no blob to compare
-/// against, a regular file is kept as it is.
-fn snapshot_entry_is_current(link: &Path, meta: &std::fs::Metadata, blob: &Path) -> bool {
+/// with the pinned bytes. Its length alone proves nothing: a hardlink
+/// or copy of a corrupt blob keeps the old bytes, at the same length,
+/// after the blob was replaced. Hashing is affordable because this only
+/// runs when a blob is (re)published, never on an ordinary launch.
+/// With no blob to replace it from, a regular file is kept as it is.
+fn snapshot_entry_is_current(
+	link: &Path,
+	meta: &std::fs::Metadata,
+	blob: &Path,
+	spec: &ModelSpec,
+) -> bool {
 	if meta.file_type().is_symlink() {
 		return link.is_file();
 	}
@@ -220,7 +229,9 @@ fn snapshot_entry_is_current(link: &Path, meta: &std::fs::Metadata, blob: &Path)
 		return false;
 	}
 	match std::fs::metadata(blob) {
-		Ok(blob_meta) => blob_meta.len() == meta.len(),
+		Ok(blob_meta) => {
+			blob_meta.len() == meta.len() && snapshot_file_is_pinned(link, meta, spec) == Some(true)
+		}
 		Err(_) => true,
 	}
 }
@@ -236,6 +247,58 @@ fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
 	}
 }
 
+/// Publish `blob` at `link` without copying it: a symlink that
+/// resolves, else a hardlink. False when the filesystem allows neither.
+fn link_snapshot_entry(
+	blob: &Path,
+	link: &Path,
+	symlink: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> bool {
+	if symlink(link).is_ok() && link.is_file() {
+		return true;
+	}
+	let _ = std::fs::remove_file(link);
+	std::fs::hard_link(blob, link).is_ok()
+}
+
+/// How many of the bytes a download of `spec` needs are already on the
+/// cache volume, for the free-space check: the staged `.part` prefix,
+/// or the whole file when its blob landed earlier and only the snapshot
+/// entry is missing. A finished blob counts only where the entry can be
+/// linked to it - where publishing means a second full copy, that copy
+/// still needs its room.
+pub fn download_bytes_on_disk(cache: &Path, spec: &ModelSpec) -> u64 {
+	download_bytes_on_disk_with(cache, spec, |blob| {
+		// Probed in the blobs dir itself. The name is a staging name of
+		// no pinned file, so the startup sweep removes a leftover.
+		let mut probe = blob.as_os_str().to_os_string();
+		probe.push(".probe");
+		let probe = part_path(Path::new(&probe));
+		let _ = std::fs::remove_file(&probe);
+		let linked = link_snapshot_entry(blob, &probe, |link| {
+			symlink_file(Path::new(spec.sha256), link)
+		});
+		let _ = std::fs::remove_file(&probe);
+		linked
+	})
+}
+
+fn download_bytes_on_disk_with(
+	cache: &Path,
+	spec: &ModelSpec,
+	can_link: impl FnOnce(&Path) -> bool,
+) -> u64 {
+	let blob = hf_blob_path(cache, spec);
+	let finished = std::fs::symlink_metadata(&blob)
+		.is_ok_and(|meta| meta.is_file() && meta.len() == spec.size_bytes);
+	if finished && can_link(&blob) {
+		return spec.size_bytes;
+	}
+	std::fs::metadata(part_path(&blob))
+		.map(|meta| meta.len())
+		.unwrap_or(0)
+}
+
 /// Publish `blob` at `link`: the symlink when it can be created AND
 /// resolves, else a hardlink, else a copy. The copy is staged under a
 /// temporary name and renamed into place, so a copy that fails part
@@ -246,11 +309,7 @@ fn publish_snapshot_entry(
 	link: &Path,
 	symlink: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
-	if symlink(link).is_ok() && link.is_file() {
-		return Ok(());
-	}
-	let _ = std::fs::remove_file(link);
-	if std::fs::hard_link(blob, link).is_ok() {
+	if link_snapshot_entry(blob, link, symlink) {
 		return Ok(());
 	}
 	let staged = part_path(link);
@@ -2037,6 +2096,71 @@ mod cache_storage_tests {
 		std::fs::write(&entry, content).unwrap();
 		materialize_snapshot(cache.path(), &spec).expect("materialize again");
 		assert!(entry.symlink_metadata().unwrap().file_type().is_file());
+	}
+
+	#[test]
+	fn migration_replaces_a_same_length_entry_of_a_corrupt_blob() {
+		// the hardlink/copy layout: the entry holds the corrupt bytes
+		// itself, so replacing the blob does not repair it. Keeping it
+		// for its length got the only good copy deleted.
+		let (_dir, models, cache) = migration_fixture("corrupt-hardlink");
+		let good = b"good model content";
+		let spec = pinned_spec(good);
+		let app = models.join(spec.filename);
+		std::fs::write(&app, good).unwrap();
+		let blob = hf_blob_path(&cache, &spec);
+		std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+		std::fs::write(&blob, b"badd model content").unwrap();
+		let snapshot = super::hf_repo_dir(&cache, &spec)
+			.join("snapshots")
+			.join(spec.sha256);
+		std::fs::create_dir_all(&snapshot).unwrap();
+		std::fs::hard_link(&blob, snapshot.join(spec.filename)).unwrap();
+
+		migrate_one(&models, &cache, &spec);
+
+		let found = hf_cache_model_path(&cache, &spec).expect("the snapshot resolves");
+		assert_eq!(std::fs::read(found).unwrap(), good.to_vec());
+		assert!(!app.exists(), "the good copy is redundant now");
+	}
+
+	#[test]
+	fn a_finished_blob_counts_as_downloaded_where_it_can_be_linked() {
+		use super::{download_bytes_on_disk, download_bytes_on_disk_with};
+		let cache = tempfile::tempdir().expect("tempdir");
+		let content = b"complete model bytes";
+		let spec = spec_for(content);
+		let blob = hf_blob_path(cache.path(), &spec);
+		let blobs = blob.parent().unwrap();
+		std::fs::create_dir_all(blobs).unwrap();
+		assert_eq!(download_bytes_on_disk(cache.path(), &spec), 0);
+
+		// an interrupted transfer: its prefix
+		std::fs::write(part_path(&blob), &content[..7]).unwrap();
+		assert_eq!(download_bytes_on_disk(cache.path(), &spec), 7);
+		std::fs::remove_file(part_path(&blob)).unwrap();
+
+		// a blob of another length is replaced by the download
+		std::fs::write(&blob, &content[..9]).unwrap();
+		assert_eq!(download_bytes_on_disk(cache.path(), &spec), 0);
+
+		// downloaded and verified, but its snapshot was never
+		// published: a retry only links it, and must not be refused for
+		// the space of a whole second download
+		std::fs::write(&blob, content).unwrap();
+		assert_eq!(download_bytes_on_disk(cache.path(), &spec), spec.size_bytes);
+		assert_eq!(
+			std::fs::read_dir(blobs).unwrap().count(),
+			1,
+			"the link probe leaves nothing behind"
+		);
+
+		// no links on this filesystem: publishing copies the file, and
+		// the copy needs its room
+		assert_eq!(
+			download_bytes_on_disk_with(cache.path(), &spec, |_| false),
+			0
+		);
 	}
 
 	#[test]

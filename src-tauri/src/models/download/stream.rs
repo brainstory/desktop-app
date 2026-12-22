@@ -351,6 +351,13 @@ async fn hash_staged_file(
 	}
 }
 
+/// Whether the file a download URL names is itself plain text, so a
+/// `text/plain` answer is the file and not an error page.
+fn url_names_a_text_file(url: &str) -> bool {
+	let path = url.split(['?', '#']).next().unwrap_or(url);
+	path.to_ascii_lowercase().ends_with(".txt")
+}
+
 fn hex_digest(hasher: sha2::Sha256) -> String {
 	use sha2::Digest;
 	hasher
@@ -620,7 +627,8 @@ async fn download_with_timeouts(
 		// with status 200 is as transient as a 5xx, and must not cost
 		// the staged gigabytes: check what the headers say before the
 		// prefix is touched, and fail keeping it.
-		if let Some(length) = response.content_length() {
+		let length = response.content_length();
+		if let Some(length) = length {
 			if expected_size > 0 && length != expected_size {
 				return Err(format!(
 					"download size mismatch (server says {length} bytes, expected {expected_size}) - please retry"
@@ -634,7 +642,16 @@ async fn download_with_timeouts(
 			.unwrap_or("")
 			.trim()
 			.to_ascii_lowercase();
-		if content_type.starts_with("text/") {
+		// The type only decides where the length does not: a body of
+		// exactly the pinned size is taken for the model whatever a
+		// mirror labels it. And one catalog file IS text (a companion
+		// vocab.txt), so for it only an HTML page counts as foreign -
+		// refusing its text/plain would fail every retry the same way.
+		let size_confirmed = expected_size > 0 && length == Some(expected_size);
+		let wants_text = url_names_a_text_file(url);
+		let foreign = content_type.starts_with("text/html")
+			|| (content_type.starts_with("text/") && !wants_text);
+		if !size_confirmed && foreign {
 			return Err(format!(
 				"the server answered with a web page ({content_type}) instead of the model file - check the connection or the download mirror and retry"
 			));
@@ -689,8 +706,10 @@ async fn download_with_timeouts(
 		// and without this the UI shows an indeterminate "downloading"
 		// for a download that is in fact most of the way there.
 		let whole = range_total.unwrap_or(expected_size);
-		if whole > 0 {
-			on_progress((resume_from as f64 / whole as f64 * 100.0).min(100.0));
+		let resume_pct =
+			(whole > 0).then(|| (resume_from as f64 / whole as f64 * 100.0).min(100.0));
+		if let Some(pct) = resume_pct {
+			on_progress(pct);
 		}
 		if let Some(h) = hasher.as_mut() {
 			match hash_staged_file(&tmp, h, cancel, pause, || {}).await? {
@@ -700,6 +719,12 @@ async fn download_with_timeouts(
 				}
 				StagedHash::Paused => return Err(DOWNLOAD_PAUSED.into()),
 				StagedHash::Complete => {}
+			}
+			// ...and again now that bytes start to flow: the caller
+			// measures speed between reports, and the hashing time
+			// must not count as transfer time.
+			if let Some(pct) = resume_pct {
+				on_progress(pct);
 			}
 		}
 		downloaded = resume_from;
@@ -1786,6 +1811,79 @@ mod resume_tests {
 		.expect("resumed download");
 		assert_eq!(saw_range.lock().unwrap().as_deref(), Some("bytes=1000-"));
 		assert_eq!(std::fs::read(&dest).unwrap(), body);
+	}
+
+	#[tokio::test]
+	async fn a_text_file_served_without_range_support_restarts_and_succeeds() {
+		// Parakeet's vocab.txt really is text: a server that ignores
+		// Range and labels it text/plain is sending the file, and
+		// refusing it would fail every later retry the same way
+		let body = b"<unk> 0\nthe 1\nof 2\n".repeat(100);
+		let digest = sha256_hex(&body);
+		let dir = tempfile::tempdir().expect("tempdir");
+		let cancel = Arc::new(AtomicBool::new(false));
+		let sized = |content_type: &str| {
+			let mut response = format!(
+				"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+				body.len()
+			)
+			.into_bytes();
+			response.extend_from_slice(&body);
+			response
+		};
+		let mut unsized_text =
+			b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n"
+				.to_vec();
+		unsized_text.extend_from_slice(&chunked(&body));
+
+		for (name, response) in [
+			("vocab.txt", sized("text/plain; charset=utf-8")),
+			("vocab.txt", unsized_text),
+			// the pinned length settles it for any file name
+			("model.bin", sized("text/plain")),
+		] {
+			let dest = dir.path().join(name);
+			std::fs::write(part_path(&dest), &body[..500]).expect("stage prefix");
+			let url = serve_raw(response).replace("model.bin", name);
+			assert!(url.ends_with(name), "the fixture URL names the file: {url}");
+			download_model_file(
+				&url,
+				&dest,
+				body.len() as u64,
+				&digest,
+				"",
+				&cancel,
+				&mut |_| {},
+			)
+			.await
+			.expect("the full body restarts the download");
+			assert_eq!(std::fs::read(&dest).unwrap(), body);
+			assert!(!part_path(&dest).exists());
+		}
+	}
+
+	#[tokio::test]
+	async fn a_resume_reports_its_position_before_and_after_hashing_the_prefix() {
+		let body = vec![7u8; 4000];
+		let saw_range = std::sync::Arc::new(std::sync::Mutex::new(None));
+		let url = serve_ranged(body.clone(), saw_range);
+		let dir = tempfile::tempdir().expect("tempdir");
+		let dest = dir.path().join("model.bin");
+		std::fs::write(part_path(&dest), &body[..1000]).expect("stage prefix");
+		let mut reports = Vec::new();
+		download_model_file(
+			&url,
+			&dest,
+			body.len() as u64,
+			&sha256_hex(&body),
+			"",
+			&AtomicBool::new(false),
+			&mut |p| reports.push(p),
+		)
+		.await
+		.expect("resumed download");
+		// the second report restarts the speed measurement
+		assert_eq!(reports[..2], [25.0, 25.0], "{reports:?}");
 	}
 
 	#[tokio::test]
