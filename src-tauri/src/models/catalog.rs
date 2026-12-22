@@ -17,7 +17,11 @@ pub struct ModelSpec {
 	pub label: &'static str,
 	pub description: &'static str,
 	pub repo: &'static str,
-	/// Hugging Face revision used to download this file and its companions.
+	/// Hugging Face revision used to download this file and its companions:
+	/// always the full commit hash the pinned size and sha256 were recorded
+	/// at, never a branch - a branch moves when upstream re-uploads a file,
+	/// and every download of it would then fail its integrity check until
+	/// an app release.
 	pub revision: &'static str,
 	pub filename: &'static str,
 	pub size_bytes: u64,
@@ -99,7 +103,7 @@ pub const LLM_MODELS: [ModelSpec; 4] = [
 		label: "Gemma 4 E2B (light)",
 		description: "Google Gemma 4 E2B, compressed to run on a laptop (~3.3 GB). The balanced default.",
 		repo: "google/gemma-4-E2B-it-qat-q4_0-gguf",
-		revision: "main",
+		revision: "675cff42a74c774d6cb76f76d8eacb49b48c9b93",
 		filename: "gemma-4-E2B_q4_0-it.gguf",
 		size_bytes: 3_349_516_256,
 		sha256: "fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634",
@@ -111,7 +115,7 @@ pub const LLM_MODELS: [ModelSpec; 4] = [
 		label: "Gemma 4 E4B",
 		description: "The larger Gemma 4 (~5.2 GB): noticeably better writing, needs a bit more memory.",
 		repo: "google/gemma-4-E4B-it-qat-q4_0-gguf",
-		revision: "main",
+		revision: "4b4a2c1d584be7264f87aac328a1bc739ce81b6c",
 		filename: "gemma-4-E4B_q4_0-it.gguf",
 		size_bytes: 5_154_941_280,
 		sha256: "676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee",
@@ -123,7 +127,7 @@ pub const LLM_MODELS: [ModelSpec; 4] = [
 		label: "Qwen3.5 4B",
 		description: "Alibaba Qwen3.5 4B (~2.7 GB): strong reasoning for its size and a smaller download than Gemma 4 E2B.",
 		repo: "unsloth/Qwen3.5-4B-GGUF",
-		revision: "main",
+		revision: "e87f176479d0855a907a41277aca2f8ee7a09523",
 		filename: "Qwen3.5-4B-Q4_K_M.gguf",
 		size_bytes: 2_740_937_888,
 		sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
@@ -135,7 +139,7 @@ pub const LLM_MODELS: [ModelSpec; 4] = [
 		label: "MiniCPM5 2B",
 		description: "A compact 2B model (~1.6 GB). The smallest and fastest option; good for lighter machines.",
 		repo: "openbmb/MiniCPM5-2B-GGUF",
-		revision: "main",
+		revision: "8ad02b786ab81e33d465e1c80562640c55ab2877",
 		filename: "MiniCPM5-2B-Q4_K_M.gguf",
 		size_bytes: 1_561_318_368,
 		sha256: "ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd",
@@ -194,7 +198,7 @@ pub const STT_MODELS: [ModelSpec; 7] = [
 		label: "Whisper base (multilingual)",
 		description: "Everyday transcription in any language (~148 MB): fast, accurate enough.",
 		repo: "ggerganov/whisper.cpp",
-		revision: "main",
+		revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
 		filename: "ggml-base.bin",
 		size_bytes: 147_951_465,
 		sha256: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
@@ -206,7 +210,7 @@ pub const STT_MODELS: [ModelSpec; 7] = [
 		label: "Whisper small (multilingual)",
 		description: "More accurate transcription in any language (~488 MB), still quick.",
 		repo: "ggerganov/whisper.cpp",
-		revision: "main",
+		revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
 		filename: "ggml-small.bin",
 		size_bytes: 487_601_967,
 		sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
@@ -218,7 +222,7 @@ pub const STT_MODELS: [ModelSpec; 7] = [
 		label: "Whisper base (English)",
 		description: "Good everyday transcription (~148 MB): fast, accurate enough.",
 		repo: "ggerganov/whisper.cpp",
-		revision: "main",
+		revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
 		filename: "ggml-base.en.bin",
 		size_bytes: 147_964_211,
 		sha256: "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
@@ -230,7 +234,7 @@ pub const STT_MODELS: [ModelSpec; 7] = [
 		label: "Whisper small (English)",
 		description: "More accurate transcription (~488 MB), still quick.",
 		repo: "ggerganov/whisper.cpp",
-		revision: "main",
+		revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
 		filename: "ggml-small.en.bin",
 		size_bytes: 487_614_201,
 		sha256: "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d",
@@ -242,7 +246,7 @@ pub const STT_MODELS: [ModelSpec; 7] = [
 		label: "Whisper tiny (English)",
 		description: "The fastest and smallest model (~78 MB); accuracy is rough.",
 		repo: "ggerganov/whisper.cpp",
-		revision: "main",
+		revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
 		filename: "ggml-tiny.en.bin",
 		size_bytes: 77_704_715,
 		sha256: "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f",
@@ -252,9 +256,9 @@ pub const STT_MODELS: [ModelSpec; 7] = [
 		id: "whisper-large-v3-turbo",
 		kind: ModelKind::Stt,
 		label: "Whisper large v3 turbo",
-		description: "The most accurate option (~1.6 GB).",
+		description: "The most accurate Whisper model (~1.6 GB); works in any language.",
 		repo: "ggerganov/whisper.cpp",
-		revision: "main",
+		revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
 		filename: "ggml-large-v3-turbo.bin",
 		size_bytes: 1_624_555_275,
 		sha256: "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
@@ -276,35 +280,41 @@ const UNKNOWN_LLM_KV_BYTES_PER_TOKEN: u64 = 524_288;
 
 /// Approximate KV-cache memory per token (bytes) for a local LLM, for
 /// the context-window memory hint in settings. llama.cpp keeps K and V
-/// in f16 by default, so one token costs
-/// 2 (K and V) × layers × kv_heads × head_dim × 2 bytes.
-/// The per-model constants are each catalog model's published
-/// architecture (the config.json of its pinned HF repo / its GGUF
-/// readme) - documented constants, never probed at runtime. An unknown
-/// model gets a documented fallback that over-estimates rather than
-/// under-estimates.
+/// in f16 by default, so one token costs, summed over the layers that
+/// own a KV cache,
+/// 2 (K and V) × kv_heads × key_length × 2 bytes.
+/// The per-model constants are derived from the GGUF metadata of each
+/// catalog file at its pinned revision (`block_count`,
+/// `attention.head_count_kv`, `attention.key_length` and, for Gemma 4,
+/// `attention.shared_kv_layers`, `attention.key_length_swa` and
+/// `attention.sliding_window_pattern`) - documented constants, never
+/// probed at runtime. They are full-window costs: llama.cpp's default
+/// `swa_full` keeps the whole window for sliding-window layers too. An
+/// unknown model gets a documented fallback that over-estimates rather
+/// than under-estimates.
 pub fn kv_bytes_per_token(spec: &ModelSpec) -> u64 {
 	match spec.id {
-		// Gemma 4 E2B (google/gemma-4-E2B-it-qat-q4_0-gguf): the edge
-		// architecture publishes 23 layers, 4 KV heads (GQA over 8 query
-		// heads), head_dim 256:
-		//   2 × 23 × 4 × 256 × 2 = 94_208 bytes/token
-		"gemma-4-E2B-qat" => 94_208,
-		// Gemma 4 E4B (google/gemma-4-E4B-it-qat-q4_0-gguf): 35 layers,
-		// 4 KV heads, head_dim 256:
-		//   2 × 35 × 4 × 256 × 2 = 143_360 bytes/token
-		"gemma-4-E4B" => 143_360,
-		// Qwen3.5 4B (Qwen/Qwen3.5-4B config.json): a hybrid of 32
-		// layers where only every 4th is full attention (8 layers, 4 KV
-		// heads, head_dim 256); the other 24 are Gated DeltaNet linear
+		// Gemma 4 E2B: 35 blocks, the last 20 of which share the KV of
+		// earlier layers (shared_kv_layers), so 15 own a cache; 1 KV
+		// head; of those 15, 3 are global-attention layers (key length
+		// 512) and 12 sliding-window layers (key length 256):
+		//   2 × 2 × 1 × (3 × 512 + 12 × 256) = 18_432 bytes/token
+		"gemma-4-E2B-qat" => 18_432,
+		// Gemma 4 E4B: 42 blocks, 18 shared, so 24 own a cache; 2 KV
+		// heads; 4 global layers (512) and 20 sliding-window (256):
+		//   2 × 2 × 2 × (4 × 512 + 20 × 256) = 57_344 bytes/token
+		"gemma-4-E4B" => 57_344,
+		// Qwen3.5 4B: a hybrid of 32 blocks where only every 4th is full
+		// attention (full_attention_interval 4: 8 layers, 4 KV heads,
+		// key length 256); the other 24 are Gated DeltaNet linear
 		// attention, whose recurrent state is a fixed size independent
 		// of the context length, so it costs nothing per token:
-		//   2 × 8 × 4 × 256 × 2 = 32_768 bytes/token
+		//   2 × 2 × 4 × (8 × 256) = 32_768 bytes/token
 		"qwen35-4b" => 32_768,
-		// MiniCPM5 2B (openbmb/MiniCPM5-2B-GGUF): Llama-style 40 layers,
-		// 4 KV heads, head_dim 128:
-		//   2 × 40 × 4 × 128 × 2 = 81_920 bytes/token
-		"minicpm5-2b" => 81_920,
+		// MiniCPM5 2B: Llama-style, 42 blocks, 2 KV heads, key length
+		// 128:
+		//   2 × 2 × 2 × (42 × 128) = 43_008 bytes/token
+		"minicpm5-2b" => 43_008,
 		// Unknown model: assume the most KV-hungry architecture a user
 		// can realistically run locally - a 32-layer, full-attention
 		// (32 heads, no GQA), head_dim-128 7B-class model:
@@ -320,23 +330,93 @@ pub fn kv_bytes_per_token(spec: &ModelSpec) -> u64 {
 mod tests {
 	use super::{kv_bytes_per_token, ModelKind, ModelSpec, LLM_MODELS, STT_MODELS};
 
+	/// The KV-relevant GGUF metadata of one catalog file, copied from
+	/// the header of the file at its pinned revision: (layers owning a
+	/// KV cache, KV heads, key length) per attention flavour.
+	struct KvHeader {
+		id: &'static str,
+		kv_heads: u64,
+		/// (layer count, `attention.key_length`) per group of layers
+		/// that own a cache
+		layers: &'static [(u64, u64)],
+	}
+
+	const KV_HEADERS: [KvHeader; 4] = [
+		// gemma4.block_count 35, shared_kv_layers 20 -> blocks 0..15 own
+		// a cache; sliding_window_pattern is 4 sliding + 1 global
+		// repeating, so 3 global (key_length 512) and 12 sliding
+		// (key_length_swa 256); head_count_kv 1
+		KvHeader {
+			id: "gemma-4-E2B-qat",
+			kv_heads: 1,
+			layers: &[(3, 512), (12, 256)],
+		},
+		// gemma4.block_count 42, shared_kv_layers 18 -> 24 own a cache;
+		// the pattern is 5 sliding + 1 global, so 4 global and 20
+		// sliding; head_count_kv 2
+		KvHeader {
+			id: "gemma-4-E4B",
+			kv_heads: 2,
+			layers: &[(4, 512), (20, 256)],
+		},
+		// qwen35.block_count 32, full_attention_interval 4 -> 8
+		// attention layers; head_count_kv 4, key_length 256
+		KvHeader {
+			id: "qwen35-4b",
+			kv_heads: 4,
+			layers: &[(8, 256)],
+		},
+		// llama.block_count 42, head_count_kv 2, key_length 128
+		KvHeader {
+			id: "minicpm5-2b",
+			kv_heads: 2,
+			layers: &[(42, 128)],
+		},
+	];
+
 	#[test]
-	fn kv_bytes_per_token_is_keyed_by_the_catalog_entry() {
+	fn kv_bytes_per_token_matches_each_catalog_files_gguf_header() {
 		for spec in LLM_MODELS.iter() {
-			// the inline derivation in kv_bytes_per_token, restated here
-			// so a constant that drifts from its architecture fails
-			let expected: u64 = match spec.id {
-				"gemma-4-E2B-qat" => 2 * 23 * 4 * 256 * 2,
-				"gemma-4-E4B" => 2 * 35 * 4 * 256 * 2,
-				"qwen35-4b" => 2 * 8 * 4 * 256 * 2,
-				"minicpm5-2b" => 2 * 40 * 4 * 128 * 2,
-				other => panic!("document the KV cost of catalog model {other}"),
-			};
+			let header = KV_HEADERS
+				.iter()
+				.find(|h| h.id == spec.id)
+				.unwrap_or_else(|| panic!("record the GGUF KV metadata of {}", spec.id));
+			// K and V, f16 each
+			let expected: u64 = 2
+				* 2 * header.kv_heads
+				* header
+					.layers
+					.iter()
+					.map(|(count, key_length)| count * key_length)
+					.sum::<u64>();
 			assert_eq!(
 				kv_bytes_per_token(spec),
 				expected,
-				"{} must match its documented architecture",
+				"{} must match its GGUF header",
 				spec.id
+			);
+		}
+		// the figures the settings page turns into the context hint
+		let e2b = super::find_model("gemma-4-E2B-qat", ModelKind::Llm).expect("catalog");
+		assert_eq!(kv_bytes_per_token(e2b), 18_432);
+		// 128k window on the default model: about 2.4 GB, not 12 GB
+		assert_eq!(kv_bytes_per_token(e2b) * 131_072, 2_415_919_104);
+	}
+
+	#[test]
+	fn every_catalog_revision_is_a_commit_hash() {
+		// a branch name ("main") moves when upstream re-uploads a file;
+		// the size and sha256 pins describe exactly one commit
+		for spec in LLM_MODELS.iter().chain(STT_MODELS.iter()) {
+			assert!(
+				spec.revision.len() == 40
+					&& spec
+						.revision
+						.chars()
+						.all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+				"{} must pin a full commit hash, not {:?}",
+				spec.id,
+				spec.revision
 			);
 		}
 	}
