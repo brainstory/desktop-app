@@ -2,6 +2,161 @@
 //! macOS 26+). Sits next to the whisper engine; chosen per the `ai_stt_engine`
 //! setting with automatic fallback to whisper in `auto` mode.
 
+use std::path::{Path, PathBuf};
+
+/// The analyzer takes a file URL, so the recording is parked in the
+/// temp dir for the length of one analysis as
+/// `brainstory-stt-p<pid>-<uuid>.wav`.
+const TEMP_AUDIO_PREFIX: &str = "brainstory-stt-";
+const TEMP_AUDIO_SUFFIX: &str = ".wav";
+
+/// A recording parked on disk for the analyzer; the file is removed
+/// when this is dropped - on the normal return, on an error return and
+/// when the analysis panics alike.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct TempAudio {
+	path: PathBuf,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl TempAudio {
+	/// Write `wav` to a new file in `dir`, readable by this user only.
+	fn write(dir: &Path, wav: &[u8]) -> Result<Self, String> {
+		use std::io::Write;
+		let path = dir.join(format!(
+			"{TEMP_AUDIO_PREFIX}p{}-{}{TEMP_AUDIO_SUFFIX}",
+			std::process::id(),
+			uuid::Uuid::new_v4()
+		));
+		let mut options = std::fs::OpenOptions::new();
+		options.write(true).create_new(true);
+		#[cfg(unix)]
+		std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+		let mut file = options
+			.open(&path)
+			.map_err(|e| format!("failed to write temp audio: {e}"))?;
+		// from here on the guard owns the file: a failed write removes it
+		let audio = Self { path };
+		file.write_all(wav)
+			.and_then(|()| file.flush())
+			.map_err(|e| format!("failed to write temp audio: {e}"))?;
+		Ok(audio)
+	}
+}
+
+impl Drop for TempAudio {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_file(&self.path);
+	}
+}
+
+/// Delete recordings an earlier run left in the temp dir. The drop
+/// guard cannot cover every exit: quitting ends the process with
+/// `_exit` while an analysis may still be running, and a crash skips
+/// destructors too - the complete recording would then sit on disk
+/// until the OS clears its temp directory. Called before each analysis
+/// (once per process) and safe to call at startup.
+///
+/// Files of this process are in use and left alone; the app is
+/// single-instance, so any other one is a leftover.
+pub fn remove_stale_temp_audio() {
+	let removed = remove_stale_temp_audio_in(&std::env::temp_dir(), std::process::id());
+	if removed > 0 {
+		log::info!("removed {removed} leftover speech recording(s) from the temp directory");
+	}
+}
+
+fn remove_stale_temp_audio_in(dir: &Path, own_pid: u32) -> usize {
+	let Ok(entries) = std::fs::read_dir(dir) else {
+		return 0;
+	};
+	let own_prefix = format!("{TEMP_AUDIO_PREFIX}p{own_pid}-");
+	let mut removed = 0;
+	for entry in entries.flatten() {
+		let name = entry.file_name();
+		let Some(name) = name.to_str() else {
+			continue;
+		};
+		let ours = name.starts_with(TEMP_AUDIO_PREFIX) && name.ends_with(TEMP_AUDIO_SUFFIX);
+		if !ours || name.starts_with(&own_prefix) {
+			continue;
+		}
+		// only plain files: never follow a link someone planted under
+		// the name
+		if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+			continue;
+		}
+		if std::fs::remove_file(entry.path()).is_ok() {
+			removed += 1;
+		}
+	}
+	removed
+}
+
+#[cfg(test)]
+mod temp_audio_tests {
+	use super::{remove_stale_temp_audio_in, TempAudio};
+
+	#[test]
+	fn the_recording_is_removed_when_the_analysis_returns_fails_or_panics() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let audio = TempAudio::write(dir.path(), b"RIFF....").expect("write");
+		let path = audio.path.clone();
+		assert_eq!(std::fs::read(&path).expect("read"), b"RIFF....");
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+			assert_eq!(mode & 0o077, 0, "readable by others: {mode:o}");
+		}
+		drop(audio);
+		assert!(!path.exists(), "left behind after a normal return");
+
+		let audio = TempAudio::write(dir.path(), b"RIFF....").expect("write");
+		let path = audio.path.clone();
+		let analysis = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+			let _parked = audio;
+			panic!("the analyzer bridge panicked");
+		}));
+		assert!(analysis.is_err());
+		assert!(!path.exists(), "left behind after a panic");
+	}
+
+	#[test]
+	fn leftovers_of_earlier_runs_are_removed_and_nothing_else() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let own_pid = 4242;
+		let touch = |name: &str| {
+			let path = dir.path().join(name);
+			std::fs::write(&path, b"audio").expect("write");
+			path
+		};
+		// a run that was killed mid-analysis, and one from a build that
+		// did not put the pid in the name
+		let killed = touch("brainstory-stt-p17-0b0e5a52-3c1f-4d53-9a63-2f1f0e1f7c11.wav");
+		let legacy = touch("brainstory-stt-0b0e5a52-3c1f-4d53-9a63-2f1f0e1f7c11.wav");
+		// this process's own analysis in progress
+		let in_use = touch("brainstory-stt-p4242-0b0e5a52-3c1f-4d53-9a63-2f1f0e1f7c11.wav");
+		// a pid that merely starts with ours is another process
+		let other = touch("brainstory-stt-p42421-0b0e5a52-3c1f-4d53-9a63-2f1f0e1f7c11.wav");
+		// other people's files
+		let unrelated = touch("brainstory-notes.wav");
+		let other_kind = touch("brainstory-stt-p17-notes.txt");
+		let folder = dir.path().join("brainstory-stt-p17-folder.wav");
+		std::fs::create_dir(&folder).expect("mkdir");
+
+		assert_eq!(remove_stale_temp_audio_in(dir.path(), own_pid), 3);
+		assert!(!killed.exists() && !legacy.exists() && !other.exists());
+		assert!(in_use.exists() && unrelated.exists() && other_kind.exists() && folder.exists());
+		// nothing left to do, and a missing directory is not an error
+		assert_eq!(remove_stale_temp_audio_in(dir.path(), own_pid), 0);
+		assert_eq!(
+			remove_stale_temp_audio_in(&dir.path().join("missing"), own_pid),
+			0
+		);
+	}
+}
+
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
@@ -83,13 +238,15 @@ mod macos {
 			.map_err(map_error)?
 			.unwrap_or_else(|| locale.to_string());
 
-		// The analyzer takes a file URL; park the WAV in the temp dir.
-		let path =
-			std::env::temp_dir().join(format!("brainstory-stt-{}.wav", uuid::Uuid::new_v4()));
-		std::fs::write(&path, wav).map_err(|e| format!("failed to write temp audio: {e}"))?;
-		let result = analyze_file(&path, &resolved);
-		let _ = std::fs::remove_file(&path);
-		result
+		// whatever an earlier run could not clean up (it was quit or
+		// crashed mid-analysis) goes first
+		static STALE_REMOVED: std::sync::Once = std::sync::Once::new();
+		STALE_REMOVED.call_once(super::remove_stale_temp_audio);
+
+		// The analyzer takes a file URL; park the WAV in the temp dir. The
+		// guard removes it however this returns.
+		let audio = super::TempAudio::write(&std::env::temp_dir(), wav)?;
+		analyze_file(&audio.path, &resolved)
 	}
 
 	fn analyze_file(path: &std::path::Path, locale: &str) -> Result<String, String> {
