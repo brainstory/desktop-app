@@ -765,3 +765,59 @@ fn the_zone_mirror_follows_every_committed_timezone_save() {
 	});
 	assert_eq!(active(&db), db.get_setting(USER_TIMEZONE));
 }
+
+// ---- a finishing save from an outdated conversation ----
+
+#[test]
+fn a_late_summary_does_not_replace_a_conversation_that_went_on() {
+	fn said(lines: &[&str]) -> Vec<ChatMessage> {
+		lines
+			.iter()
+			.map(|content| ChatMessage {
+				role: "user".into(),
+				content: (*content).into(),
+			})
+			.collect()
+	}
+	let (db, _path, _dir) = temp_db();
+	idea_with(&db, "i", "");
+	let started_from = said(&["one"]);
+	let went_on = said(&["one", "two"]);
+	db.update_idea("i", None, None, Some(&went_on), None)
+		.unwrap();
+
+	// the summary of the shorter conversation lands late
+	let err = db
+		.update_idea_checked(
+			"i",
+			Some("Late title"),
+			Some("# Late"),
+			Some(&started_from),
+			None,
+			Some(&started_from),
+		)
+		.expect_err("the stored conversation is newer");
+	assert!(err.starts_with("This conversation changed"), "{err}");
+	let idea = db.get_idea("i").unwrap().unwrap();
+	assert_eq!(idea.transcript.as_ref(), Some(&went_on));
+	assert_eq!(idea.title, "i");
+	assert_eq!(result_of(&db, "i"), "", "still a draft");
+
+	// the summary of the stored conversation is saved, with an answer
+	// that was not autosaved yet...
+	let finished = said(&["one", "two", "three"]);
+	let save = || {
+		db.update_idea_checked(
+			"i",
+			None,
+			Some("# Done"),
+			Some(&finished),
+			None,
+			Some(&went_on),
+		)
+	};
+	save().expect("the expected conversation is stored");
+	assert_eq!(result_of(&db, "i"), "# Done");
+	// ...and a retry of a save that did land is not a conflict
+	save().expect("already stored");
+}

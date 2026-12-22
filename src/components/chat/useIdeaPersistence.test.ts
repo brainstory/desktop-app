@@ -199,7 +199,10 @@ describe("useIdeaPersistence", () => {
 		// the client router keeps its index and scroll position in the
 		// entry's state and ignores Back/Forward to an entry without one
 		window.history.replaceState({ index: 3, scrollX: 0, scrollY: 40 }, "", "/chat");
-		mockInvoke({ create_idea: () => ({ id: "idea-1" }) });
+		mockInvoke({
+			update_idea: () => ({ id: "idea-1" }),
+			create_idea: () => ({ id: "idea-1" })
+		});
 		const { result } = renderHook(() => useIdeaPersistence([q1, a1], "", options()));
 		await waitFor(() => expect(result.current.ideaId).toBe("idea-1"));
 		expect(new URLSearchParams(window.location.search).get("id")).toBe("idea-1");
@@ -232,7 +235,11 @@ describe("useIdeaPersistence", () => {
 	});
 
 	it("does not link again when the create already carried the log id", async () => {
-		mockInvoke({ create_idea: () => ({ id: "idea-1" }), link_idea_log: () => null });
+		mockInvoke({
+			update_idea: () => ({ id: "idea-1" }),
+			create_idea: () => ({ id: "idea-1" }),
+			link_idea_log: () => null
+		});
 		const { result } = renderHook(() =>
 			useIdeaPersistence([q1, a1], "", options({ dailyLogId: "log-1" }))
 		);
@@ -778,6 +785,46 @@ describe("useIdeaPersistence", () => {
 			});
 			expect(result.current.hasUnsavedChanges()).toBe(false);
 			await expect(result.current.whenIdle()).resolves.toBeUndefined();
+		});
+
+		it("finishes only the conversation it last stored, and never writes over a newer one", async () => {
+			vi.useFakeTimers();
+			const writes: Record<string, unknown>[] = [];
+			let refuse = false;
+			mockInvoke({
+				update_idea: (args) => {
+					writes.push(args as Record<string, unknown>);
+					if (refuse)
+						throw "This conversation changed while its summary was being written.";
+					return { id: "idea-1" };
+				}
+			});
+			const { result, rerender, unmount } = renderHook(
+				({ conversation }) =>
+					useIdeaPersistence(conversation, "", options({ initialIdeaId: "idea-1" })),
+				{ initialProps: { conversation: [q1, a1, q2] as ChatMessage[] } }
+			);
+			await act(() => vi.advanceTimersByTimeAsync(0));
+			expect(writes).toHaveLength(1);
+			expect(writes[0]).not.toHaveProperty("expectedTranscript");
+
+			// one more answer, not autosaved yet, goes along with the summary
+			const latest = [q1, a1, q2, a2];
+			rerender({ conversation: latest });
+			refuse = true;
+			await act(async () => {
+				await expect(
+					result.current.saveResult("idea-1", latest, "# summary", null)
+				).rejects.toMatch(/changed/);
+			});
+			expect(writes[1]).toMatchObject({
+				transcript: latest,
+				expectedTranscript: [q1, a1, q2]
+			});
+			// the refused conversation is not stored another way on the way out
+			unmount();
+			await act(() => vi.advanceTimersByTimeAsync(1000));
+			expect(writes).toHaveLength(2);
 		});
 
 		it("keeps the transcript recoverable when the summary save that carried it fails", async () => {

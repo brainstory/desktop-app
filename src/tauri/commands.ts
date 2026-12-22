@@ -138,6 +138,8 @@ interface CommandSignatures {
 			result?: string;
 			structuredResult?: unknown;
 			title?: string;
+			/** refuse the update when another transcript is stored */
+			expectedTranscript?: ChatMessage[];
 		};
 		result: { id: string };
 	};

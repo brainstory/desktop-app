@@ -13,7 +13,13 @@ import {
 	type ChatSaveState,
 	type ChatType
 } from "@src/const";
-import { createIdeaApi, getIdeaApi, linkIdeaLogApi, updateIdeaApi } from "@helpers/api/idea";
+import {
+	createIdeaApi,
+	getIdeaApi,
+	isTranscriptChangedError,
+	linkIdeaLogApi,
+	updateIdeaApi
+} from "@helpers/api/idea";
 import { getQueryParam, normalizeApiError } from "@helpers/helpers";
 import { describeError } from "@helpers/describeError";
 import { QUERY_PARAMS } from "@src/tauri/commands";
@@ -190,14 +196,21 @@ export function useIdeaPersistence(
 			const write = saveQueueRef.current.then(async () => {
 				await updateIdeaApi(id, finalConversation, {
 					result: resultText,
-					structuredResult
+					structuredResult,
+					// what this session last stored (or loaded): if the
+					// draft went on elsewhere while the summary was
+					// written, this older conversation must not replace it
+					...(persistedRef.current && { expectedTranscript: persistedRef.current })
 				});
 				persistedRef.current = finalConversation;
 				resultUnsavedRef.current = false;
 				setSaveState(CHAT_SAVE_STATE.SUCCESS);
 				onSavedRef.current?.();
 			});
-			saveQueueRef.current = write.catch(() => {
+			saveQueueRef.current = write.catch((e: unknown) => {
+				// the database holds a newer conversation: a plain
+				// autosave of this one would replace it after all
+				if (isTranscriptChangedError(e)) return;
 				// the transcript rode along with the failed write: put it
 				// back in the retry slot (unless a newer save is queued),
 				// so a flush or a retry still stores it without the result

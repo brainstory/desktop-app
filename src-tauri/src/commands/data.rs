@@ -428,6 +428,9 @@ fn store_new_idea(db: &crate::db::Db, idea: NewIdeaFields<'_>) -> Result<(), Str
 	}
 }
 
+/// `expected_transcript` is the conversation the caller believes is
+/// stored; the finishing save passes it so a late one is refused instead
+/// of replacing a newer conversation (see `Db::update_idea_checked`).
 #[tauri::command]
 pub async fn update_idea(
 	app: tauri::AppHandle,
@@ -436,6 +439,7 @@ pub async fn update_idea(
 	result: Option<String>,
 	transcript: Option<Vec<crate::types::ChatMessage>>,
 	structured_result: Option<serde_json::Value>,
+	expected_transcript: Option<Vec<crate::types::ChatMessage>>,
 ) -> Result<serde_json::Value, String> {
 	run_blocking_write(app, "update idea", move |state| {
 		if let Some(t) = &title {
@@ -464,12 +468,13 @@ pub async fn update_idea(
 		// idea that is today's intent) rides the same transaction inside
 		// update_idea, so a failure there can't leave the result saved
 		// with the day still incomplete.
-		state.db.update_idea(
+		state.db.update_idea_checked(
 			&id,
 			derived_title.as_deref(),
 			result.as_deref(),
 			transcript.as_deref(),
 			structured_result.as_ref(),
+			expected_transcript.as_deref(),
 		)?;
 		Ok(serde_json::json!({ "id": id }))
 	})

@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
+import { isTranscriptChangedError } from "./idea";
 import { isModerationError, MODERATION_ERROR_PREFIX } from "@helpers/helpers";
 
 /**
@@ -307,5 +308,12 @@ describe("frontend <-> rust IPC contract", () => {
 		expect(rustMessage, "llm.rs no longer defines MODERATION_ERROR").toBeDefined();
 		expect(rustMessage!.startsWith(MODERATION_ERROR_PREFIX)).toBe(true);
 		expect(isModerationError(rustMessage)).toBe(true);
+	});
+
+	it("the Rust refusal of an outdated finishing save is recognised", () => {
+		const ideas = readFileSync(resolve(repoRoot, "src-tauri/src/db/ideas.rs"), "utf8");
+		const rustMessage = ideas.match(/const TRANSCRIPT_CHANGED: &str\s*=\s*"([^"]*)";/)?.[1];
+		expect(rustMessage, "db/ideas.rs no longer defines TRANSCRIPT_CHANGED").toBeDefined();
+		expect(isTranscriptChangedError(rustMessage)).toBe(true);
 	});
 });

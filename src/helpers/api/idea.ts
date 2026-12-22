@@ -6,6 +6,7 @@ import type { IdeaItem } from "@src/tauri/generated/IdeaItem";
 import { safeParse } from "valibot";
 import { FeedbackItemSchema, ResultSectionsSchema, StructuredFeedbackSchema } from "./schemas";
 import { draftSummaryOf, cardSummaryPreview } from "@helpers/ideas";
+import { normalizeApiError } from "@helpers/helpers";
 
 /** Validate a stored result document; null for absent or malformed. */
 function parseResultJson(blob: IdeaItem["result_json"], ideaId: string): IdeaDetail["resultJson"] {
@@ -148,6 +149,9 @@ export async function createIdeaApi(
  * leaves keys that are absent alone, while a transcript-only autosave
  * defaulting it to "" would wipe a stored summary and its derived
  * title.
+ * `expectedTranscript` is the conversation the caller believes is
+ * stored: the backend refuses the update when it is another one (see
+ * isTranscriptChangedError).
  * @returns updated idea's uuid
  */
 export async function updateIdeaApi(
@@ -156,15 +160,24 @@ export async function updateIdeaApi(
 	options?: {
 		result?: string;
 		structuredResult?: unknown;
+		expectedTranscript?: ChatMessage[];
 	}
 ): Promise<string> {
 	const response = await invokeCommand("updateIdea", {
 		id: ideaId,
 		transcript,
 		structuredResult: options?.structuredResult ?? null,
-		...(options?.result !== undefined && { result: options.result })
+		...(options?.result !== undefined && { result: options.result }),
+		...(options?.expectedTranscript && { expectedTranscript: options.expectedTranscript })
 	});
 	return response.id;
+}
+
+/** The backend refused a finishing save because the stored conversation
+ * is no longer the one it was made from (src-tauri/src/db/ideas.rs
+ * TRANSCRIPT_CHANGED; the contract test checks the wording). */
+export function isTranscriptChangedError(error: unknown): boolean {
+	return normalizeApiError(error).startsWith("This conversation changed");
 }
 
 /** Link (or relink) an idea to a daily log that was submitted after the

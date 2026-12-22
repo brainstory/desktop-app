@@ -9,6 +9,12 @@ use crate::reactions::validate_reaction;
 use crate::types::{ChatMessage, IdeaItem, IdeaNote, IdeaType};
 use jiff::tz::TimeZone as Tz;
 
+/// The refusal of a finishing save whose conversation is out of date
+/// (see [`Db::update_idea_checked`]). The chat recognises it by its first
+/// words (src/components/chat/useIdeaPersistence.ts): it must not store
+/// its old conversation another way.
+pub(crate) const TRANSCRIPT_CHANGED: &str = "This conversation changed while its summary was being written, so the summary was not saved. Reopen the session to continue it.";
+
 impl Db {
 	/// Split a markdown result into {heading, body} sections for the idea
 	/// page's document view (index 0 is the document title, so the feedback
@@ -307,6 +313,24 @@ impl Db {
 		transcript: Option<&[ChatMessage]>,
 		structured_result: Option<&serde_json::Value>,
 	) -> Result<(), String> {
+		self.update_idea_checked(id, title, result, transcript, structured_result, None)
+	}
+
+	/// [`Self::update_idea`], but only while the stored transcript is
+	/// still `expected_transcript` (None = do not check): a summary that
+	/// took minutes to write must not put the conversation it was made
+	/// from over one that went on meanwhile. A stored transcript that
+	/// already is the one being written passes too - that is a retry of a
+	/// save that did land.
+	pub fn update_idea_checked(
+		&self,
+		id: &str,
+		title: Option<&str>,
+		result: Option<&str>,
+		transcript: Option<&[ChatMessage]>,
+		structured_result: Option<&serde_json::Value>,
+		expected_transcript: Option<&[ChatMessage]>,
+	) -> Result<(), String> {
 		self.with_tx(|conn| {
 			// Existence enforced inside the transaction: the check and the
 			// update can no longer be split by a concurrent delete.
@@ -319,6 +343,19 @@ impl Db {
 				.map_err(|e| format!("failed to read idea {id}: {e}"))?;
 			if exists == 0 {
 				return Err(format!("idea {id} not found"));
+			}
+			if let Some(expected) = expected_transcript {
+				let stored: String = conn
+					.query_row(
+						"SELECT transcript FROM ideas WHERE id = ?1",
+						params![id],
+						|row| row.get(0),
+					)
+					.map_err(|e| format!("failed to read the transcript of idea {id}: {e}"))?;
+				let stored: Vec<ChatMessage> = serde_json::from_str(&stored).unwrap_or_default();
+				if stored != expected && Some(stored.as_slice()) != transcript {
+					return Err(TRANSCRIPT_CHANGED.into());
+				}
 			}
 			if let Some(t) = title {
 				conn.execute("UPDATE ideas SET title = ?1 WHERE id = ?2", params![t, id])
