@@ -858,6 +858,53 @@ fn is_db_corruption(e: &rusqlite::Error) -> bool {
 mod tests {
 	use super::open_database;
 
+	fn bundle_config() -> serde_json::Value {
+		serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid config")
+	}
+
+	/// The mascot's Rive runtime is WebAssembly: without the keyword it
+	/// stays blank, but only in a packaged build (`tauri dev` sends no CSP).
+	#[test]
+	fn the_packaged_page_may_compile_wasm_but_not_eval() {
+		let config = bundle_config();
+		let csp = config["app"]["security"]["csp"].as_str().expect("a CSP");
+		let script_src: Vec<&str> = csp
+			.split(';')
+			.map(|directive| directive.split_whitespace().collect::<Vec<_>>())
+			.find(|directive| directive.first() == Some(&"script-src"))
+			.expect("a script-src directive");
+		assert!(script_src.contains(&"'wasm-unsafe-eval'"), "{csp}");
+		assert!(!script_src.contains(&"'unsafe-eval'"), "{csp}");
+		assert!(!script_src.contains(&"'unsafe-inline'"), "{csp}");
+	}
+
+	/// The bundler only adds WebKitGTK and GTK by itself. What else the
+	/// binary links must be declared, or the package installs cleanly and
+	/// the app does not start. release.yml holds the binary to `floor`.
+	#[test]
+	fn linux_packages_declare_what_the_binary_links() {
+		let floor = include_str!("../../.github/workflows/release.yml")
+			.lines()
+			.find_map(|line| line.trim().strip_prefix("floor="))
+			.expect("the glibc floor in release.yml");
+		let config = bundle_config();
+		let declares = |package: &str, dependency: &str| {
+			let depends = &config["bundle"]["linux"][package]["depends"];
+			assert!(
+				depends
+					.as_array()
+					.is_some_and(|all| all.iter().any(|one| one == dependency)),
+				"{package} must depend on {dependency}, has {depends}"
+			);
+		};
+		declares("deb", &format!("libc6 (>= {floor})"));
+		declares("deb", "libgomp1");
+		declares("deb", "libasound2t64 | libasound2");
+		declares("rpm", &format!("libc.so.6(GLIBC_{floor})(64bit)"));
+		declares("rpm", "libgomp.so.1()(64bit)");
+		declares("rpm", "libasound.so.2()(64bit)");
+	}
+
 	#[test]
 	fn open_database_quarantines_corrupt_file_and_sidecars() {
 		let temp = tempfile::tempdir().expect("tempdir");
