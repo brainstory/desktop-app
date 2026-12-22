@@ -2,6 +2,10 @@ import LoadingAnimation from "@components/global/LoadingAnimation";
 import Button from "@ds/Button";
 import { CancelGenerationButton } from "@components/chat/reusable/ChatStateNotification";
 import Icon from "@ds/Icon";
+import { useSnackbar } from "@ds/Snackbar";
+
+/** the "Open your idea" link: focus moves here once the summary is saved */
+export const SUMMARY_CTA_ID = "summary-cta";
 
 const headingStyle = "mb-4 lg:mb-5 font-bold text-stone-900 text-center text-xl lg:text-2xl";
 
@@ -17,6 +21,8 @@ interface StickyLoadingSectionProps {
 	result?: string;
 	/** the stream stopped partway: offer retry / keep-draft */
 	generationStopped?: boolean;
+	/** why it stopped (the described error, with its advice) */
+	stopReason?: string | null;
 	onRetryGeneration?: () => void;
 	onKeepDraft?: () => void;
 	/** the latest generation status line ("Building comment cards...") */
@@ -58,6 +64,7 @@ export default function StickyLoadingSection({
 	droppedTurns = 0,
 	result = "",
 	generationStopped = false,
+	stopReason = null,
 	onRetryGeneration,
 	onKeepDraft,
 	statusText = null,
@@ -65,6 +72,23 @@ export default function StickyLoadingSection({
 	ideaCapped = false
 }: StickyLoadingSectionProps) {
 	const truncated = droppedTurns > 0;
+	const { openSnackbar } = useSnackbar();
+	const copyResult = (): void => {
+		// navigator.clipboard is undefined outside a secure context
+		const write: Promise<void> =
+			navigator.clipboard?.writeText(result) ??
+			Promise.reject(new Error("clipboard unavailable"));
+		write.then(
+			() => openSnackbar(true, "Copied to the clipboard."),
+			(err: unknown) => {
+				console.error("copy failed", err);
+				openSnackbar(
+					false,
+					"Couldn't copy the summary. Select the text and copy it instead."
+				);
+			}
+		);
+	};
 	return (
 		<div className="sticky bottom-0 bg-white border-t px-7 py-9">
 			{saveError !== null ? (
@@ -82,6 +106,7 @@ export default function StickyLoadingSection({
 			) : generationStopped ? (
 				<div role="alert" className="text-center">
 					<h2 className={headingStyle}>Generation stopped early</h2>
+					{stopReason && <p className="text-stone-700 mb-2">{stopReason}</p>}
 					<p className="text-stone-700 mb-4">
 						The model stopped partway through writing your summary. Try again, or keep
 						what was written as your summary.
@@ -97,7 +122,7 @@ export default function StickyLoadingSection({
 				</div>
 			) : isFinishedGenerating ? (
 				<>
-					<h2 className={headingStyle}>
+					<h2 className={headingStyle} role="status">
 						<Icon
 							name="checkmark-circle"
 							className="w-6 h-6 mr-2 align-middle text-green-600"
@@ -113,18 +138,10 @@ export default function StickyLoadingSection({
 						</p>
 					)}
 					<div className="flex justify-end gap-2">
-						<Button
-							variant="bordered"
-							onClick={() => {
-								void navigator.clipboard
-									.writeText(result)
-									.then(() => undefined)
-									.catch(() => undefined);
-							}}
-						>
+						<Button variant="bordered" onClick={copyResult}>
 							Copy as Markdown
 						</Button>
-						<Button variant="bordered" href={`/idea?id=${ideaId}`}>
+						<Button id={SUMMARY_CTA_ID} variant="bordered" href={`/idea?id=${ideaId}`}>
 							Open your idea &rarr;
 						</Button>
 					</div>

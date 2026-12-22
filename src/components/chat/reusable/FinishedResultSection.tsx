@@ -1,6 +1,8 @@
 import { useEffect, useRef } from "react";
 import GeneratingResult from "@src/components/chat/generating-result/GeneratingResult";
-import StickyLoadingSection from "@src/components/chat/generating-result/StickyLoadingSection";
+import StickyLoadingSection, {
+	SUMMARY_CTA_ID
+} from "@src/components/chat/generating-result/StickyLoadingSection";
 
 interface FinishedResultSectionProps {
 	result: string;
@@ -15,6 +17,8 @@ interface FinishedResultSectionProps {
 	droppedTurns?: number;
 	/** the stream stopped partway: offer retry / keep-draft */
 	generationStopped?: boolean;
+	/** why it stopped (the described error) */
+	stopReason?: string | null;
 	onRetryGeneration?: () => void;
 	onKeepDraft?: () => void;
 	/** the latest generation status line */
@@ -34,6 +38,7 @@ export default function FinishedResultSection({
 	onRetrySave,
 	droppedTurns,
 	generationStopped,
+	stopReason,
 	onRetryGeneration,
 	onKeepDraft,
 	statusText,
@@ -50,7 +55,7 @@ export default function FinishedResultSection({
 		if (readyForFinish) {
 			// the CTA lives inside StickyLoadingSection; focus it by its
 			// stable id once the summary is saved
-			document.getElementById("summary-cta")?.focus();
+			document.getElementById(SUMMARY_CTA_ID)?.focus();
 		}
 	}, [readyForFinish]);
 	return (
@@ -72,6 +77,7 @@ export default function FinishedResultSection({
 				droppedTurns={droppedTurns}
 				result={result}
 				generationStopped={generationStopped}
+				stopReason={stopReason}
 				onRetryGeneration={onRetryGeneration}
 				onKeepDraft={onKeepDraft}
 				statusText={statusText}

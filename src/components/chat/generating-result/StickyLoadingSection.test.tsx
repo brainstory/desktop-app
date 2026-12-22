@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
+import { SnackbarProvider } from "@ds/Snackbar";
 import StickyLoadingSection from "./StickyLoadingSection";
 
 // the cancel button and the loading animation are exercised elsewhere;
@@ -46,5 +47,55 @@ describe("StickyLoadingSection", () => {
 		rerender(<StickyLoadingSection isFinishedGenerating ideaId="i1" droppedTurns={14} />);
 		expect(screen.getByText(/14 earlier turns were left out/)).toBeInTheDocument();
 		expect(screen.getByRole("link", { name: "Open your idea →" })).toBeInTheDocument();
+	});
+
+	it("explains why the generation stopped", () => {
+		render(
+			<StickyLoadingSection
+				isFinishedGenerating={false}
+				ideaId="i1"
+				generationStopped
+				stopReason="The model ran out of memory. Use a smaller model or context window."
+			/>
+		);
+		expect(screen.getByRole("alert")).toHaveTextContent("Use a smaller model");
+	});
+
+	describe("Copy as Markdown", () => {
+		function renderFinished() {
+			render(
+				<SnackbarProvider>
+					<StickyLoadingSection isFinishedGenerating ideaId="i1" result="# Summary" />
+				</SnackbarProvider>
+			);
+		}
+		function stubClipboard(writeText: (text: string) => Promise<void>) {
+			// after userEvent.setup(), which installs its own clipboard stub
+			Object.defineProperty(navigator, "clipboard", {
+				configurable: true,
+				value: { writeText }
+			});
+		}
+
+		it("confirms the copy", async () => {
+			const user = userEvent.setup();
+			const writeText = vi.fn(async () => {});
+			stubClipboard(writeText);
+			renderFinished();
+			await user.click(screen.getByRole("button", { name: "Copy as Markdown" }));
+			expect(writeText).toHaveBeenCalledWith("# Summary");
+			expect(await screen.findByText("Copied to the clipboard.")).toBeInTheDocument();
+		});
+
+		it("says so when the clipboard refuses, instead of looking copied", async () => {
+			const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+			const user = userEvent.setup();
+			stubClipboard(() => Promise.reject(new Error("NotAllowedError")));
+			renderFinished();
+			await user.click(screen.getByRole("button", { name: "Copy as Markdown" }));
+			expect(await screen.findByRole("alert")).toHaveTextContent(/Couldn.t copy/);
+			expect(screen.queryByText("Copied to the clipboard.")).not.toBeInTheDocument();
+			logged.mockRestore();
+		});
 	});
 });
