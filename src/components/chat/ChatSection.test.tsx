@@ -87,11 +87,13 @@ describe("ChatSection", () => {
 		setUrl("?id=draft-1");
 		render(<ChatSection draftId="draft-1" conversationEndCallbacks={() => {}} />);
 
-		// while the draft loads the input waits behind a status line,
-		// and the recorder defaults to typing (no mic to misfire)
+		// while the draft loads the input waits behind a status line; the
+		// wait is short, so the recorder does not switch to typing
 		const mentions = await screen.findAllByText("Restoring your draft…");
 		expect(mentions.some((el) => el.getAttribute("role") === "status")).toBe(true);
+		expect(screen.queryByLabelText("Type your response")).not.toBeInTheDocument();
 		// typing stays possible; sending waits
+		await userEvent.click(screen.getByText("Type instead"));
 		expect(screen.getByRole("button", { name: "Send message" })).toHaveAttribute(
 			"aria-disabled",
 			"true"
@@ -144,6 +146,8 @@ describe("ChatSection", () => {
 	describe("text composer", () => {
 		it("clears the composer once the coach answered", async () => {
 			mockChat({
+				update_idea: () => ({ id: "idea-1" }),
+				create_idea: () => ({ id: "idea-1" }),
 				generate_streaming_response: () => ({ response: "tell me more" })
 			});
 			render(<ChatSection conversationEndCallbacks={() => {}} />);
@@ -154,6 +158,8 @@ describe("ChatSection", () => {
 
 		it("keeps the typed text when the message was flagged by moderation", async () => {
 			mockChat({
+				update_idea: () => ({ id: "idea-1" }),
+				create_idea: () => ({ id: "idea-1" }),
 				generate_streaming_response: () => {
 					throw "moderation: the AI provider flagged this message";
 				}
@@ -167,6 +173,8 @@ describe("ChatSection", () => {
 		it("locks the composer while the coach is answering (no duplicate sends)", async () => {
 			let answer!: (v: unknown) => void;
 			mockChat({
+				update_idea: () => ({ id: "idea-1" }),
+				create_idea: () => ({ id: "idea-1" }),
 				generate_streaming_response: () => new Promise((res) => (answer = res))
 			});
 			render(<ChatSection conversationEndCallbacks={() => {}} />);
@@ -565,6 +573,7 @@ describe("ChatSection", () => {
 
 		it("warns before leaving while the summary is still being written", async () => {
 			mockChat({
+				cancel_generation: () => null,
 				create_idea: () => ({ id: "idea-1" }),
 				update_idea: () => ({ id: "idea-1" }),
 				generate_streaming_response: (args) =>
@@ -684,6 +693,8 @@ describe("ChatSection", () => {
 		async function sendFeedback(parent: Record<string, unknown>) {
 			mockChat({
 				get_idea: () => parent,
+				create_idea: () => ({ id: "idea-1" }),
+				update_idea: () => ({ id: "idea-1" }),
 				generate_streaming_response: () => ({ response: "what stands out?" })
 			});
 			render(

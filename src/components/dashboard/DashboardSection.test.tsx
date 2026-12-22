@@ -50,13 +50,15 @@ function mockBase(extra: Record<string, (args: unknown) => unknown> = {}) {
 		get_runtime_status: () => emptyStatus,
 		list_models: () => emptyModels,
 		get_ai_settings: () => emptyAiSettings,
+		get_user: () => ({ created_at: "2026-01-01T00:00:00", timezone: "UTC" }),
+		get_daily_status: () => ({ log_id: null, streak: 0 }),
 		...extra
 	});
 }
 
 describe("DashboardSection", () => {
 	it("renders the error state with retry when the library fails to load", async () => {
-		mockInvoke({
+		mockBase({
 			get_all_ideas: () => {
 				throw new Error("boom");
 			}

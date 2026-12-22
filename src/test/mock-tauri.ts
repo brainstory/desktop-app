@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, vi } from "vitest";
+import { cleanup } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type EventCallback } from "@tauri-apps/api/event";
 
@@ -12,10 +13,10 @@ let unexpectedAllowed = false;
  *
  *   mockInvoke({ get_idea: () => ({ id: "i1" }) });
  *
- * A command without a handler rejects with a descriptive error and is
- * recorded (see `unexpectedInvokes`). The rejection alone does NOT fail
- * a test: most components catch and log it. A test file that wants the
- * guarantee calls `failOnUnexpectedInvokes()` once at its top level.
+ * A command without a handler rejects with a descriptive error and
+ * fails the test at its end, even if the code under test caught the
+ * rejection (most components catch and log it). A test that leaves a
+ * command unrouted on purpose calls `allowUnexpectedInvokes()`.
  * Call mockInvoke in beforeEach/beforeAll or the test itself; routing
  * resets before every test.
  */
@@ -42,8 +43,7 @@ export function unexpectedInvokes(): readonly string[] {
 }
 
 /** Throw when the current test invoked a command its mockInvoke does
- * not route (and did not opt out). The check behind
- * `failOnUnexpectedInvokes`; a single test can also call it directly. */
+ * not route (and did not opt out). Runs after every test. */
 export function assertNoUnexpectedInvokes(): void {
 	if (unexpectedAllowed || unexpected.length === 0) return;
 	const commands = [...new Set(unexpected)].join(", ");
@@ -55,19 +55,8 @@ export function assertNoUnexpectedInvokes(): void {
 	);
 }
 
-/**
- * Make every test in the calling file (or describe block) fail when it
- * invoked a command its mockInvoke does not route, even if the code
- * under test caught the rejection. Call it at the top level of a test
- * file or inside a describe. A single test that deliberately leaves a
- * command unrouted opts out with `allowUnexpectedInvokes()`.
- */
-export function failOnUnexpectedInvokes(): void {
-	afterEach(assertNoUnexpectedInvokes);
-}
-
-/** Opt the current test out of `failOnUnexpectedInvokes`. Resets
- * before the next test. */
+/** Let the current test leave commands unrouted: for a test whose
+ * point is the rejection. Resets before the next test. */
 export function allowUnexpectedInvokes(): void {
 	unexpectedAllowed = true;
 }
@@ -106,6 +95,14 @@ export function captureListen(): {
 		}
 	};
 }
+
+// Every test file that imports this module is held to it. A hook that
+// throws keeps the ones after it from running, so the page is taken down
+// here first: one missing handler must not fail the next tests too.
+afterEach(() => {
+	cleanup();
+	assertNoUnexpectedInvokes();
+});
 
 beforeEach(() => {
 	vi.mocked(invoke).mockReset();

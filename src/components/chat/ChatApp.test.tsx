@@ -225,8 +225,7 @@ describe("a draft opened by its id alone", () => {
 		render(<ChatApp />);
 		expect(await screen.findByText("What is next?")).toBeInTheDocument();
 		const user = userEvent.setup();
-		// (the recorder mounted while its mic was blocked, so it is
-		// already in typing mode)
+		await user.click(screen.getByText("Type instead"));
 		await user.type(screen.getByLabelText("Type your response"), "a walk{Enter}");
 		await screen.findByText("And after that?");
 		expect(calls("generate_streaming_response").at(-1)?.[1]).toMatchObject({
@@ -267,9 +266,12 @@ describe("ChatApp daily intent log handling", () => {
 		window.history.replaceState(null, "", "/chat?dailyIntent=true");
 		render(<ChatApp />);
 
-		// the input waits for the daily status (typing is the default
-		// while the mic is blocked), and no idea is created
+		// the input waits for the daily status, and no idea is created.
+		// A wait that is over in a moment does not switch the recorder
+		// to typing: the mic stays, with the reason under it
 		expect(await screen.findByText("Loading today's status…")).toBeInTheDocument();
+		expect(screen.queryByLabelText("Type your response")).not.toBeInTheDocument();
+		await userEvent.click(screen.getByText("Type instead"));
 		// typing stays possible; sending waits
 		expect(screen.getByRole("button", { name: "Send message" })).toHaveAttribute(
 			"aria-disabled",
@@ -322,6 +324,7 @@ describe("ChatApp daily intent log handling", () => {
 
 	it("links the session's idea when the log is submitted after it exists", async () => {
 		mockDaily({
+			link_idea_log: () => null,
 			get_daily_status: () => ({ log_id: null, streak: 0 }),
 			get_idea: () => ({
 				id: "idea-1",
@@ -424,8 +427,7 @@ describe("ChatApp daily intent log handling", () => {
 
 		// the user keeps talking: the idea is created by this session
 		const user = userEvent.setup();
-		// (the recorder mounted while its mic was blocked, so it is
-		// already in typing mode)
+		await user.click(screen.getByText("Type instead"));
 		const box = screen.getByLabelText("Type your response");
 		await user.type(box, "a calm day{Enter}");
 		expect(await screen.findByText("and then?")).toBeInTheDocument();

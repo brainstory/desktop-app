@@ -233,6 +233,7 @@ describe("RecordButton", () => {
 
 		it("ignores auto-repeat and modifier chords", async () => {
 			mockInvoke({
+				stop_voice_capture: () => new ArrayBuffer(0),
 				start_voice_capture: () => null,
 				stop_and_transcribe: () => ({ transcript: "ok" })
 			});
@@ -485,6 +486,7 @@ describe("RecordButton", () => {
 
 		it("leaves the recording state as soon as the stop is pressed", async () => {
 			mockInvoke({
+				stop_voice_capture: () => new ArrayBuffer(0),
 				start_voice_capture: () => null,
 				stop_and_transcribe: () => new Promise(() => {}),
 				cancel_transcription: () => null
@@ -559,6 +561,7 @@ describe("RecordButton", () => {
 			vi.spyOn(console, "error").mockImplementation(() => {});
 			let calls = 0;
 			mockInvoke({
+				stop_voice_capture: () => new ArrayBuffer(0),
 				start_voice_capture: () => null,
 				stop_and_transcribe: () => {
 					calls += 1;

@@ -6,7 +6,6 @@ import {
 	allowUnexpectedInvokes,
 	assertNoUnexpectedInvokes,
 	captureListen,
-	failOnUnexpectedInvokes,
 	mockInvoke,
 	mockedListen,
 	unexpectedInvokes
@@ -37,6 +36,7 @@ describe("mockInvoke", () => {
 	});
 
 	it("rejects and records a command without a handler, even when the caller swallows it", async () => {
+		allowUnexpectedInvokes();
 		mockInvoke({ get_idea: () => ({}) });
 		await invoke("delete_idea").catch(() => {});
 		await expect(invoke("get_user")).rejects.toThrow('unexpected invoke("get_user") in test');
@@ -82,12 +82,10 @@ describe("assertNoUnexpectedInvokes", () => {
 	});
 });
 
-describe("failOnUnexpectedInvokes", () => {
-	failOnUnexpectedInvokes();
-
-	it("lets a fully routed test pass", async () => {
-		mockInvoke({ get_idea: () => ({}) });
-		await expect(invoke("get_idea")).resolves.toEqual({});
+describe("the check after every test", () => {
+	it.fails("fails a test that left a command unrouted and swallowed the rejection", async () => {
+		mockInvoke({});
+		await invoke("get_user").catch(() => {});
 	});
 
 	it("lets an opted-out test pass", async () => {

@@ -82,7 +82,10 @@ describe("useVoiceCapture", () => {
 	});
 
 	it("starts the Rust-side capture", async () => {
-		mockInvoke({ start_voice_capture: () => null });
+		mockInvoke({
+			stop_voice_capture: () => new ArrayBuffer(0),
+			start_voice_capture: () => null
+		});
 		const { result, callbacks } = renderCapture();
 		await act(() => result.current.toggleRecording());
 		expect(callsTo("start_voice_capture")).toHaveLength(1);
@@ -93,7 +96,10 @@ describe("useVoiceCapture", () => {
 
 	it("is 'starting', not 'recording', until the device has opened", async () => {
 		let started!: (v: unknown) => void;
-		mockInvoke({ start_voice_capture: () => new Promise((res) => (started = res)) });
+		mockInvoke({
+			stop_voice_capture: () => new ArrayBuffer(0),
+			start_voice_capture: () => new Promise((res) => (started = res))
+		});
 		const { result } = renderCapture();
 		let toggling!: Promise<void>;
 		act(() => {

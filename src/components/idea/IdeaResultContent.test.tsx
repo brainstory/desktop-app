@@ -7,6 +7,14 @@ import { mockInvoke } from "@src/test/mock-tauri";
 import { mockViewport } from "@src/test/match-media";
 import IdeaResultContent from "./IdeaResultContent";
 
+/** mockInvoke plus the user record the dates on the page are read with */
+function mockPage(handlers: Record<string, (args: unknown) => unknown>) {
+	mockInvoke({
+		get_user: () => ({ created_at: "2026-01-01T00:00:00", timezone: "UTC" }),
+		...handlers
+	});
+}
+
 const resultJson = [
 	{ heading: "", body: "" },
 	{ heading: "# Title", body: "" },
@@ -48,7 +56,7 @@ afterEach(() => {
 
 describe("IdeaResultContent feedback heading references", () => {
 	it("files comments only under positive ordinals that map to a real heading", async () => {
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea(),
 			get_reactions: () => noReactions,
 			get_idea_children: () => ({
@@ -89,7 +97,7 @@ describe("IdeaResultContent feedback heading references", () => {
 describe("IdeaResultContent LLM labels", () => {
 	it("never renders the emoji labels stored on old feedback items", async () => {
 		mockViewport(1024);
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea(),
 			get_reactions: () => noReactions,
 			get_idea_children: () => ({
@@ -116,7 +124,7 @@ describe("IdeaResultContent LLM labels", () => {
 
 describe("IdeaResultContent ownership", () => {
 	it("an idea with only a creatorEmail is still own (no creatorName), so it can be exported", async () => {
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea({ creator_email: "me@example.com" }),
 			get_reactions: () => noReactions,
 			get_idea_children: () => ({ ideas: [] })
@@ -128,7 +136,7 @@ describe("IdeaResultContent ownership", () => {
 	});
 
 	it("an imported idea (creatorName set) is not own", async () => {
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea({ creator_name: "Ada" }),
 			get_reactions: () => noReactions,
 			get_idea_children: () => ({ ideas: [] })
@@ -160,7 +168,7 @@ function feedbackChild(id: string, result: string, overrides: Record<string, unk
 
 describe("IdeaResultContent feedback tab", () => {
 	it("does not count continuation children as feedback", async () => {
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea(),
 			get_reactions: () => noReactions,
 			get_idea_children: () => ({
@@ -172,7 +180,7 @@ describe("IdeaResultContent feedback tab", () => {
 	});
 
 	it("counts only finished feedback, not an unfinished draft", async () => {
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea(),
 			get_reactions: () => noReactions,
 			get_idea_children: () => ({
@@ -186,7 +194,7 @@ describe("IdeaResultContent feedback tab", () => {
 
 	it("shows no 'export and send it' nudge on an own idea without feedback", async () => {
 		mockViewport(1024);
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea(),
 			get_reactions: () => noReactions,
 			get_idea_children: () => ({ ideas: [] })
@@ -200,7 +208,7 @@ describe("IdeaResultContent feedback tab", () => {
 	});
 
 	it("stays open (uncounted) when the only child is a draft, so it can be resumed", async () => {
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea(),
 			get_reactions: () => noReactions,
 			get_idea_children: () => ({ ideas: [feedbackChild("fd1", "")] })
@@ -212,7 +220,7 @@ describe("IdeaResultContent feedback tab", () => {
 	});
 
 	it("lists a draft as resumable (a feedback chat on this idea); finished feedback opens as before", async () => {
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea(),
 			get_reactions: () => noReactions,
 			get_idea_children: () => ({
@@ -234,7 +242,7 @@ describe("IdeaResultContent feedback tab", () => {
 	});
 
 	it("deletes a draft from the tab without touching the finished feedback", async () => {
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea(),
 			get_reactions: () => noReactions,
 			get_idea_children: () => ({
@@ -263,7 +271,7 @@ describe("IdeaResultContent feedback tab", () => {
 
 describe("IdeaResultContent layout", () => {
 	beforeEach(() => {
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea(),
 			get_reactions: () => noReactions,
 			get_idea_children: () => ({ ideas: [] })
@@ -307,7 +315,7 @@ describe("IdeaResultContent section reactions", () => {
 
 	it("shows others' reactions with count and sender", async () => {
 		mockViewport(1024);
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea({ creator_name: "Bo" }),
 			get_reactions: () => anaAgrees,
 			get_idea_children: () => ({ ideas: [] })
@@ -330,7 +338,7 @@ describe("IdeaResultContent section reactions", () => {
 		mockViewport(1024);
 		let on = false;
 		const toggle = vi.fn(() => (on = !on));
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea({ creator_name: "Bo" }),
 			get_reactions: () => anaAgrees,
 			get_idea_children: () => ({ ideas: [] }),
@@ -369,7 +377,7 @@ describe("IdeaResultContent section reactions", () => {
 		const user = userEvent.setup();
 		mockViewport(1024);
 		let reject: (reason: unknown) => void = () => {};
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea(),
 			get_reactions: () => noReactions,
 			get_idea_children: () => ({ ideas: [] }),
@@ -404,7 +412,7 @@ describe("IdeaResultContent section reactions", () => {
 		Element.prototype.scrollIntoView = function (this: Element) {
 			scrolled.push(this.id);
 		};
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea(),
 			get_reactions: () => noReactions,
 			get_idea_children: () => ({
@@ -431,7 +439,7 @@ describe("IdeaResultContent section reactions", () => {
 
 describe("IdeaResultContent comment reactions", () => {
 	function withComments(toggle: (args: unknown) => unknown) {
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea(),
 			get_reactions: () => ({
 				sections: [],
@@ -517,7 +525,7 @@ describe("IdeaResultContent when the feedback children fail to load", () => {
 	it("does not pass 'unknown' off as 'no feedback': retry tab, no edit, a delete that warns", async () => {
 		vi.spyOn(console, "error").mockImplementation(() => {});
 		let attempts = 0;
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea(),
 			get_reactions: () => noReactions,
 			get_idea_children: () => {
@@ -549,7 +557,7 @@ describe("IdeaResultContent when the feedback children fail to load", () => {
 
 describe("IdeaResultContent delete confirmation", () => {
 	it("names the unfinished feedback drafts the delete removes too", async () => {
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea(),
 			get_reactions: () => noReactions,
 			get_idea_children: () => ({
@@ -566,7 +574,7 @@ describe("IdeaResultContent delete confirmation", () => {
 	});
 
 	it("mentions a lone draft instead of a bare 'Delete idea?'", async () => {
-		mockInvoke({
+		mockPage({
 			get_idea: () => rawIdea(),
 			get_reactions: () => noReactions,
 			get_idea_children: () => ({ ideas: [feedbackChild("fd1", "")] })
@@ -581,7 +589,7 @@ describe("IdeaResultContent delete confirmation", () => {
 
 describe("IdeaResultContent notes section", () => {
 	it("hides only the trailing notes section: the last '## Notes' and everything after it", async () => {
-		mockInvoke({
+		mockPage({
 			get_idea: () =>
 				rawIdea({
 					result: "# Title\n\n## Notes\nearly\n\n## Plan\nplan body\n\n## Notes\n\n- first\n\n## Next steps\nfrom a note",

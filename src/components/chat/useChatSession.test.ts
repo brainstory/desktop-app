@@ -147,6 +147,7 @@ describe("useChatSession", () => {
 		it("unmounting cancels a pending retry", async () => {
 			vi.useFakeTimers();
 			mockInvoke({
+				cancel_generation: () => null,
 				generate_streaming_response: () => {
 					throw "endpoint down";
 				}
@@ -293,6 +294,7 @@ describe("useChatSession", () => {
 		it("records when the summary was generated from a truncated transcript", async () => {
 			let finish!: (v: unknown) => void;
 			mockInvoke({
+				cancel_generation: () => null,
 				generate_streaming_response: () => new Promise((res) => (finish = res))
 			});
 			const { result } = renderSession([q1, a1]);
@@ -313,6 +315,7 @@ describe("useChatSession", () => {
 
 			// a fresh generation clears the old flag
 			mockInvoke({
+				cancel_generation: () => null,
 				generate_streaming_response: () => new Promise((res) => (finish = res))
 			});
 			act(() => result.current.handleGetResult());
@@ -323,6 +326,7 @@ describe("useChatSession", () => {
 		it("records a summary the model did not finish and messages it cut short", async () => {
 			let finish!: (v: unknown) => void;
 			mockInvoke({
+				cancel_generation: () => null,
 				generate_streaming_response: () => new Promise((res) => (finish = res))
 			});
 			const { result } = renderSession([q1, a1]);
@@ -617,7 +621,10 @@ describe("useChatSession", () => {
 		});
 
 		it("does not offer revision while the coach is generating", async () => {
-			mockInvoke({ generate_streaming_response: () => new Promise(() => {}) });
+			mockInvoke({
+				cancel_generation: () => null,
+				generate_streaming_response: () => new Promise(() => {})
+			});
 			const { result } = renderSession([q1, a1]);
 			act(() => {
 				void result.current.handleGetResponse();

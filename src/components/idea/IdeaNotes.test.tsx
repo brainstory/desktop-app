@@ -7,6 +7,14 @@ import { mockInvoke } from "@src/test/mock-tauri";
 import IdeaNotes from "./IdeaNotes";
 import type { IdeaNote } from "@src/types";
 
+/** mockInvoke plus the user record the dates on the page are read with */
+function mockPage(handlers: Record<string, (args: unknown) => unknown>) {
+	mockInvoke({
+		get_user: () => ({ created_at: "2026-01-01T00:00:00", timezone: "UTC" }),
+		...handlers
+	});
+}
+
 const notes: IdeaNote[] = [
 	{ id: "n1", text: "First thought", createdAt: "2026-01-02T10:00:00" },
 	{ id: "n2", text: "Second thought", createdAt: "2026-01-03T10:00:00" }
@@ -19,6 +27,7 @@ describe("IdeaNotes", () => {
 	});
 
 	it("lists the notes", () => {
+		mockPage({});
 		render(<IdeaNotes ideaId="i1" notes={notes} onChanged={() => {}} />);
 		expect(screen.getByText("First thought")).toBeInTheDocument();
 		expect(screen.getByText("Second thought")).toBeInTheDocument();
@@ -26,7 +35,7 @@ describe("IdeaNotes", () => {
 
 	it("edits one note through update_idea_note", async () => {
 		const user = userEvent.setup();
-		mockInvoke({ update_idea_note: () => ({ id: "i1", noteId: "n2" }) });
+		mockPage({ update_idea_note: () => ({ id: "i1", noteId: "n2" }) });
 		const onChanged = vi.fn();
 		render(<IdeaNotes ideaId="i1" notes={notes} onChanged={onChanged} />);
 
@@ -50,7 +59,7 @@ describe("IdeaNotes", () => {
 
 	it("removes a note on the second click", async () => {
 		const user = userEvent.setup();
-		mockInvoke({ delete_idea_note: () => ({ id: "i1", noteId: "n1" }) });
+		mockPage({ delete_idea_note: () => ({ id: "i1", noteId: "n1" }) });
 		const onChanged = vi.fn();
 		render(<IdeaNotes ideaId="i1" notes={notes} onChanged={onChanged} />);
 
@@ -68,7 +77,7 @@ describe("IdeaNotes", () => {
 
 	it("keeps the note visible and reports a failed remove", async () => {
 		const user = userEvent.setup();
-		mockInvoke({
+		mockPage({
 			delete_idea_note: () => {
 				throw new Error("db locked");
 			}
@@ -90,7 +99,7 @@ describe("IdeaNotes callbacks and announcements", () => {
 		// the page's refresh callback takes its own first argument (a
 		// failure message): the {id, noteId} result must not land there
 		const user = userEvent.setup();
-		mockInvoke({ delete_idea_note: () => ({ id: "i1", noteId: "n1" }) });
+		mockPage({ delete_idea_note: () => ({ id: "i1", noteId: "n1" }) });
 		const onChanged = vi.fn();
 		render(<IdeaNotes ideaId="i1" notes={notes} onChanged={onChanged} />);
 		await user.click(screen.getAllByRole("button", { name: "Remove" })[0]!);
@@ -102,7 +111,7 @@ describe("IdeaNotes callbacks and announcements", () => {
 	it("announces the armed remove once, not on every countdown tick", () => {
 		vi.useFakeTimers();
 		try {
-			mockInvoke({});
+			mockPage({});
 			render(<IdeaNotes ideaId="i1" notes={[notes[0]!]} onChanged={() => {}} />);
 			// mounted before arming, so the text change is what is announced
 			const status = screen.getByRole("status");

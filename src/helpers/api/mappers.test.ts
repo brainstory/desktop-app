@@ -1,14 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { failOnUnexpectedInvokes, mockInvoke } from "@src/test/mock-tauri";
+import { mockInvoke } from "@src/test/mock-tauri";
 import { invoke } from "@tauri-apps/api/core";
 
 import { getIdeaApi, getIdeaChildrenApi, updateIdeaApi } from "./idea";
 import { getAllIdeasApi } from "./user";
 import { saveUserSettingsApi } from "./settings";
 import { downloadModelApi } from "./models";
-
-// a wrapper that sends a command the test did not route is a bug here
-failOnUnexpectedInvokes();
 
 describe("getIdeaApi", () => {
 	it("maps snake_case to camelCase including parent_idea", async () => {

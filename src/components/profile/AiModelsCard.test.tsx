@@ -868,6 +868,9 @@ describe("AiModelsCard", () => {
 				screen.getByText(/It is stored locally and never displayed/)
 			).toBeInTheDocument();
 			await user.click(within(input.parentElement!).getByRole("button", { name: "Remove" }));
+			await user.click(
+				within(input.parentElement!).getByRole("button", { name: /Really remove\?/ })
+			);
 			await waitFor(() =>
 				expect(
 					screen.queryByText(/It is stored locally and never displayed/)
@@ -918,6 +921,9 @@ describe("AiModelsCard", () => {
 		const input = within(llm).getByLabelText("LLM API key (if needed)");
 		expect(screen.getByText(/It is stored locally and never displayed/)).toBeInTheDocument();
 		await user.click(within(input.parentElement!).getByRole("button", { name: "Remove" }));
+		await user.click(
+			within(input.parentElement!).getByRole("button", { name: /Really remove\?/ })
+		);
 		expect(
 			await screen.findByText(/the stored value is unchanged, try again/)
 		).toBeInTheDocument();

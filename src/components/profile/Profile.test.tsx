@@ -55,6 +55,7 @@ describe("Profile", () => {
 		const user = userEvent.setup();
 		let calls = 0;
 		mockInvoke({
+			get_user: () => ({ created_at: "2026-01-01T00:00:00", timezone: "UTC" }),
 			get_input_device: () => ({ name: "" }),
 			list_input_devices: () => [],
 			get_user_settings: () => {
@@ -118,7 +119,11 @@ describe("Profile", () => {
 	});
 
 	it("stacks App Presence and Updates as full-width rows, not side by side", async () => {
-		mockInvoke({ get_user_settings: () => userSettings });
+		mockInvoke({
+			list_input_devices: () => [],
+			get_input_device: () => ({ name: "" }),
+			get_user_settings: () => userSettings
+		});
 		render(<Profile />);
 		for (const title of ["App Presence", "Updates"]) {
 			const card = (await screen.findByRole("heading", { name: title })).closest(
@@ -166,7 +171,7 @@ describe("Profile", () => {
 		});
 		await waitFor(() =>
 			expect(vi.mocked(invoke)).toHaveBeenCalledWith("save_user_settings", {
-				enabled_log_question_ids: [1, 2, 10]
+				enabledLogQuestionIds: [1, 2, 10]
 			})
 		);
 		expect(childState).toEqual([10, 2, 1]);

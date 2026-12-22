@@ -9,6 +9,14 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
+/** mockInvoke plus the user record the dates on the page are read with */
+function mockPage(handlers: Record<string, (args: unknown) => unknown>) {
+	mockInvoke({
+		get_user: () => ({ created_at: "2026-01-01T00:00:00", timezone: "UTC" }),
+		...handlers
+	});
+}
+
 function deleteButton(): HTMLElement {
 	return screen.getByRole("button", { name: /delete draft/i });
 }
@@ -16,7 +24,7 @@ function deleteButton(): HTMLElement {
 describe("DraftIdeaCard delete", () => {
 	it("announces the armed state once, outside the labelled button", () => {
 		vi.useFakeTimers();
-		mockInvoke({});
+		mockPage({});
 		render(
 			<SnackbarProvider>
 				<DraftIdeaCard id="d1" draftSummary="half a thought" />
@@ -47,7 +55,7 @@ describe("DraftIdeaCard delete", () => {
 
 	it("deletes on the second click and tells the parent", async () => {
 		const onDeleted = vi.fn();
-		mockInvoke({ delete_idea: () => null });
+		mockPage({ delete_idea: () => null });
 		render(
 			<SnackbarProvider>
 				<DraftIdeaCard id="d1" onDeleted={onDeleted} />
@@ -61,7 +69,7 @@ describe("DraftIdeaCard delete", () => {
 	it("surfaces a failed delete instead of only logging it", async () => {
 		const onDeleted = vi.fn();
 		vi.spyOn(console, "error").mockImplementation(() => {});
-		mockInvoke({
+		mockPage({
 			delete_idea: () => {
 				throw new Error("db locked");
 			}
@@ -80,7 +88,7 @@ describe("DraftIdeaCard delete", () => {
 
 describe("DraftIdeaCard resume link", () => {
 	it("resumes an original idea draft by its id", () => {
-		mockInvoke({});
+		mockPage({});
 		render(
 			<SnackbarProvider>
 				<DraftIdeaCard id="d1" draftSummary="half a thought" />
@@ -93,7 +101,7 @@ describe("DraftIdeaCard resume link", () => {
 	});
 
 	it("resumes a feedback draft as a feedback chat on its idea", () => {
-		mockInvoke({});
+		mockPage({});
 		render(
 			<DraftIdeaCard
 				id="fd1"
@@ -108,7 +116,7 @@ describe("DraftIdeaCard resume link", () => {
 	});
 
 	it("leaves out 'Feedback on' where the idea is already on screen", () => {
-		mockInvoke({});
+		mockPage({});
 		render(
 			<SnackbarProvider>
 				<DraftIdeaCard id="fd1" parentId="p1" draftSummary="more cake" />
@@ -122,7 +130,7 @@ describe("DraftIdeaCard resume link", () => {
 
 describe("DraftIdeaCard contrast", () => {
 	it("draft summary text is stone-500 on white (4.8:1), not stone-400 (2.5:1)", () => {
-		mockInvoke({});
+		mockPage({});
 		render(
 			<SnackbarProvider>
 				<DraftIdeaCard id="d1" draftSummary="half a thought" />

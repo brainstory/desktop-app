@@ -265,8 +265,7 @@ describe("activating a model", () => {
 		const llm = screen.getByRole("region", { name: /Language model/ });
 		// the file is on disk: this is a load failure, and it says so
 		const alert = await within(llm).findByRole("alert");
-		expect(alert).toHaveTextContent("Downloaded, but turning it on failed: not enough memory");
-		expect(alert).not.toHaveTextContent("Download failed");
+		expect(alert.textContent).toBe("Downloaded, but turning it on failed: not enough memory");
 
 		await user.click(within(llm).getByRole("button", { name: "Use" }));
 		await waitFor(() => expect(within(llm).queryByRole("alert")).not.toBeInTheDocument());
@@ -383,7 +382,8 @@ describe("the unencrypted-keys warning", () => {
 		await user.click(screen.getByRole("button", { name: "Save Token" }));
 		expect(await screen.findByText("Stored keys are not encrypted")).toBeInTheDocument();
 
-		await user.click(await screen.findByRole("button", { name: /remove/i }));
+		await user.click(await screen.findByRole("button", { name: "Remove" }));
+		await user.click(screen.getByRole("button", { name: /Really remove\?/ }));
 		await waitFor(() =>
 			expect(screen.queryByText("Stored keys are not encrypted")).not.toBeInTheDocument()
 		);
