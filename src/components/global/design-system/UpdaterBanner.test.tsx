@@ -1,11 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 
 import { mockInvoke } from "@src/test/mock-tauri";
 
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
+import { setUpdatesEnabledApi } from "@helpers/api/settings";
 import UpdaterBanner from "./UpdaterBanner";
 
 // the banner only runs inside the Tauri webview (checked at import time)
@@ -149,6 +150,58 @@ describe("UpdaterBanner", () => {
 			"href",
 			"/profile"
 		);
+	});
+
+	it("offers the install again once updates are turned back on, without a remount", async () => {
+		seedAvailable("9.9.9");
+		let enabled = true;
+		mockInvoke({
+			get_updates_enabled: () => enabled,
+			set_updates_enabled: (args) => {
+				enabled = (args as { enabled: boolean }).enabled;
+				return null;
+			}
+		});
+		render(<UpdaterBanner />);
+		const button = await screen.findByRole("button", { name: "Restart to update" });
+		enabled = false;
+		fireEvent.click(button);
+		expect(await screen.findByText(/Updates are turned off/)).toBeInTheDocument();
+		// what the switch in Settings calls
+		await act(() => setUpdatesEnabledApi(true));
+		expect(await screen.findByRole("button", { name: "Restart to update" })).toBeVisible();
+		expect(screen.queryByText(/Updates are turned off/)).not.toBeInTheDocument();
+	});
+
+	it("goes away while updates are turned off and returns when they are on", async () => {
+		seedAvailable("9.9.9");
+		let enabled = true;
+		mockInvoke({
+			get_updates_enabled: () => enabled,
+			set_updates_enabled: (args) => {
+				enabled = (args as { enabled: boolean }).enabled;
+				return null;
+			}
+		});
+		render(<UpdaterBanner />);
+		await screen.findByText("Update available: 9.9.9");
+		await act(() => setUpdatesEnabledApi(false));
+		await waitFor(() => expect(screen.queryByText(/Update available/)).not.toBeInTheDocument());
+		await act(() => setUpdatesEnabledApi(true));
+		expect(await screen.findByText("Update available: 9.9.9")).toBeInTheDocument();
+	});
+
+	it("does not download a held update after updates were turned off", async () => {
+		let enabled = true;
+		mockInvoke({ get_updates_enabled: () => enabled });
+		const { update: u, download } = mockUpdate("9.9.9");
+		vi.mocked(check).mockResolvedValue(u);
+		render(<UpdaterBanner />);
+		const button = await screen.findByRole("button", { name: "Restart to update" });
+		enabled = false;
+		fireEvent.click(button);
+		expect(await screen.findByText(/Updates are turned off/)).toBeInTheDocument();
+		expect(download).not.toHaveBeenCalled();
 	});
 
 	it("keeps a failed check retryable on a later mount without consuming the throttle", async () => {

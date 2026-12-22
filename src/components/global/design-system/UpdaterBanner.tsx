@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
-import { getUpdatesEnabledApi } from "@helpers/api/settings";
+import { getUpdatesEnabledApi, UPDATES_ENABLED_CHANGED } from "@helpers/api/settings";
 import { STORAGE_KEYS } from "@src/tauri/commands";
 import { invokeCommand } from "@src/tauri/invoke";
 
@@ -187,23 +187,47 @@ export default function UpdaterBanner() {
 		};
 	}, []);
 
+	// The banner outlives page changes, the one to Settings included, so
+	// it follows the setting while it is up: turned off, an offer to
+	// install goes away; turned back on, it returns.
+	useEffect(() => {
+		if (!isTauri) return;
+		let disposed = false;
+		const followSetting = async () => {
+			const enabled = await readUpdatesEnabled();
+			if (disposed) return;
+			setPhase((current) => {
+				if (enabled) {
+					return current === null || current === "disabled" ? "available" : current;
+				}
+				return current === "available" || current === "error" ? null : current;
+			});
+		};
+		const onChanged = () => void followSetting();
+		window.addEventListener(UPDATES_ENABLED_CHANGED, onChanged);
+		return () => {
+			disposed = true;
+			window.removeEventListener(UPDATES_ENABLED_CHANGED, onChanged);
+		};
+	}, []);
+
 	if (!isTauri || !version || phase === null) return null;
 
 	const startInstall = async () => {
 		try {
+			// opted out in Settings > Updates: never contact the update
+			// server, for a check or a download. Not an "update failed -
+			// try again": a retry would be refused for the same reason,
+			// so say what the reason is.
+			const enabled = await readUpdatesEnabled();
+			if (!enabled) {
+				if (mountedRef.current) setPhase("disabled");
+				return;
+			}
 			let u = heldRef.current;
 			if (!u) {
 				// banner restored from persisted metadata: reacquire a live
 				// Update with one user-initiated check before installing
-				const enabled = await readUpdatesEnabled();
-				// opted out in Settings > Updates: never contact the
-				// update server. Not an "update failed - try again": a
-				// retry would be refused for the same reason, so say
-				// what the reason is.
-				if (!enabled) {
-					if (mountedRef.current) setPhase("disabled");
-					return;
-				}
 				u = await check();
 				writeThrottle();
 				if (!mountedRef.current) {

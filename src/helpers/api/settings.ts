@@ -92,9 +92,14 @@ export function getUpdatesEnabledApi(): Promise<boolean> {
 	return invokeCommand("getUpdatesEnabled");
 }
 
+/** Sent on `window` after the update setting was saved: the update
+ * banner stays mounted across pages and has to follow it. */
+export const UPDATES_ENABLED_CHANGED = "brainstory:updates-enabled-changed";
+
 /** Opt in to / out of automatic update checks. */
-export function setUpdatesEnabledApi(enabled: boolean): Promise<void> {
-	return invokeCommand("setUpdatesEnabled", { enabled });
+export async function setUpdatesEnabledApi(enabled: boolean): Promise<void> {
+	await invokeCommand("setUpdatesEnabled", { enabled });
+	window.dispatchEvent(new Event(UPDATES_ENABLED_CHANGED));
 }
 
 /** Fire a test notification (the Notifications card button). Rejects
