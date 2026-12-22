@@ -1,12 +1,15 @@
 import { useState } from "react";
 import Button from "./Button";
+import { useConfirmClick } from "@src/hooks/useTimeout";
 
 /**
  * Password input for a stored secret (token / API key). The backend never
  * sends the real value back to the UI, only whether one is stored plus a
  * masked hint. An empty field means "keep the stored value"; Remove is the
- * only way to clear it. The typed value is cleared only after onSave
- * confirmed the save; a rejected save keeps it for a retry, and clicks are
+ * only way to clear it, and takes two clicks: the stored value cannot be
+ * read back, and the button sits right beside Save. The typed value is
+ * cleared only after onSave confirmed saving IT (a removal leaves a typed
+ * replacement alone); a rejected save keeps it for a retry, and clicks are
  * ignored while a save is pending.
  */
 interface SecretFieldProps {
@@ -37,6 +40,7 @@ export default function SecretField({
 	const [value, setValue] = useState("");
 	const [pending, setPending] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const removal = useConfirmClick();
 
 	/** Submit and wait for the confirmed outcome; `false` keeps the value. */
 	const submit = async (next: string, failedMessage: string): Promise<void> => {
@@ -53,8 +57,10 @@ export default function SecretField({
 		if (outcome === false) {
 			// keep the typed secret so the user can simply retry
 			setError(failedMessage);
-		} else {
+		} else if (next !== "") {
 			// confirmed: the raw value only ever lived in this input
+			// (a removal saved nothing typed: a replacement being
+			// entered stays for its own Save)
 			setValue("");
 			onValueChange?.("");
 		}
@@ -101,14 +107,24 @@ export default function SecretField({
 					<Button
 						variant="bordered"
 						disabled={pending}
-						onClick={() =>
+						classes={
+							removal.isConfirming
+								? "ring-red-400 text-red-600 whitespace-nowrap"
+								: ""
+						}
+						onClick={(event) => {
+							if (!removal.confirm(event)) return;
 							void submit(
 								"",
 								"Did not remove - the stored value is unchanged, try again."
-							)
-						}
+							);
+						}}
 					>
-						Remove
+						{removal.isConfirming ? (
+							<span aria-live="polite">{`Really remove? (${removal.secondsLeft ?? 0}s)`}</span>
+						) : (
+							"Remove"
+						)}
 					</Button>
 				)}
 			</div>

@@ -50,8 +50,51 @@ describe("SecretField", () => {
 		expect(screen.getByText(/Saved \(••••1234\)/)).toBeInTheDocument();
 		// the placeholder tells the user an empty field keeps the value
 		expect(screen.getByPlaceholderText(/Leave empty to keep/)).toBeInTheDocument();
+		// the stored value cannot be read back: one click only asks
 		await user.click(screen.getByRole("button", { name: "Remove" }));
+		expect(onSave).not.toHaveBeenCalled();
+		await user.click(screen.getByRole("button", { name: /Really remove\?/ }));
 		expect(onSave).toHaveBeenCalledWith("");
+	});
+
+	it("a stray click on Remove next to Save erases nothing", async () => {
+		const user = userEvent.setup();
+		const onSave = vi.fn(async () => true);
+		const { container } = render(
+			<SecretField inputId="k" stored hint="••••1234" onSave={onSave} />
+		);
+		const input = container.querySelector("input")!;
+		await user.type(input, "sk-replacement");
+		// meant for Save
+		await user.click(screen.getByRole("button", { name: "Remove" }));
+		expect(onSave).not.toHaveBeenCalled();
+		expect(input).toHaveValue("sk-replacement");
+		await user.click(screen.getByRole("button", { name: "Save" }));
+		expect(onSave).toHaveBeenCalledTimes(1);
+		expect(onSave).toHaveBeenCalledWith("sk-replacement");
+	});
+
+	it("a confirmed removal keeps a replacement that is being typed", async () => {
+		const user = userEvent.setup();
+		const onSave = vi.fn(async () => true);
+		const onValueChange = vi.fn();
+		const { container } = render(
+			<SecretField
+				inputId="k"
+				stored
+				hint="••••1234"
+				onSave={onSave}
+				onValueChange={onValueChange}
+			/>
+		);
+		const input = container.querySelector("input")!;
+		await user.type(input, "sk-next");
+		await user.click(screen.getByRole("button", { name: "Remove" }));
+		await user.click(screen.getByRole("button", { name: /Really remove\?/ }));
+		expect(onSave).toHaveBeenCalledWith("");
+		await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+		expect(input).toHaveValue("sk-next");
+		expect(onValueChange).toHaveBeenLastCalledWith("sk-next");
 	});
 
 	it("ignores a second save while the first is pending", async () => {
