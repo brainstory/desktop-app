@@ -3,6 +3,7 @@ import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderToString } from "react-dom/server";
 
+import { captureListen, mockedListen } from "@src/test/mock-tauri";
 import { mockViewport } from "@src/test/match-media";
 import Navigation from "./Navigation";
 
@@ -100,6 +101,20 @@ describe("Navigation", () => {
 			expect(settings).not.toHaveAttribute("aria-current");
 		} finally {
 			window.history.pushState({}, "", "/");
+		}
+	});
+
+	it("explains on any page why the quick-capture shortcut opened no new chat", async () => {
+		const { emit } = captureListen();
+		try {
+			render(<Navigation />);
+			act(() => emit("quick-capture-blocked", { reason: "recording" }));
+			expect(await screen.findByRole("alert")).toHaveTextContent(/current recording/);
+			act(() => emit("quick-capture-blocked", { reason: "generating" }));
+			expect(screen.getByRole("alert")).toHaveTextContent(/current AI response/);
+		} finally {
+			mockedListen.mockReset();
+			mockedListen.mockImplementation(async () => () => {});
 		}
 	});
 

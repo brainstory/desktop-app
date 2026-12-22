@@ -1,5 +1,5 @@
 import { useCallback, useState, useEffect } from "react";
-import { listenEvent } from "@src/tauri/events";
+import { useTauriEvent } from "@src/hooks/useTauriEvent";
 import { useStore } from "@nanostores/react";
 import { $userState } from "@components/global/userStore";
 
@@ -100,29 +100,13 @@ function ProfileInner() {
 	// page caches get_user_settings, so the backend announces the change
 	// and the cached list follows (unsaved edits in the card survive:
 	// it only adopts fresh data when not dirty).
-	useEffect(() => {
-		let unlisten: (() => void) | undefined;
-		// the page can unmount before the registration resolves: release
-		// the listener right then instead of leaking it (as downloadStore)
-		let disposed = false;
-		void listenEvent("userSettingsChanged", ({ reminderEnabled }) => {
-			setNotifications((prev) =>
-				prev.map((entry, index) =>
-					index === 0 ? { ...entry, enabled: reminderEnabled } : entry
-				)
-			);
-		}).then((fn) => {
-			if (disposed) {
-				fn();
-			} else {
-				unlisten = fn;
-			}
-		});
-		return () => {
-			disposed = true;
-			unlisten?.();
-		};
-	}, []);
+	useTauriEvent("userSettingsChanged", ({ reminderEnabled }) => {
+		setNotifications((prev) =>
+			prev.map((entry, index) =>
+				index === 0 ? { ...entry, enabled: reminderEnabled } : entry
+			)
+		);
+	});
 
 	const handleUserSettingsSave = (newName: string, newTimezone: string): Promise<boolean> =>
 		saveUserSettingsApi({ name: newName, timezone: newTimezone })

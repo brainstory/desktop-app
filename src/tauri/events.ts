@@ -2,18 +2,18 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { EVENTS } from "./commands";
 import type { DownloadEvent } from "./generated/DownloadEvent";
 import type { EngineStatus } from "./generated/EngineStatus";
+import type { QuickCaptureBlocked } from "./generated/QuickCaptureBlocked";
 
 /**
  * The payload each backend event carries, keyed by its EVENTS name.
- * Rust-typed payloads use the generated types; quickCaptureBlocked is
- * emitted with no payload at all, and userSettingsChanged's tiny
- * reminder object is declared here until it grows a Rust struct.
+ * Rust-typed payloads use the generated types; userSettingsChanged's
+ * tiny reminder object is declared here until it grows a Rust struct.
  */
 export interface EventPayloads {
 	llmStatus: EngineStatus;
 	sttStatus: EngineStatus;
 	modelDownload: DownloadEvent;
-	quickCaptureBlocked: null;
+	quickCaptureBlocked: QuickCaptureBlocked;
 	/** why the capture ended (for the log) */
 	voiceCaptureFailed: string;
 	userSettingsChanged: { reminderEnabled: boolean };

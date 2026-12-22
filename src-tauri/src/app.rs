@@ -419,6 +419,36 @@ pub(crate) fn show_main_window(app: &AppHandle) {
 /// Where quick capture lands: a brand-new idea session.
 pub(crate) const QUICK_CAPTURE_SHORTCUT: &str = "CmdOrCtrl+Shift+Space";
 
+/// What keeps quick capture from opening a new chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "../../src/tauri/generated/")]
+pub enum QuickCaptureBlocker {
+	/// the microphone is recording (or a microphone test runs)
+	Recording,
+	/// an AI response or a summary is being written
+	Generating,
+}
+
+/// The `quick-capture-blocked` event.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../../src/tauri/generated/")]
+pub struct QuickCaptureBlocked {
+	pub reason: QuickCaptureBlocker,
+}
+
+/// What a new chat would destroy right now, if anything. The recording
+/// is named first: it is the one the user has to stop by hand.
+fn quick_capture_blocker(capturing: bool, generating: bool) -> Option<QuickCaptureBlocker> {
+	if capturing {
+		Some(QuickCaptureBlocker::Recording)
+	} else if generating {
+		Some(QuickCaptureBlocker::Generating)
+	} else {
+		None
+	}
+}
+
 /// Open the window on a fresh idea page. Wired to the tray's "New Idea"
 /// item and the global quick capture shortcut.
 pub(crate) fn open_new_idea(app: &AppHandle) {
@@ -431,8 +461,8 @@ pub(crate) fn open_new_idea(app: &AppHandle) {
 		.active_generations
 		.load(std::sync::atomic::Ordering::SeqCst)
 		> 0;
-	if crate::voice::is_capturing() || generating {
-		if let Err(e) = app.emit("quick-capture-blocked", ()) {
+	if let Some(reason) = quick_capture_blocker(crate::voice::is_capturing(), generating) {
+		if let Err(e) = app.emit("quick-capture-blocked", QuickCaptureBlocked { reason }) {
 			log::warn!("failed to announce the blocked quick capture: {e}");
 		}
 		return;
@@ -726,7 +756,7 @@ fn parse_tray_host_reply(success: bool, stdout: &str, stderr: &str) -> Option<bo
 mod tests {
 	use super::{
 		begin_write, classify_navigation, is_fresh_chat, macos_bundle_root, parse_tray_host_reply,
-		wait_for_zero, Navigation,
+		quick_capture_blocker, wait_for_zero, Navigation, QuickCaptureBlocked, QuickCaptureBlocker,
 	};
 	use std::path::{Path, PathBuf};
 	use std::sync::atomic::{AtomicUsize, Ordering};
@@ -734,6 +764,29 @@ mod tests {
 
 	fn url(raw: &str) -> tauri::Url {
 		tauri::Url::parse(raw).expect("test url")
+	}
+
+	#[test]
+	fn a_blocked_quick_capture_names_what_is_running() {
+		assert_eq!(quick_capture_blocker(false, false), None);
+		let payload = |capturing, generating| {
+			let reason = quick_capture_blocker(capturing, generating).expect("blocked");
+			serde_json::to_value(QuickCaptureBlocked { reason }).expect("json")
+		};
+		assert_eq!(
+			payload(false, true),
+			serde_json::json!({ "reason": "generating" })
+		);
+		for generating in [false, true] {
+			assert_eq!(
+				payload(true, generating),
+				serde_json::json!({ "reason": "recording" })
+			);
+		}
+		assert_eq!(
+			quick_capture_blocker(true, true),
+			Some(QuickCaptureBlocker::Recording)
+		);
 	}
 
 	#[test]

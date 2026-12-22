@@ -5,6 +5,8 @@ import Button from "@ds/Button";
 import { useMediaQuery } from "@src/hooks/useMediaQuery";
 import { cn } from "@helpers/cn";
 import DownloadProgressPill from "@components/global/DownloadProgressPill";
+import QuickCaptureBlockedNotice from "@components/global/QuickCaptureBlockedNotice";
+import { SnackbarProvider } from "@ds/Snackbar";
 
 const buttons = [
 	{ icon: "add" as IconName, text: "New", href: "/chat", id: "new-idea" },
@@ -16,6 +18,9 @@ function Navigation() {
 	return (
 		<>
 			<UpdaterBanner />
+			<SnackbarProvider>
+				<QuickCaptureBlockedNotice />
+			</SnackbarProvider>
 			<NavigationInner />
 		</>
 	);
