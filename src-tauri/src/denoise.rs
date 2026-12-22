@@ -111,6 +111,84 @@ mod tests {
 		assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
 	}
 
+	/// A voiced, speech-like signal: a 140 Hz glottal-style harmonic
+	/// stack (falling spectrum, slight vibrato) in "syllables" - 180 ms
+	/// bursts every 300 ms. `shift` delays it by that many samples.
+	fn voiced(len: usize, shift: usize) -> Vec<f32> {
+		(0..len)
+			.map(|i| {
+				let Some(i) = i.checked_sub(shift) else {
+					return 0.0;
+				};
+				let t = i as f64 / 16_000.0;
+				let syllable = t % 0.3;
+				if syllable > 0.18 {
+					return 0.0;
+				}
+				// raised-cosine syllable envelope
+				let envelope = 0.5 - 0.5 * (std::f64::consts::TAU * syllable / 0.18).cos();
+				let f0 = 140.0 + 8.0 * (std::f64::consts::TAU * 3.0 * t).sin();
+				let voice: f64 = (1..=20)
+					.map(|h| (std::f64::consts::TAU * f0 * h as f64 * t).sin() / h as f64)
+					.sum();
+				(0.25 * envelope * voice) as f32
+			})
+			.collect()
+	}
+
+	/// The lag (in samples, within +-`reach`) at which `out` lines up
+	/// best with `input`.
+	fn best_lag(input: &[f32], out: &[f32], reach: isize) -> isize {
+		let score = |lag: isize| -> f64 {
+			(reach as usize..input.len() - reach as usize)
+				.map(|i| f64::from(input[i]) * f64::from(out[(i as isize + lag) as usize]))
+				.sum()
+		};
+		(-reach..=reach)
+			.max_by(|a, b| score(*a).total_cmp(&score(*b)))
+			.expect("non-empty range")
+	}
+
+	#[test]
+	fn a_voice_survives_at_its_level_and_in_place() {
+		let input = voiced(2 * 16_000, 0);
+		let out = denoise_16k(&input);
+		// judged after the first half second, once RNNoise has settled
+		let (input_tail, out_tail) = (&input[8_000..], &out[8_000..]);
+		// a suppressor that mutes everything (or returns zeros) fails here
+		let kept = rms(out_tail) / rms(input_tail);
+		assert!(kept > 0.5, "the voice lost its level: kept {kept}");
+		// frame handling that is off by a frame (480 samples at 48 kHz,
+		// 160 here) shifts the audio against the recording - and against
+		// the speech ranges VAD computed from it
+		let lag = best_lag(input_tail, out_tail, 400);
+		assert!(lag.abs() <= 2, "output shifted by {lag} samples");
+		// and the pauses between syllables stay pauses
+		let pause = |samples: &[f32]| {
+			let mut picked = Vec::new();
+			for syllable in 2..6 {
+				let start = syllable * 4_800 + 3_200;
+				picked.extend_from_slice(&samples[start..start + 1_280]);
+			}
+			rms(&picked)
+		};
+		assert!(
+			pause(&out) < rms(out_tail) * 0.2,
+			"the voice smeared into its pauses: {} vs {}",
+			pause(&out),
+			rms(out_tail)
+		);
+	}
+
+	#[test]
+	fn the_alignment_check_can_tell_a_one_frame_shift() {
+		// the helper the test above relies on: a copy delayed by one
+		// 16 kHz frame is measured as exactly that
+		let input = voiced(16_000, 0);
+		let delayed = voiced(16_000, 160);
+		assert_eq!(best_lag(&input, &delayed, 400), 160);
+	}
+
 	#[test]
 	fn silence_stays_silent() {
 		let out = denoise_16k(&vec![0.0; 16_000]);
