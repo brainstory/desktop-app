@@ -238,7 +238,8 @@ jobs:
       # llama.cpp actually RUN together in one process, on the one ggml
       # they share. It needs real model files, so it runs
       # here with tiny ones, cached across runs. The key carries the
-      # pinned sha256 prefixes below, so changing a pin refetches.
+      # sha256 prefixes pinned in scripts/fetch-engine-models.sh, so
+      # changing a pin (here, there and in ci.yml) refetches.
       - name: Restore tiny test models
         id: engine-models
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -249,35 +250,7 @@ jobs:
       - name: Download tiny test models
         if: steps.engine-models.outputs.cache-hit != 'true'
         shell: bash
-        run: |
-          dir="${RUNNER_TEMP}/engine-models"
-          mkdir -p "$dir"
-          # Immutable revisions and sha256 pins, like the Parakeet step
-          # below: these files go straight into the native whisper.cpp and
-          # llama.cpp parsers, so a changed upstream file fails here
-          # instead of being cached.
-          #   whisper-tiny.en.bin: ggerganov/whisper.cpp ggml-tiny.en.bin
-          #   tiny.gguf: stories260K, a ~1MB llama used by upstream
-          #     llama.cpp tests
-          while read -r sha file url; do
-            curl -fL --retry 3 -o "$dir/$file" "$url"
-            # hash stdin: with a path argument, GNU sha256sum prefixes the
-            # line with "\" when the path has a backslash (RUNNER_TEMP on
-            # Windows), and the comparison below fails on a correct file
-            if command -v sha256sum >/dev/null; then
-              got=$(sha256sum < "$dir/$file" | cut -d' ' -f1)
-            else
-              got=$(shasum -a 256 < "$dir/$file" | cut -d' ' -f1)
-            fi
-            if [ "$got" != "$sha" ]; then
-              echo "::error::$file sha256 $got does not match the pin $sha"
-              rm -rf "$dir"
-              exit 1
-            fi
-          done <<'PINS'
-          921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f whisper-tiny.en.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en.bin
-          270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d tiny.gguf https://huggingface.co/ggml-org/models/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf
-          PINS
+        run: bash scripts/fetch-engine-models.sh "${RUNNER_TEMP}/engine-models"
 
       - name: Engine smoke test (whisper + llama coexist)
         shell: bash
@@ -285,6 +258,8 @@ jobs:
         env:
           WHISPER_MODEL_PATH: ${{ runner.temp }}/engine-models/whisper-tiny.en.bin
           LLM_MODEL_PATH: ${{ runner.temp }}/engine-models/tiny.gguf
+          # a missing variable fails instead of skipping the test
+          MODEL_GATED_REQUIRE: "1"
         run: cargo test --test model_gated --locked engine_smoke
 
       # NOTE: special_tokens and model_prompts both stay manual. The
@@ -390,6 +365,7 @@ jobs:
         env:
           PARAKEET_MODEL_DIR: ${{ runner.temp }}/parakeet-tdt-0.6b-v3
           SPEECH_WAV: ${{ runner.temp }}/speech.wav
+          MODEL_GATED_REQUIRE: "1"
         run: cargo test --test model_gated --locked speech_pipeline -- --nocapture
 
       - name: Upload artifacts (macOS)

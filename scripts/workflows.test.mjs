@@ -84,3 +84,30 @@ test("generated-file checks see untracked files and the committed icon sprite", 
 		"the committed sprite is diffed after Build rewrote it"
 	);
 });
+
+test("CI runs both native engines for engine changes and release tags, and cannot skip", () => {
+	const ci = workflows.find((w) => w.name === "ci.yml").text;
+	const nightly = workflows.find((w) => w.name === "nightly.yml").text;
+	const release = workflows.find((w) => w.name === "release.yml").text;
+	assert.match(ci, /scripts\/engines-changed\.sh "\$BASE" >> "\$GITHUB_OUTPUT"/);
+	assert.match(release, /uses: \.\/\.github\/workflows\/ci\.yml/, "a tag goes through ci.yml");
+	const pins = readFileSync(join(workflowDir, "../../scripts/fetch-engine-models.sh"), "utf8")
+		.split("\n")
+		.filter((line) => /^[0-9a-f]{64} /.test(line))
+		.map((line) => line.slice(0, 12));
+	assert.equal(pins.length, 2);
+	for (const [name, text] of Object.entries({ ci, nightly })) {
+		// a suite without its variables passes by skipping, unless told not to
+		const step = text.slice(text.indexOf("- name: Engine smoke test"));
+		assert.match(
+			step.slice(0, step.indexOf("engine_smoke")),
+			/MODEL_GATED_REQUIRE: "1"/,
+			`${name}.yml must fail, not skip, without the models`
+		);
+		// a stale key would keep serving the old files
+		assert.ok(
+			text.includes(`key: engine-models-tiny-${pins.join("-")}`),
+			`${name}.yml caches the models under their pins`
+		);
+	}
+});

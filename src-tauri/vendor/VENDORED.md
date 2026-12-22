@@ -89,10 +89,9 @@ still apply.
   `ggml/CMakeLists.txt` has the same `GGML_VERSION_*` as llama.cpp's.
 - Run the env-gated engine tests against real models (README, "Manual model
   tests") before merging: they are the only proof both engines still work.
-  Pull-request CI does **not** run them - it runs `cargo test --lib`, which
-  loads the VAD model through whisper.cpp but never transcribes with whisper
-  or generates with llama - and the release workflow depends only on that CI.
-  `engine_smoke` and `speech_pipeline` run in the nightly workflow, i.e.
-  after the merge: a pin bump that compiles can pass CI and still abort at
-  run time, so do not tag a release from such a change before the manual
-  run (or a nightly run on it) has passed.
+  CI runs one of them, `engine_smoke` (whisper transcribes, llama
+  generates, in one process), on all three platforms for every pull request
+  or push that touches this directory or an engine pin, and for every
+  release tag; `speech_pipeline` runs nightly. Both use tiny models, so the
+  suites that need a real one (`model_prompts`, `special_tokens`) stay a
+  manual step.

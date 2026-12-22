@@ -100,9 +100,14 @@ jobs:
     defaults:
       run:
         working-directory: src-tauri
-    timeout-minutes: 45
+    # the engine smoke test adds a link of the test crate, and on Linux a
+    # build outside the coverage target dir
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # the engine check below diffs against the base commit
+          fetch-depth: 0
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -155,8 +160,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
-      # Unit tests only: engine_smoke and the speech pipeline run in the
-      # nightly workflow with real (tiny) fixtures; special_tokens,
+      # Unit tests only: engine_smoke runs further down when the engines
+      # changed or a release is being checked, and nightly together with
+      # the speech pipeline, with real (tiny) fixtures; special_tokens,
       # model_prompts and apple_stt_smoke need gemma/qwen-family or
       # macOS-only models and stay manual (see README)
       - name: Tests
@@ -171,6 +177,44 @@ jobs:
       - name: Tests (coverage)
         if: runner.os == 'Linux'
         run: cargo llvm-cov --lib --locked --summary-only --fail-under-lines 70
+
+      # The unit tests never run whisper or llama inference, so a change to
+      # the vendored crates or the engine pins can compile, pass them and
+      # still abort at run time. Run both engines for such a change, and
+      # for every release tag (release.yml calls this workflow and builds
+      # nothing until it is green).
+      - name: Do the native engines need a run?
+        id: engines
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/engines-changed.sh "$BASE" >> "$GITHUB_OUTPUT"
+
+      # same cache key as nightly.yml: the sha256 prefixes pinned in
+      # scripts/fetch-engine-models.sh
+      - name: Restore tiny test models
+        if: steps.engines.outputs.run == 'true'
+        id: engine-models
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/engine-models
+          key: engine-models-tiny-921e4cf8686f-270cba1bd510
+
+      - name: Download tiny test models
+        if: steps.engines.outputs.run == 'true' && steps.engine-models.outputs.cache-hit != 'true'
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: bash scripts/fetch-engine-models.sh "${RUNNER_TEMP}/engine-models"
+
+      - name: Engine smoke test (whisper + llama coexist)
+        if: steps.engines.outputs.run == 'true'
+        shell: bash
+        env:
+          WHISPER_MODEL_PATH: ${{ runner.temp }}/engine-models/whisper-tiny.en.bin
+          LLM_MODEL_PATH: ${{ runner.temp }}/engine-models/tiny.gguf
+          MODEL_GATED_REQUIRE: "1"
+        run: cargo test --test model_gated --locked engine_smoke
 
       # the ts-rs export tests just regenerated src/tauri/generated; a
       # diff means the committed TypeScript types no longer match the
