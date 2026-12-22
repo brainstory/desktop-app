@@ -356,7 +356,7 @@ describe("useIdeaPersistence", () => {
 			expect(updates[0]![1]).toMatchObject({ id: "idea-1", transcript: latest });
 		});
 
-		it("hands the newest transcript to the save queue without waiting for a render or the debounce", async () => {
+		it("hands the newest transcript to the save queue without waiting for a render", async () => {
 			vi.useFakeTimers();
 			let resolveCreate!: (v: { id: string }) => void;
 			mockInvoke({
@@ -372,7 +372,7 @@ describe("useIdeaPersistence", () => {
 				resolveCreate({ id: "idea-1" });
 			});
 			await act(() => vi.advanceTimersByTimeAsync(0));
-			// saved immediately: no debounce timer has fired yet
+			// saved immediately: no timer has run
 			const updates = callsTo("update_idea");
 			expect(updates).toHaveLength(1);
 			expect((updates[0]![1] as { transcript: ChatMessage[] }).transcript).toEqual([
@@ -381,7 +381,7 @@ describe("useIdeaPersistence", () => {
 				q2
 			]);
 			await act(() => vi.advanceTimersByTimeAsync(500));
-			// the debounced autosave effect must not repeat that write
+			// the autosave effect must not repeat that write
 			expect(callsTo("update_idea")).toHaveLength(1);
 		});
 
@@ -579,6 +579,26 @@ describe("useIdeaPersistence", () => {
 	});
 
 	describe("autosave", () => {
+		it("saves the person's message at once, not after a delay", async () => {
+			// quitting from the Dock or logging out ends the app without
+			// asking the page for its pending save
+			vi.useFakeTimers();
+			mockInvoke({ update_idea: () => ({ id: "idea-1" }) });
+			const { rerender } = renderHook(
+				({ conversation }) =>
+					useIdeaPersistence(conversation, "", options({ initialIdeaId: "idea-1" })),
+				{ initialProps: { conversation: [q1, a1, q2] as ChatMessage[] } }
+			);
+			await act(() => vi.advanceTimersByTimeAsync(0));
+			vi.mocked(invoke).mockClear();
+
+			rerender({ conversation: [q1, a1, q2, a2] });
+			await act(() => vi.advanceTimersByTimeAsync(0));
+			const updates = callsTo("update_idea");
+			expect(updates).toHaveLength(1);
+			expect(updates[0]![1]).toMatchObject({ transcript: [q1, a1, q2, a2] });
+		});
+
 		it("flushes a pending save on unmount instead of dropping it", async () => {
 			vi.useFakeTimers();
 			mockInvoke({ update_idea: () => ({ id: "idea-1" }) });
@@ -591,7 +611,7 @@ describe("useIdeaPersistence", () => {
 			vi.mocked(invoke).mockClear();
 
 			rerender({ conversation: [q1, a1, q2] });
-			// navigate away before the 400 ms debounce fires
+			// navigate away before the write could start
 			unmount();
 			await act(() => vi.advanceTimersByTimeAsync(0));
 			const updates = callsTo("update_idea");
@@ -842,7 +862,7 @@ describe("useIdeaPersistence", () => {
 			const { result, unmount } = renderHook(() =>
 				useIdeaPersistence(conversation, "", options({ initialIdeaId: "idea-1" }))
 			);
-			// the transcript is still waiting behind the debounce when the
+			// the transcript's own save has not started yet when the
 			// summary save takes it along - and fails
 			await act(async () => {
 				await result.current

@@ -1,5 +1,5 @@
 /**
- * Idea persistence for the chat: create-once, debounced sequenced
+ * Idea persistence for the chat: create-once, sequenced immediate
  * autosave, draft loading, and parent-idea fetching. Extracted from
  * ChatSection so the component handles rendering + generation flow.
  */
@@ -112,7 +112,6 @@ export function useIdeaPersistence(
 	const pendingSaveRef = useRef<{ ideaId: string; conversation: ChatMessage[] } | null>(null);
 	const saveQueueRef = useRef<Promise<unknown>>(Promise.resolve());
 	const drainQueuedRef = useRef(false);
-	const debounceRef = useRef<number | null>(null);
 	/** saves started but not finished (queued steps count once started) */
 	const savesInFlightRef = useRef(0);
 	/** the conversation already in the database (created, loaded or saved):
@@ -131,10 +130,6 @@ export function useIdeaPersistence(
 	}, []);
 
 	const flushAutosave = useCallback(() => {
-		if (debounceRef.current !== null) {
-			window.clearTimeout(debounceRef.current);
-			debounceRef.current = null;
-		}
 		// a queued (not yet started) step reads the pending slot when it
 		// runs, so it already covers this flush
 		if (!pendingSaveRef.current || drainQueuedRef.current) return;
@@ -193,10 +188,6 @@ export function useIdeaPersistence(
 			resultText: string,
 			structuredResult: unknown
 		): Promise<void> => {
-			if (debounceRef.current !== null) {
-				window.clearTimeout(debounceRef.current);
-				debounceRef.current = null;
-			}
 			// the final write carries the full conversation
 			pendingSaveRef.current = null;
 			resultUnsavedRef.current = true;
@@ -336,7 +327,7 @@ export function useIdeaPersistence(
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [readyToCreateIdea, dailyLogId, conversation, createAttempt]);
 
-	// Autosave: debounced; the write itself is serialized by flushAutosave
+	// Autosave: every change; the write itself is serialized by flushAutosave
 	useEffect(() => {
 		if (!ideaId) {
 			return;
@@ -353,17 +344,12 @@ export function useIdeaPersistence(
 			return;
 		}
 		pendingSaveRef.current = { ideaId, conversation };
-		if (debounceRef.current !== null) {
-			window.clearTimeout(debounceRef.current);
-		}
-		// An exchange that settled on an assistant reply is complete:
-		// save it at once instead of behind the debounce, so navigating
-		// away right after reading the answer cannot drop it.
-		if (conversation[conversation.length - 1]?.role === "assistant") {
-			flushAutosave();
-		} else {
-			debounceRef.current = window.setTimeout(flushAutosave, 400);
-		}
+		// At once, for the person's own message as much as for a finished
+		// reply: some exits never ask the page for a last save (Dock >
+		// Quit and logout on macOS), and a message held back by a timer
+		// would be lost to them. Changes arriving while a write runs are
+		// merged into the next one by the queue.
+		flushAutosave();
 	}, [conversation, ideaId, minLength, flushAutosave]);
 
 	// Never drop the last change: flush the pending save when the chat
@@ -379,7 +365,7 @@ export function useIdeaPersistence(
 		};
 	}, [flushAutosave]);
 
-	/** True while a save is queued, debounced or in flight - or the
+	/** True while a save is queued or in flight - or the
 	 * final result is not stored (saving, or its save failed): navigating
 	 * away now would drop it (the pagehide flush is fire-and-forget). */
 	const hasUnsavedChanges = useCallback(
@@ -387,7 +373,6 @@ export function useIdeaPersistence(
 			creatingIdeaRef.current ||
 			(!ideaId && hasMeaningfulAnswer) ||
 			pendingSaveRef.current !== null ||
-			debounceRef.current !== null ||
 			savesInFlightRef.current > 0 ||
 			resultUnsavedRef.current,
 		[ideaId, hasMeaningfulAnswer]

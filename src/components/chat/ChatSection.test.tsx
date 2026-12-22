@@ -448,7 +448,7 @@ describe("ChatSection", () => {
 			await sendTyped("a calm day");
 			expect(await screen.findByText("and then?")).toBeInTheDocument();
 			// the exchange ended on an assistant reply: the save fired
-			// without waiting out the debounce
+			// without waiting for a timer
 			await waitFor(() =>
 				expect(
 					vi.mocked(invoke).mock.calls.filter(([c]) => c === "update_idea")
