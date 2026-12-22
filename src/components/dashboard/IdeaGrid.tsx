@@ -2,13 +2,22 @@ import IdeaCard from "@components/idea/IdeaCard";
 import IdeaPlaceholder from "@components/idea/IdeaPlaceholder";
 import DraftIdeaCard from "@components/idea/DraftIdeaCard";
 
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { IdeaListItem } from "@src/types";
-import { isContinuation } from "@helpers/ideas";
+import { finishedFeedback, isContinuation } from "@helpers/ideas";
 
 interface IdeaGridProps {
 	userIdeas?: IdeaListItem[] | null;
+	/** A draft card deleted its draft: the owner of the list removes it
+	 * (so everything derived from the list - the empty state included -
+	 * follows). */
+	onDraftDeleted?: (id: string) => void;
 }
+
+/** Cards rendered at first and added per step: a library of a thousand
+ * ideas must not mount (and format the dates of) a thousand cards
+ * before the dashboard becomes usable. */
+const PAGE_SIZE = 60;
 
 /** One card in the grid: a top-level idea, or an unfinished feedback
  * draft together with the idea it gives feedback on. */
@@ -36,11 +45,32 @@ function gridEntries(ideas: IdeaListItem[]): GridEntry[] {
 	);
 }
 
-export default function IdeaGrid({ userIdeas = [] }: IdeaGridProps) {
-	// locally-removed draft ids: a delete updates the grid in place
-	// instead of reloading the whole page
-	const [removed, setRemoved] = useState<Set<string>>(() => new Set());
-	const visible = gridEntries(userIdeas ?? []).filter(({ idea }) => !removed.has(idea.id));
+export default function IdeaGrid({ userIdeas = [], onDraftDeleted }: IdeaGridProps) {
+	const entries = useMemo(() => gridEntries(userIdeas ?? []), [userIdeas]);
+	const [shownCount, setShownCount] = useState(PAGE_SIZE);
+	const visible = entries.slice(0, shownCount);
+	const hasMore = entries.length > shownCount;
+
+	// The "show more" button doubles as the scroll sentinel: reaching it
+	// loads the next page, and it stays a real button for keyboard users
+	// and for engines without IntersectionObserver.
+	const moreRef = useRef<HTMLButtonElement | null>(null);
+	useEffect(() => {
+		const sentinel = moreRef.current;
+		if (!hasMore || !sentinel || typeof IntersectionObserver === "undefined") return;
+		const observer = new IntersectionObserver(
+			(observed) => {
+				if (observed.some((entry) => entry.isIntersecting)) {
+					setShownCount((count) => count + PAGE_SIZE);
+				}
+			},
+			{ rootMargin: "600px" }
+		);
+		observer.observe(sentinel);
+		return () => observer.disconnect();
+		// shownCount: re-observe after each page, so a sentinel that is
+		// still in view keeps loading
+	}, [hasMore, shownCount]);
 
 	if (userIdeas === null) {
 		return (
@@ -52,40 +82,58 @@ export default function IdeaGrid({ userIdeas = [] }: IdeaGridProps) {
 		);
 	} else {
 		return (
-			<div className="flex flex-wrap items-stretch justify-center sm:justify-start gap-5 mx-auto">
-				{visible.map(({ idea, parent }: GridEntry, index: number) => {
-					if (idea.isDraft) {
-						return (
-							<DraftIdeaCard
-								key={`draft-${idea.id}`}
-								id={idea.id}
-								isContinuation={isContinuation(idea)}
-								createdAt={idea.createdAt}
-								draftSummary={idea.draftSummary}
-								parentId={parent?.id}
-								parentTitle={parent?.title}
-								onDeleted={(deletedId) =>
-									setRemoved((prev) => new Set(prev).add(deletedId))
-								}
-							/>
-						);
-					} else {
-						return (
-							<IdeaCard
-								key={idea.id}
-								id={idea.id}
-								title={idea.title?.trim() || "Untitled idea"}
-								summaryPreview={idea.summaryPreview}
-								createdAt={idea.createdAt}
-								creatorName={idea.creatorName}
-								isUnread={idea.isUnread ?? false}
-								feedback={idea.feedback ?? undefined}
-								index={index}
-							/>
-						);
-					}
-				})}
-			</div>
+			<>
+				<div className="flex flex-wrap items-stretch justify-center sm:justify-start gap-5 mx-auto">
+					{visible.map(({ idea, parent }: GridEntry, index: number) => {
+						if (idea.isDraft) {
+							return (
+								<DraftIdeaCard
+									key={`draft-${idea.id}`}
+									id={idea.id}
+									isContinuation={isContinuation(idea)}
+									createdAt={idea.createdAt}
+									draftSummary={idea.draftSummary}
+									parentId={parent?.id}
+									parentTitle={parent?.title}
+									onDeleted={onDraftDeleted}
+								/>
+							);
+						} else {
+							return (
+								<IdeaCard
+									key={idea.id}
+									id={idea.id}
+									title={idea.title?.trim() || "Untitled idea"}
+									summaryPreview={idea.summaryPreview}
+									createdAt={idea.createdAt}
+									creatorName={idea.creatorName}
+									// imported feedback arrives unread and is
+									// nested under its idea: the card is the only
+									// place the library can show it
+									isUnread={
+										Boolean(idea.isUnread) ||
+										finishedFeedback(idea.feedback).some((f) => f.isUnread)
+									}
+									feedback={idea.feedback ?? undefined}
+									index={index}
+								/>
+							);
+						}
+					})}
+				</div>
+				{hasMore && (
+					<div className="flex justify-center mt-6">
+						<button
+							ref={moreRef}
+							type="button"
+							className="text-sm underline text-stone-600 hover:no-underline"
+							onClick={() => setShownCount((count) => count + PAGE_SIZE)}
+						>
+							Show more ideas ({entries.length - shownCount} more)
+						</button>
+					</div>
+				)}
+			</>
 		);
 	}
 }

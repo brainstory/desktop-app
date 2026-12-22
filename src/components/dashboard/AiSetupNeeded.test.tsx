@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen } from "@testing-library/react";
 
 import { mockInvoke } from "@src/test/mock-tauri";
 import { invoke } from "@tauri-apps/api/core";
 import { $aiStatus, type AiStatus } from "@components/global/aiStatusStore";
+import { $downloads } from "@components/global/downloadStore";
 import AiSetupNeeded from "./AiSetupNeeded";
 
 const GiB = 1024 ** 3;
@@ -75,5 +76,59 @@ describe("AiSetupNeeded", () => {
 		expect(await screen.findByText(/One quick step/)).toBeInTheDocument();
 		act(() => setLlm("ready"));
 		expect(screen.queryByText(/One quick step/)).not.toBeInTheDocument();
+	});
+});
+
+describe("AiSetupNeeded before the backend has reported", () => {
+	it("stays hidden (and reads no catalog) while the status is only the store's placeholder", async () => {
+		// the placeholder says "missing" too, with loaded: false; the real
+		// status never arrives in this test
+		mockInvoke({
+			get_runtime_status: () => new Promise(() => {}),
+			list_models: () => models
+		});
+		$aiStatus.set({
+			llm: { state: "missing" },
+			stt: { state: "missing" },
+			loaded: false
+		});
+		render(<AiSetupNeeded />);
+		await act(async () => {});
+		expect(screen.queryByText(/One quick step/)).not.toBeInTheDocument();
+		expect(commands()).not.toContain("list_models");
+	});
+});
+
+describe("AiSetupNeeded downloads", () => {
+	afterEach(() => {
+		$downloads.set({ active: {}, paused: {}, failures: {} });
+	});
+
+	it("a speech model download does not pose as the one that unlocks chatting", async () => {
+		setLlm("missing");
+		$downloads.set({
+			active: { "whisper-small": { pct: 40, label: "Whisper Small" } },
+			paused: {},
+			failures: {}
+		});
+		render(<AiSetupNeeded />);
+		expect(await screen.findByText(/One quick step/)).toBeInTheDocument();
+		expect(screen.queryByText(/Downloading/)).not.toBeInTheDocument();
+		expect(screen.getByRole("link", { name: "Set up AI Models" })).toBeInTheDocument();
+	});
+
+	it("a language model download shows its progress", async () => {
+		setLlm("missing");
+		$downloads.set({
+			active: {
+				"whisper-small": { pct: 40, label: "Whisper Small" },
+				small: { pct: 12.7, label: "Small" }
+			},
+			paused: {},
+			failures: {}
+		});
+		render(<AiSetupNeeded />);
+		expect(await screen.findByText("Downloading Small · 12%")).toBeInTheDocument();
+		expect(screen.getByRole("link", { name: "View download" })).toBeInTheDocument();
 	});
 });

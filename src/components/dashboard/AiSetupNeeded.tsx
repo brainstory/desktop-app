@@ -3,13 +3,20 @@ import { useStore } from "@nanostores/react";
 import { listModelsApi } from "@helpers/api/models";
 import { aiSettingsHref } from "@helpers/helpers";
 import Button from "@ds/Button";
-import { $aiStatus, initAiStatus } from "@components/global/aiStatusStore";
+import { $aiStatus, initAiStatus, llmAvailability } from "@components/global/aiStatusStore";
 import { $downloads } from "@components/global/downloadStore";
 
 /** Catalog lookup state: not fetched yet, or whether any local LLM is
  * downloaded plus the smallest model's size in GB (null when unknown). */
 type Catalog =
-	{ loaded: false } | { loaded: true; hasLocalModel: boolean; smallestGb: string | null };
+	| { loaded: false }
+	| {
+			loaded: true;
+			hasLocalModel: boolean;
+			smallestGb: string | null;
+			/** ids of the catalog's language models (not speech models) */
+			llmIds: string[];
+	  };
 
 /**
  * Shown until the app has an AI brain: either a downloaded local model or a
@@ -24,8 +31,11 @@ type Catalog =
  */
 export default function AiSetupNeeded() {
 	const aiStatus = useStore($aiStatus);
-	const downloads = Object.values(useStore($downloads).active);
-	const isMissing = aiStatus.llm.state === "missing";
+	const activeDownloads = useStore($downloads).active;
+	// llmAvailability, not the raw state: the store's placeholder (before
+	// the backend has answered) also says "missing" and must read as
+	// unknown, which hides the card
+	const isMissing = llmAvailability(aiStatus) === "missing";
 	const [catalog, setCatalog] = useState<Catalog>({ loaded: false });
 
 	// Make sure the store is seeded on pages without the chat AppWrapper
@@ -47,13 +57,21 @@ export default function AiSetupNeeded() {
 				setCatalog({
 					loaded: true,
 					hasLocalModel: models.llm.some((m) => m.downloaded),
+					llmIds: models.llm.map((m) => m.id),
 					smallestGb: smallestModel
 						? (smallestModel.sizeBytes / 1024 ** 3).toFixed(1)
 						: null
 				});
 			})
 			.catch(() => {
-				if (isCurrent) setCatalog({ loaded: true, hasLocalModel: false, smallestGb: null });
+				if (isCurrent) {
+					setCatalog({
+						loaded: true,
+						hasLocalModel: false,
+						smallestGb: null,
+						llmIds: []
+					});
+				}
 			});
 		return () => {
 			isCurrent = false;
@@ -63,8 +81,12 @@ export default function AiSetupNeeded() {
 	if (!isMissing || !catalog.loaded || catalog.hasLocalModel) {
 		return null;
 	}
-	const { smallestGb } = catalog;
-	const inFlight = downloads[0];
+	const { smallestGb, llmIds } = catalog;
+	// Only a language model download unlocks chatting: the store also
+	// holds speech model downloads, which must not turn this card into
+	// "chatting unlocks as soon as it's ready".
+	const inFlightId = llmIds.find((id) => activeDownloads[id] !== undefined);
+	const inFlight = inFlightId === undefined ? undefined : activeDownloads[inFlightId];
 	const pct = inFlight && inFlight.pct >= 0 ? Math.min(100, Math.floor(inFlight.pct)) : null;
 
 	return (

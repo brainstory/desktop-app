@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { mockInvoke } from "@src/test/mock-tauri";
@@ -132,9 +132,11 @@ describe("DashboardSection", () => {
 			import_share: () => ({
 				cancelled: false,
 				kind: "feedback",
+				// the real duplicate-feedback answer carries no id of
+				// its own (commands/share.rs), only the parent's
 				duplicate: true,
-				id: "existing-feedback",
 				parent_id: "existing-parent",
+				title: "Feedback",
 				author: "Ada"
 			})
 		});
@@ -287,4 +289,116 @@ describe("DashboardSection onboarding flag", () => {
 			expect(hasDoneGettingStarted()).toBe(true);
 		}
 	);
+});
+
+describe("DashboardSection list upkeep", () => {
+	const lonelyDraft = {
+		id: "own-draft",
+		title: "",
+		result: "",
+		type: "original",
+		created_at: "2026-09-02T12:00:00",
+		transcript: [{ role: "user", content: "a half idea" }],
+		feedback: []
+	};
+
+	it("deleting the last card falls back to onboarding, not an empty grid", async () => {
+		const user = userEvent.setup();
+		mockBase({
+			get_all_ideas: () => ({ ideas: [lonelyDraft] }),
+			delete_idea: () => null
+		});
+		render(<DashboardSection />);
+		await user.click(await screen.findByRole("button", { name: "Delete draft" }));
+		await user.click(screen.getByRole("button", { name: "Confirm delete draft" }));
+		expect(await screen.findByText("Start your first Brainstory!")).toBeInTheDocument();
+	});
+
+	it("keeps the loaded library when the refresh after an import fails", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const user = userEvent.setup();
+		let loads = 0;
+		mockBase({
+			get_all_ideas: () => {
+				loads++;
+				if (loads > 1) throw new Error("db busy");
+				return {
+					ideas: [{ id: "own1", title: "My own idea", result: "summary", feedback: [] }]
+				};
+			},
+			import_share: () => ({
+				cancelled: false,
+				kind: "idea",
+				id: "imp2",
+				title: "New import",
+				author: "Ada"
+			})
+		});
+		render(<DashboardSection />);
+		await user.click(
+			await screen.findByRole("button", { name: "Import shared idea or feedback" })
+		);
+		expect(
+			await screen.findByText(/Imported, but the list could not be refreshed/)
+		).toBeInTheDocument();
+		// the import worked: no "couldn't load your ideas" over a valid list
+		expect(screen.queryByText("Couldn't load your ideas")).not.toBeInTheDocument();
+		expect(screen.getByText("My own idea")).toBeInTheDocument();
+		expect(screen.getByRole("link", { name: "Open" })).toHaveAttribute("href", "/idea?id=imp2");
+		vi.restoreAllMocks();
+	});
+
+	it("marks an idea's card New when it has unread imported feedback", async () => {
+		mockBase({
+			get_all_ideas: () => ({
+				ideas: [
+					{
+						id: "own1",
+						title: "My own idea",
+						result: "summary",
+						is_unread: false,
+						feedback: [
+							{
+								id: "fb1",
+								title: "Thoughts",
+								result: "## Thoughts",
+								type: "feedback",
+								creator_name: "Ada",
+								is_unread: true
+							}
+						]
+					},
+					{ id: "own2", title: "Quiet idea", result: "summary", feedback: [] }
+				]
+			})
+		});
+		render(<DashboardSection />);
+		const card = (await screen.findByText("My own idea")).closest("article")!;
+		expect(within(card).getByText("New")).toBeInTheDocument();
+		const quiet = screen.getByText("Quiet idea").closest("article")!;
+		expect(within(quiet).queryByText("New")).not.toBeInTheDocument();
+	});
+
+	it("renders a large library a page at a time", async () => {
+		const user = userEvent.setup();
+		mockBase({
+			get_all_ideas: () => ({
+				ideas: Array.from({ length: 130 }, (_, i) => ({
+					id: `idea-${i}`,
+					title: `Idea ${i}`,
+					result: "summary",
+					created_at: `2026-01-01T00:${String(i % 60).padStart(2, "0")}:00`,
+					feedback: []
+				}))
+			})
+		});
+		render(<DashboardSection />);
+		await screen.findByRole("button", { name: "Show more ideas (70 more)" });
+		expect(screen.getAllByRole("article")).toHaveLength(60);
+		await user.click(screen.getByRole("button", { name: "Show more ideas (70 more)" }));
+		expect(screen.getAllByRole("article")).toHaveLength(120);
+		await user.click(screen.getByRole("button", { name: "Show more ideas (10 more)" }));
+		expect(screen.getAllByRole("article")).toHaveLength(130);
+		expect(screen.queryByRole("button", { name: /Show more ideas/ })).not.toBeInTheDocument();
+	});
 });

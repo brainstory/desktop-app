@@ -1,5 +1,5 @@
 import type { IdeaListItem } from "@src/types";
-import { useState, useEffect } from "react";
+import { useCallback, useState, useEffect } from "react";
 import { getAllIdeasApi } from "@helpers/api/user";
 import { importShareApi, type ImportShareResult } from "@helpers/api/share";
 import { normalizeApiError } from "@helpers/helpers";
@@ -62,14 +62,31 @@ function DashboardSectionInner() {
 	/** Where an import's "Open" action leads: the idea itself, or the
 	 * feedback tab of its parent. */
 	const importedHref = (res: ImportShareResult): string | undefined => {
-		if (!res.id) return undefined;
+		// feedback first: it only needs its parent, and a duplicate
+		// feedback import reports no id of its own
 		if (res.kind === "feedback" && res.parent_id) {
-			return `/idea?id=${res.parent_id}&tab=feedback`;
+			return `/idea?id=${encodeURIComponent(res.parent_id)}&tab=feedback`;
 		}
-		return `/idea?id=${res.id}`;
+		if (!res.id) return undefined;
+		return `/idea?id=${encodeURIComponent(res.id)}`;
 	};
 
-	const refreshAfterImport = () => {
+	/** A draft card deleted its draft: drop it from the list itself (top
+	 * level, or nested as a feedback draft), so the empty library falls
+	 * back to onboarding instead of an empty grid. */
+	const handleDraftDeleted = useCallback((deletedId: string) => {
+		setUserIdeas((prev) =>
+			prev
+				?.filter((idea) => idea.id !== deletedId)
+				.map((idea) =>
+					idea.feedback?.some((f) => f.id === deletedId)
+						? { ...idea, feedback: idea.feedback.filter((f) => f.id !== deletedId) }
+						: idea
+				)
+		);
+	}, []);
+
+	const refreshAfterImport = (action?: { label: string; href: string }) => {
 		// keep the grid mounted (its scroll and card state survive); only
 		// dim it while the fresh list arrives
 		setIsRefreshing(true);
@@ -80,7 +97,18 @@ function DashboardSectionInner() {
 			})
 			.catch((err) => {
 				console.error("refresh after import failed", err);
-				setErrorFound(true);
+				if (userIdeas === undefined) {
+					// nothing to show at all
+					setErrorFound(true);
+					return;
+				}
+				// The import itself worked and the loaded library is still
+				// valid: keep it on screen and say what is missing.
+				openSnackbar(
+					true,
+					"Imported, but the list could not be refreshed - reopen the dashboard to see it.",
+					action
+				);
 			})
 			.finally(() => setIsRefreshing(false));
 	};
@@ -90,22 +118,20 @@ function DashboardSectionInner() {
 			.then((res) => {
 				if (res.cancelled) return;
 				const href = importedHref(res);
+				const action = href ? { label: "Open", href } : undefined;
 				if (res.duplicate) {
-					openSnackbar(
-						true,
-						"Already in your library",
-						href ? { label: "Open", href } : undefined
-					);
-				} else {
-					openSnackbar(
-						true,
-						res.kind === "feedback"
-							? `Imported feedback from ${res.author}`
-							: `Imported "${res.title}" from ${res.author}`,
-						href ? { label: "Open", href } : undefined
-					);
+					openSnackbar(true, "Already in your library", action);
+					// nothing new to list
+					return;
 				}
-				refreshAfterImport();
+				openSnackbar(
+					true,
+					res.kind === "feedback"
+						? `Imported feedback from ${res.author}`
+						: `Imported "${res.title}" from ${res.author}`,
+					action
+				);
+				refreshAfterImport(action);
 			})
 			.catch((err) => {
 				openSnackbar(false, normalizeApiError(err));
@@ -187,7 +213,7 @@ function DashboardSectionInner() {
 				<div>
 					<FeedbackGrid />
 					<div className={isRefreshing ? "opacity-50 transition-opacity" : undefined}>
-						<IdeaGrid userIdeas={userIdeas} />
+						<IdeaGrid userIdeas={userIdeas} onDraftDeleted={handleDraftDeleted} />
 					</div>
 				</div>
 			)}

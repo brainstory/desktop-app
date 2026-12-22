@@ -1,8 +1,11 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 
 import { getUserDailyStatusApi } from "@helpers/api/user";
 import Button from "@ds/Button";
 import Icon from "@ds/Icon";
+
+/** Coming back to the window refreshes the status at most this often. */
+const RETURN_REFRESH_MIN_GAP_MS = 1000;
 
 /**
  * The daily intent streak: consecutive days the daily intent flow was
@@ -18,27 +21,56 @@ export default function DailyStreakSection() {
 	const [isLoaded, setIsLoaded] = useState(false);
 	const [loadError, setLoadError] = useState(false);
 	const [loadAttempt, setLoadAttempt] = useState(0);
+	// the newest status request: an older one settling late is dropped
+	const latestRequest = useRef(0);
 
 	useEffect(() => {
-		let isCurrent = true;
-		getUserDailyStatusApi()
-			.then((resp) => {
-				if (!isCurrent) return;
-				setStreakCount(resp.streak);
-				setIntentIdeaId(resp.intentIdeaId ?? undefined);
-				setIsTodayIntentCompleted(resp.isCompleted);
-				setHasLogToday(Boolean(resp.logId));
-				setLoadError(false);
-				setIsLoaded(true);
-			})
-			.catch((err) => {
-				if (!isCurrent) return;
-				console.error("failed to load daily status", err);
-				setLoadError(true);
-				setIsLoaded(true);
-			});
+		let isMounted = true;
+		/** `silent`: a background refresh keeps the current card on screen
+		 * and, if it fails, leaves it as it was. */
+		const load = (silent: boolean) => {
+			const request = ++latestRequest.current;
+			const isCurrent = () => isMounted && request === latestRequest.current;
+			getUserDailyStatusApi()
+				.then((resp) => {
+					if (!isCurrent()) return;
+					setStreakCount(resp.streak);
+					setIntentIdeaId(resp.intentIdeaId ?? undefined);
+					setIsTodayIntentCompleted(resp.isCompleted);
+					setHasLogToday(Boolean(resp.logId));
+					setLoadError(false);
+					setIsLoaded(true);
+				})
+				.catch((err) => {
+					if (!isCurrent()) return;
+					console.error("failed to load daily status", err);
+					if (silent) return;
+					setLoadError(true);
+					setIsLoaded(true);
+				});
+		};
+		load(false);
+
+		// The status is per day, and this page outlives the day: closing
+		// the window only hides it to the tray. Ask again whenever the
+		// user comes back to it, so yesterday's "Great job!" never stands
+		// in for today.
+		// Showing the window can fire both events at once: one request
+		// serves them.
+		let lastRefreshAt = 0;
+		const refreshOnReturn = () => {
+			if (document.visibilityState === "hidden") return;
+			const now = Date.now();
+			if (now - lastRefreshAt < RETURN_REFRESH_MIN_GAP_MS) return;
+			lastRefreshAt = now;
+			load(true);
+		};
+		document.addEventListener("visibilitychange", refreshOnReturn);
+		window.addEventListener("focus", refreshOnReturn);
 		return () => {
-			isCurrent = false;
+			isMounted = false;
+			document.removeEventListener("visibilitychange", refreshOnReturn);
+			window.removeEventListener("focus", refreshOnReturn);
 		};
 	}, [loadAttempt]);
 
@@ -54,13 +86,20 @@ export default function DailyStreakSection() {
 				<div className="text-start text-sm sm:text-base text-stone-700">
 					<p className="font-semibold tracking-wide text-stone-900">Great job!</p>
 					<p>
-						You set today&rsquo;s intent.{" "}
-						<a
-							className="text-accent-900 font-medium hover:underline"
-							href={`/idea?id=${intentIdeaId}`}
-						>
-							See today&rsquo;s idea
-						</a>
+						You set today&rsquo;s intent.
+						{/* the idea can be deleted afterwards: the day stays
+						    completed, but there is nothing left to link to */}
+						{intentIdeaId && (
+							<>
+								{" "}
+								<a
+									className="text-accent-900 font-medium hover:underline"
+									href={`/idea?id=${encodeURIComponent(intentIdeaId)}`}
+								>
+									See today&rsquo;s idea
+								</a>
+							</>
+						)}
 					</p>
 				</div>
 			);

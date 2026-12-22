@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { mockInvoke } from "@src/test/mock-tauri";
 import DailyStreakSection from "./DailyStreakSection";
@@ -94,5 +94,69 @@ describe("DailyStreakSection", () => {
 		expect(
 			screen.getByRole("link", { name: "Think out loud about your day too" })
 		).toHaveAttribute("href", "/chat?dailyIntent=true");
+	});
+});
+
+describe("DailyStreakSection edge cases", () => {
+	it("a completed day whose idea was deleted shows no dead link", async () => {
+		// delete_idea clears daily.intent_idea_id but leaves is_completed
+		mockInvoke({
+			get_daily_status: () => ({
+				streak: 1,
+				log_id: null,
+				intent_idea_id: null,
+				survey_id: null,
+				is_completed: true
+			})
+		});
+		render(<DailyStreakSection />);
+		expect(await screen.findByText(/You set today’s intent\./)).toBeInTheDocument();
+		expect(screen.queryByRole("link")).not.toBeInTheDocument();
+	});
+
+	it("asks again when the user comes back to the window: yesterday's status does not stand in for today", async () => {
+		let status = {
+			streak: 3,
+			log_id: null,
+			intent_idea_id: "monday" as string | null,
+			survey_id: null,
+			is_completed: true
+		};
+		mockInvoke({ get_daily_status: () => status });
+		render(<DailyStreakSection />);
+		expect(await screen.findByRole("link", { name: "See today’s idea" })).toBeInTheDocument();
+
+		// the next day: the window is shown again from the tray
+		status = { ...status, intent_idea_id: null, is_completed: false };
+		fireEvent.focus(window);
+		expect(
+			await screen.findByRole("link", { name: "Do today’s daily intent" })
+		).toBeInTheDocument();
+		expect(screen.queryByRole("link", { name: "See today’s idea" })).not.toBeInTheDocument();
+	});
+
+	it("a failed background refresh keeps the card that was showing", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		let fail = false;
+		mockInvoke({
+			get_daily_status: () => {
+				if (fail) throw new Error("db busy");
+				return {
+					streak: 2,
+					log_id: null,
+					intent_idea_id: "d1",
+					survey_id: null,
+					is_completed: true
+				};
+			}
+		});
+		render(<DailyStreakSection />);
+		expect(await screen.findByText("2 days")).toBeInTheDocument();
+		fail = true;
+		fireEvent.focus(window);
+		await waitFor(() => expect(console.error).toHaveBeenCalled());
+		expect(screen.getByText("2 days")).toBeInTheDocument();
+		expect(screen.queryByText("Couldn’t load your streak.")).not.toBeInTheDocument();
+		vi.restoreAllMocks();
 	});
 });
