@@ -13,7 +13,7 @@ import {
 	type ChatSaveState,
 	type ChatType
 } from "@src/const";
-import { createIdeaApi, getIdeaApi, updateIdeaApi } from "@helpers/api/idea";
+import { createIdeaApi, getIdeaApi, linkIdeaLogApi, updateIdeaApi } from "@helpers/api/idea";
 import { getQueryParam, normalizeApiError } from "@helpers/helpers";
 import { describeError } from "@helpers/describeError";
 import { QUERY_PARAMS } from "@src/tauri/commands";
@@ -31,6 +31,9 @@ export interface IdeaPersistenceOptions {
 	minLength: number;
 	/** called for error surfacing in the parent */
 	onError: (message: string) => void;
+	/** everything this session wrote is stored again (after a create, an
+	 * autosave or the final save): a "not saved" message is out of date */
+	onSaved?: () => void;
 	/** called for fatal load failures (the parent renders the section) */
 	onFatalError: (error: ChatFatalError) => void;
 	/** fetch and display the parent idea (feedback flow) */
@@ -49,6 +52,7 @@ export function useIdeaPersistence(
 		minLength,
 		initialIdeaId,
 		onError,
+		onSaved,
 		onFatalError,
 		onParentIdea
 	} = options;
@@ -67,8 +71,14 @@ export function useIdeaPersistence(
 	 * the live chat with "Draft idea not found") */
 	const createdIdeaIdRef = useRef<string | null>(null);
 	const onErrorRef = useRef(onError);
+	const onSavedRef = useRef(onSaved);
+	/** the log id as of the latest render: a create already in flight was
+	 * sent with the value it started with */
+	const dailyLogIdRef = useRef(dailyLogId);
 	useEffect(() => {
 		onErrorRef.current = onError;
+		onSavedRef.current = onSaved;
+		dailyLogIdRef.current = dailyLogId;
 	});
 
 	/** false once this instance is torn down: a create completion
@@ -99,6 +109,9 @@ export function useIdeaPersistence(
 	 * the assigned idea id: the create completion may fire after the hook
 	 * unmounted, when no effect will ever run again */
 	const latestConversationRef = useRef(conversation);
+	/** the final result (summary) is being saved or its save failed: it
+	 * exists only in memory until that write lands */
+	const resultUnsavedRef = useRef(false);
 
 	const markPersisted = useCallback((saved: ChatMessage[]) => {
 		persistedRef.current = saved;
@@ -121,7 +134,17 @@ export function useIdeaPersistence(
 			// the same snapshot reached the database while this job waited
 			// in the pending slot (e.g. the create-completion handoff):
 			// writing it again would be redundant
-			if (job.conversation === persistedRef.current) return;
+			if (job.conversation === persistedRef.current) {
+				// ...and that write returned while this job was already
+				// queued, so it left the label to this step ("a newer save
+				// is queued"): settle it here, or it reads "Saving..."
+				// until the next message
+				if (!pendingSaveRef.current) {
+					setSaveState(CHAT_SAVE_STATE.SUCCESS);
+					onSavedRef.current?.();
+				}
+				return;
+			}
 			savesInFlightRef.current += 1;
 			setSaveState(CHAT_SAVE_STATE.SAVING);
 			try {
@@ -130,6 +153,7 @@ export function useIdeaPersistence(
 				// a newer save is queued: leave the label to it
 				if (pendingSaveRef.current) return;
 				setSaveState(CHAT_SAVE_STATE.SUCCESS);
+				onSavedRef.current?.();
 			} catch (e) {
 				// keep the failed job recoverable (a newer queued save
 				// supersedes it; ??= leaves that untouched)
@@ -146,7 +170,9 @@ export function useIdeaPersistence(
 	}, []);
 
 	/** Save the final result, ordered after any autosave already in flight
-	 * (a late autosave would otherwise land after it). Rejects on failure. */
+	 * (a late autosave would otherwise land after it). Rejects on failure.
+	 * Until it lands the result counts as unsaved (hasUnsavedChanges /
+	 * whenIdle): after a failure the only copy is in memory. */
 	const saveResult = useCallback(
 		(
 			id: string,
@@ -160,14 +186,25 @@ export function useIdeaPersistence(
 			}
 			// the final write carries the full conversation
 			pendingSaveRef.current = null;
+			resultUnsavedRef.current = true;
 			const write = saveQueueRef.current.then(async () => {
 				await updateIdeaApi(id, finalConversation, {
 					result: resultText,
 					structuredResult
 				});
 				persistedRef.current = finalConversation;
+				resultUnsavedRef.current = false;
+				setSaveState(CHAT_SAVE_STATE.SUCCESS);
+				onSavedRef.current?.();
 			});
-			saveQueueRef.current = write.catch(() => {});
+			saveQueueRef.current = write.catch(() => {
+				// the transcript rode along with the failed write: put it
+				// back in the retry slot (unless a newer save is queued),
+				// so a flush or a retry still stores it without the result
+				if (finalConversation !== persistedRef.current) {
+					pendingSaveRef.current ??= { ideaId: id, conversation: finalConversation };
+				}
+			});
 			return write;
 		},
 		[]
@@ -204,6 +241,7 @@ export function useIdeaPersistence(
 			const topicParam = getQueryParam(QUERY_PARAMS.topic);
 			const topicIndex =
 				topicParam !== null && /^\d+$/.test(topicParam) ? Number(topicParam) : null;
+			const createdWithLogId = dailyLogId;
 			const create = createIdeaApi(
 				result,
 				createdWith,
@@ -232,18 +270,34 @@ export function useIdeaPersistence(
 						// the create already stored this conversation
 						persistedRef.current = createdWith;
 					}
+					// today's log was submitted while the create was in
+					// flight: the row was written without its link
+					const logIdNow = dailyLogIdRef.current;
+					if (typeof logIdNow === "string" && logIdNow !== createdWithLogId) {
+						linkIdeaLogApi(createdIdeaId, logIdNow).catch((err) => {
+							console.error("failed to link the daily log to this session", err);
+							onErrorRef.current(
+								`Could not link today's log to this session: ${describeError(err).message || normalizeApiError(err)}`
+							);
+						});
+					}
 					// obsolete after teardown: the document may belong to a
 					// new session, so no history/URL updates from here on
 					if (!aliveRef.current) return;
-					if (newest === createdWith) setSaveState(CHAT_SAVE_STATE.SUCCESS);
+					if (newest === createdWith) {
+						setSaveState(CHAT_SAVE_STATE.SUCCESS);
+						onSavedRef.current?.();
+					}
 					setIdeaId(createdIdeaId);
 					const url = new URL(window.location.href);
 					const params = new URLSearchParams(url.search);
 					params.set(QUERY_PARAMS.id, createdIdeaId);
 					// replace, not push: a pushed entry makes Back land on /chat
 					// with no id - a brand-new session, not the list the user
-					// came from
-					history.replaceState(null, "", "?" + params.toString());
+					// came from. The entry's state is kept: the client
+					// router stores its index and scroll position there
+					// and ignores Back/Forward to an entry without one.
+					history.replaceState(history.state, "", "?" + params.toString());
 				})
 				.catch((err) => {
 					creatingIdeaRef.current = false;
@@ -307,7 +361,8 @@ export function useIdeaPersistence(
 		};
 	}, [flushAutosave]);
 
-	/** True while a save is queued, debounced or in flight: navigating
+	/** True while a save is queued, debounced or in flight - or the
+	 * final result is not stored (saving, or its save failed): navigating
 	 * away now would drop it (the pagehide flush is fire-and-forget). */
 	const hasUnsavedChanges = useCallback(
 		() =>
@@ -315,7 +370,8 @@ export function useIdeaPersistence(
 			(!ideaId && hasMeaningfulAnswer) ||
 			pendingSaveRef.current !== null ||
 			debounceRef.current !== null ||
-			savesInFlightRef.current > 0,
+			savesInFlightRef.current > 0 ||
+			resultUnsavedRef.current,
 		[ideaId, hasMeaningfulAnswer]
 	);
 
@@ -341,7 +397,8 @@ export function useIdeaPersistence(
 		await saveQueueRef.current;
 		if (
 			(!ideaId && hasMeaningfulAnswer && !createdIdeaIdRef.current) ||
-			pendingSaveRef.current
+			pendingSaveRef.current ||
+			resultUnsavedRef.current
 		) {
 			throw new Error("Changes have not been saved");
 		}

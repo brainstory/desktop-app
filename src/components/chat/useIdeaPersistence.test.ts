@@ -195,6 +195,51 @@ describe("useIdeaPersistence", () => {
 		expect(window.history.length).toBe(historyLengthBefore);
 	});
 
+	it("keeps the history entry's state when it writes the idea id into the URL", async () => {
+		// the client router keeps its index and scroll position in the
+		// entry's state and ignores Back/Forward to an entry without one
+		window.history.replaceState({ index: 3, scrollX: 0, scrollY: 40 }, "", "/chat");
+		mockInvoke({ create_idea: () => ({ id: "idea-1" }) });
+		const { result } = renderHook(() => useIdeaPersistence([q1, a1], "", options()));
+		await waitFor(() => expect(result.current.ideaId).toBe("idea-1"));
+		expect(new URLSearchParams(window.location.search).get("id")).toBe("idea-1");
+		expect(window.history.state).toEqual({ index: 3, scrollX: 0, scrollY: 40 });
+	});
+
+	it("links a daily log that was submitted while the create was in flight", async () => {
+		let finish!: (value: { id: string }) => void;
+		mockInvoke({
+			create_idea: () => new Promise((resolve) => (finish = resolve)),
+			link_idea_log: () => null
+		});
+		const conversation = [q1, a1];
+		const { rerender } = renderHook(
+			({ dailyLogId }: { dailyLogId: string | null }) =>
+				useIdeaPersistence(conversation, "", options({ dailyLogId })),
+			{ initialProps: { dailyLogId: null as string | null } }
+		);
+		expect(callsTo("create_idea")).toHaveLength(1);
+		// the create went out without a log id; the log arrives now
+		rerender({ dailyLogId: "log-1" });
+		await act(async () => {
+			finish({ id: "idea-1" });
+		});
+		expect(callsTo("link_idea_log")).toHaveLength(1);
+		expect(callsTo("link_idea_log")[0]![1]).toMatchObject({
+			ideaId: "idea-1",
+			logId: "log-1"
+		});
+	});
+
+	it("does not link again when the create already carried the log id", async () => {
+		mockInvoke({ create_idea: () => ({ id: "idea-1" }), link_idea_log: () => null });
+		const { result } = renderHook(() =>
+			useIdeaPersistence([q1, a1], "", options({ dailyLogId: "log-1" }))
+		);
+		await waitFor(() => expect(result.current.ideaId).toBe("idea-1"));
+		expect(callsTo("link_idea_log")).toHaveLength(0);
+	});
+
 	describe("draft loading", () => {
 		it("keeps messages the user added while the draft was loading", async () => {
 			let finish!: (v: unknown) => void;
@@ -331,6 +376,42 @@ describe("useIdeaPersistence", () => {
 			await act(() => vi.advanceTimersByTimeAsync(500));
 			// the debounced autosave effect must not repeat that write
 			expect(callsTo("update_idea")).toHaveLength(1);
+		});
+
+		it("shows 'Saved' when a queued duplicate finds its snapshot already stored", async () => {
+			// What the create handoff runs into: the snapshot is being
+			// written when the same snapshot is queued again (there by the
+			// autosave effect re-running on the new idea id; here by a
+			// retry, which takes the same path deterministically). The
+			// first write leaves the label to the queued step, and that
+			// step has nothing to write.
+			vi.useFakeTimers();
+			let landUpdate!: () => void;
+			mockInvoke({
+				update_idea: () => new Promise((res) => (landUpdate = () => res({ id: "idea-1" })))
+			});
+			const onSaved = vi.fn();
+			const conversation = [q1, a1, q2];
+			const { result } = renderHook(() =>
+				useIdeaPersistence(
+					conversation,
+					"",
+					options({ initialIdeaId: "idea-1", minLength: 2, onSaved })
+				)
+			);
+			await act(() => vi.advanceTimersByTimeAsync(0));
+			expect(callsTo("update_idea")).toHaveLength(1);
+			expect(result.current.saveState).toBe("Saving...");
+
+			act(() => result.current.retryAutosave());
+			await act(async () => {
+				landUpdate();
+				await vi.advanceTimersByTimeAsync(0);
+			});
+			// one write, and the label does not hang on "Saving..."
+			expect(callsTo("update_idea")).toHaveLength(1);
+			expect(result.current.saveState).toBe("Saved");
+			expect(onSaved).toHaveBeenCalled();
 		});
 
 		it("retries a rejected create once with the newest conversation and no duplicate writes", async () => {
@@ -649,6 +730,85 @@ describe("useIdeaPersistence", () => {
 			});
 			expect(order).toEqual(["autosave", "final"]);
 			expect(finalDone).toBe(true);
+		});
+
+		it("counts the summary as unsaved while its save runs and after it failed", async () => {
+			let attempt = 0;
+			let land!: (outcome: "ok" | "fail") => void;
+			mockInvoke({
+				update_idea: (args) => {
+					// the transcript autosave lands at once; the summary
+					// save is held for the test to settle
+					if (!(args as { result?: string }).result) return { id: "idea-1" };
+					attempt += 1;
+					return new Promise((res, rej) => {
+						land = (outcome) =>
+							outcome === "ok" ? res({ id: "idea-1" }) : rej(new Error("disk full"));
+					});
+				}
+			});
+			const conversation = [q1, a1, q2];
+			const { result } = renderHook(() =>
+				useIdeaPersistence(conversation, "", options({ initialIdeaId: "idea-1" }))
+			);
+			await act(() => result.current.whenIdle());
+			expect(result.current.hasUnsavedChanges()).toBe(false);
+
+			let failed = false;
+			result.current.saveResult("idea-1", conversation, "# summary", null).catch(() => {
+				failed = true;
+			});
+			await waitFor(() => expect(attempt).toBe(1));
+			// in flight: the only copy is in memory
+			expect(result.current.hasUnsavedChanges()).toBe(true);
+			await act(async () => {
+				land("fail");
+			});
+			await waitFor(() => expect(failed).toBe(true));
+			// failed: still the only copy - leaving now would lose it
+			expect(result.current.hasUnsavedChanges()).toBe(true);
+			await expect(result.current.whenIdle()).rejects.toThrow();
+
+			// the retry stores it
+			const retry = result.current.saveResult("idea-1", conversation, "# summary", null);
+			await waitFor(() => expect(attempt).toBe(2));
+			await act(async () => {
+				land("ok");
+				await retry;
+			});
+			expect(result.current.hasUnsavedChanges()).toBe(false);
+			await expect(result.current.whenIdle()).resolves.toBeUndefined();
+		});
+
+		it("keeps the transcript recoverable when the summary save that carried it fails", async () => {
+			vi.useFakeTimers();
+			const writes: { result?: string; transcript: ChatMessage[] }[] = [];
+			mockInvoke({
+				update_idea: (args) => {
+					const write = args as { result?: string; transcript: ChatMessage[] };
+					writes.push(write);
+					if (write.result) throw "disk full";
+					return { id: "idea-1" };
+				}
+			});
+			const conversation = [q1, a1];
+			const { result, unmount } = renderHook(() =>
+				useIdeaPersistence(conversation, "", options({ initialIdeaId: "idea-1" }))
+			);
+			// the transcript is still waiting behind the debounce when the
+			// summary save takes it along - and fails
+			await act(async () => {
+				await result.current
+					.saveResult("idea-1", conversation, "# summary", null)
+					.catch(() => {});
+			});
+			expect(writes).toHaveLength(1);
+			// leaving flushes the transcript on its own
+			unmount();
+			await act(() => vi.advanceTimersByTimeAsync(0));
+			expect(writes).toHaveLength(2);
+			expect(writes[1]!.result).toBeFalsy();
+			expect(writes[1]!.transcript).toEqual(conversation);
 		});
 	});
 });
