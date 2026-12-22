@@ -548,9 +548,7 @@ export function ChatSection({
 				/>
 			) : null,
 			// Not mounted before the idea this chat reacts to has loaded:
-			// nothing may be recorded or sent without it, and a recorder
-			// that mounts with its mic blocked settles into typing mode
-			// for the rest of the session.
+			// nothing may be recorded or sent without it.
 			loadingContinuation ? (
 				<p key="chat-recorder" role="status" className="text-sm text-stone-500 text-center">
 					Loading the original idea…
@@ -566,6 +564,7 @@ export function ChatSection({
 					handleGetResponse={session.handleGetResponse}
 					modelLoading={modelLoading}
 					micBlockedReason={micBlockedReason}
+					micBlockedTransient={dailyStatusLoading || restoringDraft}
 					sendBlockedReason={sendBlockedReason}
 					resultStatus={session.resultStatus}
 				/>

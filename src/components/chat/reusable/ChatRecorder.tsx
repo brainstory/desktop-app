@@ -26,6 +26,9 @@ interface ChatRecorderProps {
 	modelLoading?: boolean;
 	/** non-undefined: the mic is unusable, with this reason shown */
 	micBlockedReason?: string;
+	/** the mic block is a passing one (still loading), not a reason to
+	 * fall back to typing */
+	micBlockedTransient?: boolean;
 	/** non-undefined: typed sends are locked, with this reason shown */
 	sendBlockedReason?: string;
 	isCompressed?: boolean | string | null;
@@ -42,6 +45,7 @@ export default function ChatRecorder({
 	handleGetResponse,
 	modelLoading = false,
 	micBlockedReason,
+	micBlockedTransient,
 	sendBlockedReason,
 	isCompressed,
 	resultStatus = null
@@ -148,6 +152,7 @@ export default function ChatRecorder({
 				isDisabled={forceFinish || finishing}
 				modelLoading={modelLoading}
 				micBlockedReason={micBlockedReason}
+				micBlockedTransient={micBlockedTransient}
 				sendBlockedReason={sendBlockedReason}
 				conversationState={conversationState}
 				setIsTranscribing={handleIsTranscribing}
