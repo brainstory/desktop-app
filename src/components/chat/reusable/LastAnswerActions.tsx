@@ -71,6 +71,7 @@ export default function LastAnswerActions({
 				<div className="flex flex-col gap-2">
 					<textarea
 						aria-label="Edit your last answer"
+						dir="auto"
 						rows={3}
 						value={draft}
 						onChange={(e) => setDraft(e.target.value)}
@@ -95,7 +96,7 @@ export default function LastAnswerActions({
 								? "Your last answer (not answered yet):"
 								: "Your last answer:"}
 						</span>{" "}
-						<span className="italic">&ldquo;{lastAnswer}&rdquo;</span>
+						<bdi className="italic">&ldquo;{lastAnswer}&rdquo;</bdi>
 					</p>
 					{onResend && (
 						<button

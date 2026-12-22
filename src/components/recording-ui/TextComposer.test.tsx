@@ -11,6 +11,11 @@ function Composer({ onSend }: { onSend: () => void }) {
 }
 
 describe("TextComposer", () => {
+	it("follows the direction of what is typed", () => {
+		render(<Composer onSend={() => {}} />);
+		expect(screen.getByLabelText("Type your response")).toHaveAttribute("dir", "auto");
+	});
+
 	it("sends on Enter", async () => {
 		const onSend = vi.fn();
 		render(<Composer onSend={onSend} />);

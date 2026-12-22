@@ -44,13 +44,17 @@ export function AssistantResponseText({
 						Sorry, your message was flagged as inappropriate. You can continue your
 						Brainstory by rewording what you said:
 					</p>
-					<p className="tracking-tight mt-4 md:text-lg md:leading-snug italic">
+					<p dir="auto" className="tracking-tight mt-4 md:text-lg md:leading-snug italic">
 						{content}
 					</p>
 				</div>
 			);
 		} else {
-			return <p className={assistantTextStyle}>{content}</p>;
+			return (
+				<p dir="auto" className={assistantTextStyle}>
+					{content}
+				</p>
+			);
 		}
 	};
 
