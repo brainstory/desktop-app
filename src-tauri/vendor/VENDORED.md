@@ -38,6 +38,10 @@ short (marked `Brainstory:` in the code):
 
 In `whisper-rs/`:
 
+- `src/whisper_params.rs`: `FullParams` owns what it hands to C. Upstream
+  leaked the abort closure (`Box::into_raw`, with everything it captured)
+  and the language `CString` on every call; both are now held by the params,
+  shared with their clones, and freed with them.
 - `src/whisper_params.rs`: `set_abort_callback_safe`'s trampoline cast the
   double-boxed closure to `*mut F`, so any capturing closure read a heap
   address as its captured state and the first abort poll returned true -
@@ -55,6 +59,11 @@ In `whisper-rs-sys/`:
   using llama's ggml instead of a system-installed one); generates bindings
   against its headers; links only `libwhisper`, never a `ggml*` library; and
   reads whisper.cpp's newer `set(WHISPER_VERSION_MAJOR ...)` version format.
+  Because no ggml is built here, the features that selected a ggml backend
+  (`cuda`, `hipblas`, `vulkan`, `openblas`, `intel-sycl`) stop the build with
+  an explanation: a GPU backend has to be enabled on llama-cpp-sys-2, whose
+  ggml whisper.cpp then uses. `metal` still works (llama's ggml carries Metal
+  on macOS).
 - `wrapper.h`: includes `<ggml.h>` from that package.
 - `src/lib.rs`: `extern crate llama_cpp_sys_2` so rustc links llama's ggml
   after libwhisper (static archives resolve left to right on Linux).
@@ -79,3 +88,10 @@ still apply.
   `ggml/CMakeLists.txt` has the same `GGML_VERSION_*` as llama.cpp's.
 - Run the env-gated engine tests against real models (README, "Manual model
   tests") before merging: they are the only proof both engines still work.
+  Pull-request CI does **not** run them - it runs `cargo test --lib`, which
+  loads the VAD model through whisper.cpp but never transcribes with whisper
+  or generates with llama - and the release workflow depends only on that CI.
+  `engine_smoke` and `speech_pipeline` run in the nightly workflow, i.e.
+  after the merge: a pin bump that compiles can pass CI and still abort at
+  run time, so do not tag a release from such a change before the manual
+  run (or a nightly run on it) has passed.

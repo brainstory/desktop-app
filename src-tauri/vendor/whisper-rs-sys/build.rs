@@ -10,6 +10,30 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
 fn main() {
+    // Brainstory: whisper.cpp is built against llama-cpp-sys-2's ggml (see
+    // below), so this crate neither builds nor links a ggml backend of its
+    // own. The features that used to switch one on here would only set
+    // CMake options nothing reads and ask rustc for `ggml-*` libraries
+    // nobody built - fail with the reason instead of a missing-library
+    // link error. (`metal` stays: llama's ggml carries the Metal backend
+    // on macOS, and the feature still links the frameworks whisper needs.)
+    for (enabled, feature) in [
+        (cfg!(feature = "cuda"), "cuda"),
+        (cfg!(feature = "hipblas"), "hipblas"),
+        (cfg!(feature = "vulkan"), "vulkan"),
+        (cfg!(feature = "openblas"), "openblas"),
+        (cfg!(feature = "intel-sycl"), "intel-sycl"),
+    ] {
+        if enabled {
+            panic!(
+                "whisper-rs-sys feature `{feature}` is not supported by this vendored build: \
+                 whisper.cpp uses llama-cpp-sys-2's ggml, so the backend has to be enabled \
+                 there (the matching llama-cpp-sys-2 / llama-cpp-2 feature), not here. \
+                 See src-tauri/vendor/VENDORED.md."
+            );
+        }
+    }
+
     let target = env::var("TARGET").unwrap();
     // Link C++ standard library
     if let Some(cpp_stdlib) = get_cpp_link_stdlib(&target) {
@@ -328,39 +352,11 @@ fn main() {
     add_link_search_path(&out.join("build")).unwrap();
 
     println!("cargo:rustc-link-search=native={}", destination.display());
-    if cfg!(feature = "intel-sycl") {
-        println!("cargo:rustc-link-lib=whisper");
-        println!("cargo:rustc-link-lib=ggml");
-        println!("cargo:rustc-link-lib=ggml-base");
-        println!("cargo:rustc-link-lib=ggml-cpu");
-    } else {
-        // Brainstory: only whisper itself - the ggml libraries are linked
-        // once, by llama-cpp-sys-2
-        println!("cargo:rustc-link-lib=static=whisper");
-    }
-    if cfg!(feature = "vulkan") {
-        if cfg!(feature = "intel-sycl") {
-            println!("cargo:rustc-link-lib=ggml-vulkan");
-        } else {
-            println!("cargo:rustc-link-lib=static=ggml-vulkan");
-        }
-    }
-
-    if cfg!(feature = "hipblas") {
-        println!("cargo:rustc-link-lib=static=ggml-hip");
-    }
-
-    if cfg!(feature = "cuda") {
-        println!("cargo:rustc-link-lib=static=ggml-cuda");
-    }
-
-    if cfg!(feature = "openblas") {
-        println!("cargo:rustc-link-lib=static=ggml-blas");
-    }
-
-    if cfg!(feature = "intel-sycl") {
-        println!("cargo:rustc-link-lib=ggml-sycl");
-    }
+    // Brainstory: only whisper itself - the ggml libraries (every backend
+    // included) are linked once, by llama-cpp-sys-2. Upstream's per-feature
+    // `ggml-*` directives are gone with the features that needed them (see
+    // the top of main).
+    println!("cargo:rustc-link-lib=static=whisper");
 
     println!(
         "cargo:WHISPER_CPP_VERSION={}",
