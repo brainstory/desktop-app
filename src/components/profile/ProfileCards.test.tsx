@@ -23,7 +23,7 @@ function renderCard(timezone: string) {
 describe("GeneralCard timezone select", () => {
 	// Intl.supportedValuesOf("timeZone") omits these in Chromium and Node
 	it.each(["UTC", "Etc/GMT", "US/Pacific"])(
-		"shows a stored %s instead of 'Detect automatically'",
+		"shows a stored %s instead of the computer's-zone option",
 		(stored) => {
 			const select = renderCard(stored);
 			expect(select).toHaveValue(stored);
@@ -37,24 +37,85 @@ describe("GeneralCard timezone select", () => {
 		expect(renderCard("Europe/Berlin")).toHaveValue("Europe/Berlin");
 	});
 
-	it("shows 'Detect automatically' when no timezone is stored", () => {
+	it("shows the computer's-zone option when no timezone is stored", () => {
 		render(<GeneralCard userName="Ada" timezone={undefined} saveSettings={async () => true} />);
 		expect(screen.getByRole("combobox", { name: "Your timezone" })).toHaveValue("");
 	});
 
-	it("saves the detected zone when 'Detect automatically' is chosen", async () => {
+	it("names the zone the first option would store, and that it is this computer's current one", () => {
+		const detected = Intl.DateTimeFormat().resolvedOptions().timeZone;
+		render(
+			<GeneralCard userName="Ada" timezone="Asia/Tokyo" saveSettings={async () => true} />
+		);
+		// the option stores a fixed zone: it must not promise to keep
+		// detecting
+		expect(
+			screen.getByRole("option", {
+				name: `This computer's current timezone (${detected.replaceAll("_", " ")})`
+			})
+		).toHaveValue("");
+		expect(screen.queryByRole("option", { name: /detect automatically/i })).toBeNull();
+	});
+
+	it("saves the detected zone when the computer's-zone option is chosen", async () => {
 		const detected = Intl.DateTimeFormat().resolvedOptions().timeZone;
 		const saveSettings = vi.fn(async () => true);
 		render(<GeneralCard userName="Ada" timezone="Asia/Tokyo" saveSettings={saveSettings} />);
 		const user = userEvent.setup();
-		await user.selectOptions(
-			screen.getByRole("combobox", { name: "Your timezone" }),
-			"Detect automatically"
-		);
+		await user.selectOptions(screen.getByRole("combobox", { name: "Your timezone" }), "");
 		await user.click(screen.getByRole("button", { name: /save/i }));
 		// an empty string was silently dropped by saveUserSettingsApi, so
 		// switching back to automatic never persisted anything
 		expect(saveSettings).toHaveBeenCalledWith("Ada", detected);
+	});
+});
+
+describe("GeneralCard name validation on Save", () => {
+	it("saves a timezone-only change when no name was ever stored", async () => {
+		const user = userEvent.setup();
+		const saveSettings = vi.fn(async () => true);
+		render(<GeneralCard userName="" timezone="Asia/Tokyo" saveSettings={saveSettings} />);
+		await user.selectOptions(
+			screen.getByRole("combobox", { name: "Your timezone" }),
+			"Europe/Berlin"
+		);
+		await user.click(screen.getByRole("button", { name: /save/i }));
+		expect(saveSettings).toHaveBeenCalledWith("", "Europe/Berlin");
+		expect(screen.queryByText("Name cannot be empty")).not.toBeInTheDocument();
+	});
+
+	it("says why when Save is refused for a blanked name", async () => {
+		const user = userEvent.setup();
+		const saveSettings = vi.fn(async () => true);
+		render(<GeneralCard userName="Ada" timezone="Asia/Tokyo" saveSettings={saveSettings} />);
+		const name = screen.getByRole("textbox", { name: "Your name" });
+		await user.clear(name);
+		await user.type(name, "   ");
+		// whitespace is not a name, while typing and on Save alike
+		expect(screen.getByText("Name cannot be empty")).toBeInTheDocument();
+		await user.click(screen.getByRole("button", { name: /save/i }));
+		expect(saveSettings).not.toHaveBeenCalled();
+		expect(screen.getByText("Name cannot be empty")).toBeInTheDocument();
+	});
+
+	it("reports an over-long name on Save even when the message was cleared", async () => {
+		const user = userEvent.setup();
+		const saveSettings = vi.fn(async () => true);
+		render(
+			<GeneralCard
+				userName={"x".repeat(71)}
+				timezone="Asia/Tokyo"
+				saveSettings={saveSettings}
+			/>
+		);
+		// only the timezone is touched: the name field never validated
+		await user.selectOptions(
+			screen.getByRole("combobox", { name: "Your timezone" }),
+			"Europe/Berlin"
+		);
+		await user.click(screen.getByRole("button", { name: /save/i }));
+		expect(saveSettings).not.toHaveBeenCalled();
+		expect(screen.getByText("Name cannot be over 70 characters")).toBeInTheDocument();
 	});
 });
 

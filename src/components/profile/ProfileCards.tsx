@@ -94,6 +94,25 @@ export function timezoneOptions(stored?: string | null): string[] {
 	return [...zones].sort();
 }
 
+/** Longest name the form accepts. */
+const MAX_NAME_LENGTH = 70;
+
+/**
+ * Why `name` cannot be saved, or undefined when it can. One check for
+ * typing and for Save, so the two never disagree. A name that was never
+ * stored may stay empty (the save then carries the timezone alone); once
+ * one exists it cannot be blanked, and whitespace is not a name.
+ */
+function nameError(name: string, storedName: string): string | undefined {
+	if (name.length > MAX_NAME_LENGTH) {
+		return `Name cannot be over ${MAX_NAME_LENGTH} characters`;
+	}
+	if (name.trim().length === 0 && !(name === "" && storedName === "")) {
+		return "Name cannot be empty";
+	}
+	return undefined;
+}
+
 interface GeneralCardProps {
 	userName?: string | null;
 	timezone?: string;
@@ -106,7 +125,7 @@ export function GeneralCard({ userName, timezone, saveSettings }: GeneralCardPro
 	const [selectedTimezone, setSelectedTimezone] = useState(timezone ?? "");
 	const [errorMessage, setErrorMessage] = useState<string | undefined>(undefined);
 	const timezones = useMemo(() => timezoneOptions(timezone), [timezone]);
-	const { isSaving, isDirty, save } = useDirtySave(
+	const { saved, isSaving, isDirty, save } = useDirtySave(
 		{ name: userName ?? "", timezone: timezone ?? "" },
 		(a, b) => a.name === b.name && a.timezone === b.timezone
 	);
@@ -115,13 +134,7 @@ export function GeneralCard({ userName, timezone, saveSettings }: GeneralCardPro
 	const handleNameChange = (e: ChangeEvent<HTMLInputElement>): void => {
 		const input = e.target.value;
 		setEditedName(input);
-		if (input.length <= 0) {
-			setErrorMessage("Name cannot be empty");
-		} else if (input.length > 70) {
-			setErrorMessage("Name cannot be over 70 characters");
-		} else {
-			setErrorMessage(undefined);
-		}
+		setErrorMessage(nameError(input, saved.name));
 	};
 
 	const handleTimezoneSelect = (e: ChangeEvent<HTMLSelectElement>): void => {
@@ -129,14 +142,18 @@ export function GeneralCard({ userName, timezone, saveSettings }: GeneralCardPro
 	};
 
 	const handleSaveClick = () => {
-		if (editedName.trim().length > 0 && editedName.length <= 70) {
-			// "Detect automatically" stores the zone detected right now, the
-			// same thing userStore does on first launch; an empty string
-			// would be dropped by saveUserSettingsApi and never persist
-			void save({ name: editedName, timezone: selectedTimezone }, (submitted) =>
-				saveSettings(submitted.name, submitted.timezone || detectedTimezone())
-			);
-		}
+		// validate here too: the name field may never have been touched
+		// (a timezone-only change), and a Save that silently does nothing
+		// looks broken
+		const invalid = nameError(editedName, saved.name);
+		setErrorMessage(invalid);
+		if (invalid !== undefined) return;
+		// the first option stores the zone detected right now (the same
+		// thing userStore does on first launch): an empty string would be
+		// dropped by saveUserSettingsApi and never persist
+		void save({ name: editedName, timezone: selectedTimezone }, (submitted) =>
+			saveSettings(submitted.name, submitted.timezone || detectedTimezone())
+		);
 	};
 
 	return (
@@ -173,7 +190,11 @@ export function GeneralCard({ userName, timezone, saveSettings }: GeneralCardPro
 					onChange={handleTimezoneSelect}
 					className="w-full border border-stone-300 text-stone-900 text-sm rounded-lg focus:ring-accent-500 focus:border-accent-500 p-2 bg-white"
 				>
-					<option value="">Detect automatically</option>
+					{/* saving this stores the zone named here as a fixed
+					    choice; it does not keep following the computer */}
+					<option value="">
+						{`This computer's current timezone (${detectedTimezone().replaceAll("_", " ")})`}
+					</option>
 					{timezones.map((tz) => (
 						<option key={tz} value={tz}>
 							{tz.replaceAll("_", " ")}
@@ -181,7 +202,8 @@ export function GeneralCard({ userName, timezone, saveSettings }: GeneralCardPro
 					))}
 				</select>
 				<p className="mt-1 text-xs text-stone-600">
-					Drives when your day starts (daily log, streak) and when reminders fire.
+					Drives when your day starts (daily log, streak) and when reminders fire. It
+					stays as saved if this computer later moves to another zone.
 				</p>
 			</div>
 			<Button
