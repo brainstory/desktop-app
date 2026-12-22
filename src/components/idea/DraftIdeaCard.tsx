@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { useStore } from "@nanostores/react";
 import { formatISO8601ToHumanReadable } from "../../helpers/helpers";
 import { $userState } from "@components/global/userStore";
@@ -24,7 +25,7 @@ interface DraftIdeaCardProps {
 	onDeleted?: (id: string) => void;
 }
 
-export default function DraftIdeaCard({
+export default memo(function DraftIdeaCard({
 	id,
 	createdAt,
 	draftSummary,
@@ -75,7 +76,10 @@ export default function DraftIdeaCard({
 							: "Draft"}
 				</h3>
 				{isFeedback && parentTitle != null && (
-					<p className="mb-2 text-sm font-medium text-accent-700 break-words line-clamp-2">
+					<p
+						dir="auto"
+						className="mb-2 text-sm font-medium text-accent-700 break-words line-clamp-2"
+					>
 						Feedback on: {parentTitle || "an untitled idea"}
 					</p>
 				)}
@@ -87,7 +91,10 @@ export default function DraftIdeaCard({
 						last message
 					</div>
 				</div>
-				<p className="mb-1 text-stone-500 italic break-words line-clamp-5 text-sm">
+				<p
+					dir="auto"
+					className="mb-1 text-stone-500 italic break-words line-clamp-5 text-sm"
+				>
 					{draftSummary}
 				</p>
 			</a>
@@ -114,4 +121,4 @@ export default function DraftIdeaCard({
 			</span>
 		</div>
 	);
-}
+});

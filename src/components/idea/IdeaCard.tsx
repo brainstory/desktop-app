@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { useStore } from "@nanostores/react";
 import { formatISO8601ToHumanReadable } from "@helpers/helpers";
 import { cardSummaryPreview, finishedFeedback } from "@helpers/ideas";
@@ -19,7 +20,9 @@ interface IdeaCardProps {
 	index?: number;
 }
 
-export default function IdeaCard({
+// memo: the grid re-renders on every import refresh and draft delete,
+// and a card whose props did not change has nothing to redo
+export default memo(function IdeaCard({
 	id,
 	summaryPreview,
 	title,
@@ -75,7 +78,10 @@ export default function IdeaCard({
 						</span>
 					)}
 
-					<h3 className="h-[64px] text-xl font-semibold tracking-tight text-stone-900 line-clamp-2 mb-3">
+					<h3
+						dir="auto"
+						className="h-[64px] text-xl font-semibold tracking-tight text-stone-900 break-words line-clamp-2 mb-3"
+					>
 						<PinkIcon shared={shared} />
 						<a
 							href={`/idea?id=${id}`}
@@ -88,7 +94,12 @@ export default function IdeaCard({
 					<p className="mb-3 text-xs text-stone-500">{humanReadableDate}</p>
 
 					{preview && (
-						<p className="mb-3 text-sm text-stone-600 line-clamp-2">{preview}</p>
+						<p
+							dir="auto"
+							className="mb-3 text-sm text-stone-600 break-words line-clamp-2"
+						>
+							{preview}
+						</p>
 					)}
 
 					<div className="group mb-4 flex items-center">
@@ -117,7 +128,7 @@ export default function IdeaCard({
 			</div>
 		</article>
 	);
-}
+});
 
 interface FeedbackStackProps {
 	feedback?: IdeaListItem[] | null | undefined;

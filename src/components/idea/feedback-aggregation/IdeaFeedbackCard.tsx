@@ -99,7 +99,14 @@ export default function IdeaFeedbackCard({
 				</div>
 				<p
 					ref={ref}
-					className={cn("text-sm leading-snug", !isShowingMore && "line-clamp-5")}
+					dir="auto"
+					// break-words: line-clamp hides overflow, so an unbroken
+					// run (a long link) would be cut off sideways with no
+					// "show more" to reach it
+					className={cn(
+						"text-sm leading-snug break-words",
+						!isShowingMore && "line-clamp-5"
+					)}
 				>
 					{feedbackText}
 				</p>

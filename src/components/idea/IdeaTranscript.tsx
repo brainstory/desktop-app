@@ -20,13 +20,22 @@ export default function IdeaTranscript({ transcript }: { transcript?: ChatMessag
 					className="grid grid-cols-1 gap-4 py-6 lg:grid-cols-3 lg:py-12 first:pt-2"
 					key={`transcript-${index}`}
 				>
-					<div className="flex flex-col flex-shrink-0 mb-6 lg:pr-12 md:mb-0">
-						<span className="text-lg font-semibold leading-6 text-black tracking-tight">
+					<div className="flex flex-col flex-shrink-0 min-w-0 mb-6 lg:pr-12 md:mb-0">
+						<span
+							dir="auto"
+							className="text-lg font-semibold leading-6 text-black tracking-tight break-words"
+						>
 							{pair.question}
 						</span>
 					</div>
-					<div className="lg:col-span-2">
-						<p className="text-stone-500 text-sm">{pair.answer ?? ""}</p>
+					<div className="lg:col-span-2 min-w-0">
+						{/* pre-wrap: a typed answer keeps its line breaks and lists */}
+						<p
+							dir="auto"
+							className="text-stone-500 text-sm whitespace-pre-wrap break-words"
+						>
+							{pair.answer ?? ""}
+						</p>
 					</div>
 				</div>
 			))}
