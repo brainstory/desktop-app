@@ -346,6 +346,38 @@ describe("IdeaTitleBar overlapping renames", () => {
 		expect(onTitleSaved.mock.calls).toEqual([["C"]]);
 		expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("C");
 	});
+
+	it("the newer rename failing first still ends on the older one once it is saved", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const user = userEvent.setup();
+		const calls = pendingRenames();
+		const onTitleSaved = vi.fn();
+		render(
+			<SnackbarProvider>
+				<IdeaTitleBar idea={idea} isOwnIdea={true} onTitleSaved={onTitleSaved} />
+			</SnackbarProvider>
+		);
+		await rename(user, "B");
+		await rename(user, "C");
+		await act(async () => calls[1]!.reject(new Error("db locked")));
+		await act(async () => calls[0]!.resolve());
+		expect(onTitleSaved.mock.calls).toEqual([["B"]]);
+		expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(/^B$/);
+		vi.restoreAllMocks();
+	});
+
+	it("overlapping renames that all fail end on the original title", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const user = userEvent.setup();
+		const calls = pendingRenames();
+		renderBar();
+		await rename(user, "B");
+		await rename(user, "C");
+		await act(async () => calls[1]!.reject(new Error("db locked")));
+		await act(async () => calls[0]!.reject(new Error("db locked")));
+		expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Original title");
+		vi.restoreAllMocks();
+	});
 });
 
 describe("IdeaTitleBar export", () => {

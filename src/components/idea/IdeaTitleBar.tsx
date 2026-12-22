@@ -73,10 +73,11 @@ export default function IdeaTitleBar({
 	// commit an Escaped draft or rename twice on Enter.
 	const sessionFinishedRef = useRef(true);
 	// Renames can overlap (a second one committed while the first is
-	// still saving): only the latest request may roll the shown title
-	// back, and it falls back to the newest title the backend confirmed
-	// (not to whatever was on screen when that request started).
+	// still saving) and settle in any order: once one settles, the shown
+	// title is the newest rename still saving, or else the newest title
+	// the backend confirmed.
 	const renameRequestRef = useRef(0);
+	const pendingRenamesRef = useRef(new Map<number, string>());
 	const confirmedTitleRef = useRef({ request: 0, title: idea.title ?? "" });
 	// export is offered for own ideas and feedback, never continuations
 	const canExport = isOwnIdea && !isContinuation(idea);
@@ -106,6 +107,15 @@ export default function IdeaTitleBar({
 		}
 	}, [isEditing]);
 
+	/** A rename settled: show what the title now is (see above). */
+	const settleRename = (request: number): void => {
+		pendingRenamesRef.current.delete(request);
+		const confirmed = confirmedTitleRef.current;
+		// insertion order is request order: the last one is the newest
+		const newest = [...pendingRenamesRef.current].pop();
+		setEditedTitle(newest && newest[0] > confirmed.request ? newest[1] : confirmed.title);
+	};
+
 	const finishEditing = (): void => {
 		if (!endSession()) return;
 		const trimmed = draftTitle.trim();
@@ -119,6 +129,7 @@ export default function IdeaTitleBar({
 			return;
 		}
 		const request = ++renameRequestRef.current;
+		pendingRenamesRef.current.set(request, trimmed);
 		// optimistic: reverted if the save fails
 		setEditedTitle(trimmed);
 		setIsEditing(false);
@@ -126,16 +137,16 @@ export default function IdeaTitleBar({
 			.then(() => {
 				// an older rename's answer arriving after a newer one's
 				// must not overwrite it
-				if (request < confirmedTitleRef.current.request) return;
-				confirmedTitleRef.current = { request, title: trimmed };
-				onTitleSaved?.(trimmed);
+				if (request > confirmedTitleRef.current.request) {
+					confirmedTitleRef.current = { request, title: trimmed };
+					onTitleSaved?.(trimmed);
+				}
+				settleRename(request);
 			})
 			.catch((err) => {
 				console.error("rename failed", err);
 				openSnackbar(false, "Error: Could not save the new title");
-				// a newer rename owns the displayed title now
-				if (request !== renameRequestRef.current) return;
-				setEditedTitle(confirmedTitleRef.current.title);
+				settleRename(request);
 			});
 	};
 
