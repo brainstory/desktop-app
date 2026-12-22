@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, renderHook } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 
 import { useConfirmClick, useTimeout } from "./useTimeout";
 
@@ -87,6 +87,61 @@ describe("useConfirmClick", () => {
 		expect(confirmed).toBe(true);
 		expect(result.current.isConfirming).toBe(false);
 		expect(result.current.secondsLeft).toBeNull();
+	});
+
+	it("the second half of a double-click does not confirm", () => {
+		function DeleteButton({ onDelete }: { onDelete: () => void }) {
+			const { isConfirming, confirm } = useConfirmClick(5000);
+			return (
+				<button
+					onClick={() => {
+						if (confirm()) onDelete();
+					}}
+				>
+					{isConfirming ? "Really delete?" : "Delete"}
+				</button>
+			);
+		}
+		const onDelete = vi.fn();
+		render(<DeleteButton onDelete={onDelete} />);
+		const button = screen.getByRole("button");
+
+		// a real double-click: two click events, detail 1 then 2
+		fireEvent.click(button, { detail: 1 });
+		fireEvent.click(button, { detail: 2 });
+		expect(onDelete).not.toHaveBeenCalled();
+		// still armed, so the prompt can be read and answered
+		expect(button).toHaveTextContent("Really delete?");
+
+		// a separate, deliberate click confirms
+		fireEvent.click(button, { detail: 1 });
+		expect(onDelete).toHaveBeenCalledTimes(1);
+		expect(button).toHaveTextContent("Delete");
+	});
+
+	it("keyboard activation (detail 0) confirms on the second press", () => {
+		const { result } = renderHook(() => useConfirmClick(5000));
+		act(() => {
+			result.current.confirm({ detail: 0 });
+		});
+		let confirmed = false;
+		act(() => {
+			confirmed = result.current.confirm({ detail: 0 });
+		});
+		expect(confirmed).toBe(true);
+	});
+
+	it("ignores a passed double-click event while armed", () => {
+		const { result } = renderHook(() => useConfirmClick(5000));
+		act(() => {
+			result.current.confirm({ detail: 1 });
+		});
+		let confirmed = true;
+		act(() => {
+			confirmed = result.current.confirm({ detail: 2 });
+		});
+		expect(confirmed).toBe(false);
+		expect(result.current.isConfirming).toBe(true);
 	});
 
 	it("counts down once a second and resets after the timeout", () => {
