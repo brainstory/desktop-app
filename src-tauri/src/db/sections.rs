@@ -14,67 +14,132 @@ pub(crate) struct DocLine<'a> {
 	pub heading: Option<&'a str>,
 }
 
-/// A code fence that is currently open: its marker character and length.
-type OpenFence = (char, usize);
-
-/// The fence marker a line starts with: its character, its length and the
-/// rest of the line. At most three spaces may come before it; deeper
-/// indentation is an indented code block, not a fence.
-fn fence_marker(line: &str) -> Option<(char, usize, &str)> {
-	let unindented = unindent(line)?;
-	let marker = unindented
-		.chars()
-		.next()
-		.filter(|c| matches!(c, '`' | '~'))?;
-	let length = unindented.chars().take_while(|c| *c == marker).count();
-	// both markers are one byte long
-	(length >= 3).then(|| (marker, length, &unindented[length..]))
+/// A code fence that is currently open.
+#[derive(Clone, Copy)]
+struct OpenFence {
+	marker: char,
+	length: usize,
+	/// column where the content of the list item holding the fence
+	/// starts; 0 outside a list
+	container: usize,
 }
 
-/// `line` without its leading spaces, when there are at most three of
-/// them (four or more make it an indented code block).
-fn unindent(line: &str) -> Option<&str> {
-	let unindented = line.trim_start_matches(' ');
-	(line.len() - unindented.len() <= 3).then_some(unindented)
+/// The fence marker `text` (without its indentation) starts with: its
+/// character, its length and the rest of the line.
+fn fence_marker(text: &str) -> Option<(char, usize, &str)> {
+	let marker = text.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+	let length = text.chars().take_while(|c| *c == marker).count();
+	// both markers are one byte long
+	(length >= 3).then(|| (marker, length, &text[length..]))
+}
+
+/// `text`, which starts at `column`, without its leading whitespace, and
+/// the column it then starts at. A tab reaches to the next multiple of 4.
+fn skip_indent(text: &str, mut column: usize) -> (usize, &str) {
+	let rest = text.trim_start_matches([' ', '\t']);
+	for c in text[..text.len() - rest.len()].chars() {
+		column += if c == '\t' { 4 - column % 4 } else { 1 };
+	}
+	(column, rest)
+}
+
+/// The length of the list-item marker (`-`, `*`, `+`, `1.` or `1)`) that
+/// `text` starts with. Whitespace or the end of the line must follow it.
+fn list_marker(text: &str) -> Option<usize> {
+	let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+	let markers: &[char] = match digits {
+		0 => &['-', '*', '+'],
+		1..=9 => &['.', ')'],
+		_ => return None,
+	};
+	let rest = text[digits..].strip_prefix(markers)?;
+	(rest.is_empty() || rest.starts_with([' ', '\t'])).then_some(digits + 1)
+}
+
+/// Read a line that is not inside a fence: `lists` (the content columns
+/// of the list items that are open, outermost first) is brought up to
+/// date, and the fence the line opens is returned. Up to three spaces
+/// may come before a fence, counted from the content of the list item
+/// it is in; deeper indentation is an indented code block.
+fn opened_fence(text: &str, lists: &mut Vec<usize>) -> Option<OpenFence> {
+	let (mut column, mut rest) = skip_indent(text, 0);
+	if rest.is_empty() {
+		// a blank line ends no list item
+		return None;
+	}
+	while lists.last().is_some_and(|content| *content > column) {
+		lists.pop();
+	}
+	let mut container = lists.last().copied().unwrap_or(0);
+	while column - container <= 3 {
+		let Some(width) = list_marker(rest) else {
+			let (marker, length, info) = fence_marker(rest)?;
+			// a backtick fence's info string cannot contain a backtick
+			// (that line is inline code, not a fence)
+			return (marker != '`' || !info.contains('`')).then_some(OpenFence {
+				marker,
+				length,
+				container,
+			});
+		};
+		let after = column + width;
+		(column, rest) = skip_indent(&rest[width..], after);
+		// the item's content starts at its text, except when the item
+		// is empty or starts with an indented code block
+		container = if rest.is_empty() || column - after > 4 {
+			after + 1
+		} else {
+			column
+		};
+		lists.push(container);
+		if rest.is_empty() {
+			return None;
+		}
+	}
+	None
 }
 
 /// The lines of `doc`, each marked with whether it is a `#`/`##` section
 /// heading. A line inside a fenced code block (``` or ~~~) is never a
 /// heading - a shell snippet's `# comment` is code - and neither is one
 /// indented four or more spaces. A fence left open runs to the end of
-/// the document, as it does when the markdown is rendered.
+/// the list item it is in, or else of the document, as it does when the
+/// markdown is rendered. Only a closing line indented less than its list
+/// item is read more leniently: it still closes the fence, instead of
+/// opening a new one that would hide every later heading.
 pub(crate) fn doc_lines(doc: &str) -> impl Iterator<Item = DocLine<'_>> {
 	let mut offset = 0;
 	let mut fence: Option<OpenFence> = None;
+	let mut lists: Vec<usize> = Vec::new();
 	doc.split_inclusive('\n').map(move |raw| {
 		let start = offset;
 		offset += raw.len();
 		let text = raw.strip_suffix('\n').unwrap_or(raw);
 		let text = text.strip_suffix('\r').unwrap_or(text);
-		let heading = match (fence, fence_marker(text)) {
-			(Some((open, length)), Some((marker, closing, rest))) => {
-				if marker == open && closing >= length && rest.trim().is_empty() {
-					fence = None;
-				}
-				None
+		let (column, unindented) = skip_indent(text, 0);
+		let mut in_code = false;
+		if let Some(open) = fence {
+			let closes = column <= open.container + 3
+				&& fence_marker(unindented).is_some_and(|(marker, length, rest)| {
+					marker == open.marker && length >= open.length && rest.trim().is_empty()
+				});
+			// text to the left of the list item ends the item, and the
+			// fence with it
+			in_code = closes || unindented.is_empty() || column >= open.container;
+			if closes || !in_code {
+				fence = None;
 			}
-			(Some(_), None) => None,
-			// a backtick fence's info string cannot contain a backtick
-			// (that line is inline code, not a fence)
-			(None, Some((marker, length, rest))) => {
-				if marker != '`' || !rest.contains('`') {
-					fence = Some((marker, length));
-				}
-				None
-			}
-			(None, None) => {
-				unindent(text).filter(|line| line.starts_with("# ") || line.starts_with("## "))
-			}
-		};
+		}
+		if !in_code {
+			fence = opened_fence(text, &mut lists);
+		}
+		let is_heading = !in_code
+			&& column <= 3
+			&& (unindented.starts_with("# ") || unindented.starts_with("## "));
 		DocLine {
 			offset: start,
 			text,
-			heading,
+			heading: is_heading.then_some(unindented),
 		}
 	})
 }
@@ -114,6 +179,46 @@ mod tests {
 		);
 		// an unclosed fence runs to the end of the document
 		assert_eq!(headings("# T\n```\n# code"), vec!["# T"]);
+	}
+
+	#[test]
+	fn a_fence_opened_on_a_list_item_line_closes_with_the_item() {
+		for open_and_close in [
+			"- ```bash\n  # comment\n  npm i\n  ```",
+			"* ~~~\n  # comment\n  ~~~",
+			"1. ```bash\n   # comment\n\n   npm i\n   ```",
+			"10) ```\n    # comment\n    ```",
+			"-\t```\n\t# comment\n\t```",
+			"- 1. ```\n     # comment\n     ```",
+			// the closing line is not indented at all
+			"- ```bash\n  # comment\n```",
+			// never closed: the fence ends with the list item
+			"- ```bash\n  # comment\n\nText after the list.",
+		] {
+			let doc = format!("# T\n\n## Setup\n\n{open_and_close}\n\n## Next\nx\n\n## Last\ny");
+			assert_eq!(
+				headings(&doc),
+				vec!["# T", "## Setup", "## Next", "## Last"],
+				"{open_and_close}"
+			);
+		}
+	}
+
+	#[test]
+	fn a_fence_inside_a_list_item_is_indented_relative_to_the_item() {
+		// opener three columns in, closer four: both within the item
+		let doc = "1. step\n\n   ```bash\n   # comment\n    ```\n\n## Next";
+		assert_eq!(headings(doc), vec!["## Next"]);
+		// after the list, four spaces are an indented code block again
+		let doc = "- item\n\nText.\n\n    ```\n\n## Next";
+		assert_eq!(headings(doc), vec!["## Next"]);
+		// list-like text is not a list item
+		assert_eq!(headings("-```\n## Next"), vec!["## Next"]);
+		// a list marker inside a fence is code, and closes nothing
+		assert_eq!(
+			headings("```\n- ```\n# code\n```\n## Next"),
+			vec!["## Next"]
+		);
 	}
 
 	#[test]
