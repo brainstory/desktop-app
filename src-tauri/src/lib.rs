@@ -19,7 +19,7 @@ pub mod vad;
 pub mod voice;
 
 use jiff::Timestamp;
-use tauri::{Emitter, Listener, Manager, WindowEvent, Wry};
+use tauri::{Emitter, Manager, WindowEvent, Wry};
 
 use models::loader::{
 	notify_llm, notify_stt, plan_model_load, spawn_idle_unloader, spawn_migration_and_model_loader,
@@ -259,7 +259,7 @@ const INTERRUPTED_LOAD: &str = "Brainstory closed unexpectedly while loading thi
 /// The background half of startup: move legacy secrets into the
 /// keychain, read the settings and load the active models - except a
 /// model whose load the previous run did not survive (see
-/// [`load_guard`]).
+/// [`models::load_guard`]).
 fn start_models(app: tauri::AppHandle, generation: u64) {
 	// is there anywhere to show the tray icon? (asks the session bus
 	// through a helper process, hence not on the main thread)
@@ -271,20 +271,9 @@ fn start_models(app: tauri::AppHandle, generation: u64) {
 	let plan = plan_model_load(&settings, apple::speech_available(), |spec| {
 		state.is_model_downloaded(spec)
 	});
-	let suspects = suspect_loads(&load_guard::Marker::read(&state.data_dir), &plan);
-	// from here on every load is recorded while it runs
-	let guard = std::sync::Arc::new(load_guard::Guard::new(&state.data_dir, suspects.clone()));
-	for (event, slot) in [
-		("llm-status", load_guard::Slot::Llm),
-		("stt-status", load_guard::Slot::Stt),
-	] {
-		let guard = guard.clone();
-		// listeners run inside emit(), on the loader's thread: the
-		// marker is on disk before the native load begins
-		app.listen_any(event, move |event| {
-			guard.observe(slot, load_guard::loading_model(event.payload()).as_deref());
-		});
-	}
+	let suspects = state
+		.load_guard
+		.retain_interrupted(|left| suspect_loads(left, &plan));
 	if suspects.is_empty() {
 		spawn_migration_and_model_loader(app.clone(), settings, generation);
 		return;
@@ -333,9 +322,9 @@ fn start_models(app: tauri::AppHandle, generation: u64) {
 /// the very model this launch would load again. A marker for a model
 /// that is no longer selected (or no longer loaded locally) is moot.
 fn suspect_loads(
-	interrupted: &load_guard::Marker,
+	interrupted: &models::load_guard::Marker,
 	plan: &models::loader::LoadPlan,
-) -> load_guard::Marker {
+) -> models::load_guard::Marker {
 	let llm = match plan.llm {
 		LlmPlan::Load(id) => interrupted.llm.as_deref().filter(|left| *left == id),
 		_ => None,
@@ -344,247 +333,9 @@ fn suspect_loads(
 		WhisperPlan::Load(id) => interrupted.stt.as_deref().filter(|left| *left == id),
 		_ => None,
 	};
-	load_guard::Marker {
+	models::load_guard::Marker {
 		llm: llm.map(str::to_owned),
 		stt: stt.map(str::to_owned),
-	}
-}
-
-/// A record on disk of the native model loads in progress, so a load
-/// that takes the whole process down is known to the next launch.
-mod load_guard {
-	use std::path::{Path, PathBuf};
-	use std::sync::Mutex;
-
-	const FILE_NAME: &str = "model-load.marker";
-
-	#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-	pub(crate) enum Slot {
-		Llm,
-		Stt,
-	}
-
-	/// The model each engine slot is loading (None = not loading).
-	#[derive(Debug, Default, Clone, PartialEq, Eq)]
-	pub(crate) struct Marker {
-		pub(crate) llm: Option<String>,
-		pub(crate) stt: Option<String>,
-	}
-
-	impl Marker {
-		pub(crate) fn is_empty(&self) -> bool {
-			self.llm.is_none() && self.stt.is_none()
-		}
-
-		/// What the previous run left behind (empty when it finished or
-		/// failed its loads normally).
-		pub(crate) fn read(data_dir: &Path) -> Self {
-			std::fs::read_to_string(data_dir.join(FILE_NAME))
-				.map(|text| Self::parse(&text))
-				.unwrap_or_default()
-		}
-
-		fn parse(text: &str) -> Self {
-			let mut marker = Self::default();
-			for line in text.lines() {
-				match line.split_once('=') {
-					Some(("llm", id)) if !id.trim().is_empty() => {
-						marker.llm = Some(id.trim().into())
-					}
-					Some(("stt", id)) if !id.trim().is_empty() => {
-						marker.stt = Some(id.trim().into())
-					}
-					_ => {}
-				}
-			}
-			marker
-		}
-
-		fn render(&self) -> String {
-			let mut text = String::new();
-			for (slot, id) in [("llm", &self.llm), ("stt", &self.stt)] {
-				if let Some(id) = id {
-					text.push_str(&format!("{slot}={id}\n"));
-				}
-			}
-			text
-		}
-	}
-
-	/// The model id of a `loading` engine-status event payload, None for
-	/// any settled status.
-	pub(crate) fn loading_model(payload: &str) -> Option<String> {
-		let status: serde_json::Value = serde_json::from_str(payload).ok()?;
-		(status.get("state")?.as_str()? == "loading")
-			.then(|| status.get("model_id")?.as_str().map(str::to_owned))
-			.flatten()
-	}
-
-	struct Inner {
-		marker: Marker,
-		/// slots whose entry is a load the previous run died in: it stays
-		/// on disk until that slot starts a load again (a retry, another
-		/// model), so the model is skipped on every launch, not on every
-		/// other one
-		held_llm: bool,
-		held_stt: bool,
-	}
-
-	pub(crate) struct Guard {
-		path: PathBuf,
-		inner: Mutex<Inner>,
-	}
-
-	impl Guard {
-		/// Start recording, carrying over `suspects` (the previous run's
-		/// interrupted loads that are still selected).
-		pub(crate) fn new(data_dir: &Path, suspects: Marker) -> Self {
-			let guard = Self {
-				path: data_dir.join(FILE_NAME),
-				inner: Mutex::new(Inner {
-					held_llm: suspects.llm.is_some(),
-					held_stt: suspects.stt.is_some(),
-					marker: suspects,
-				}),
-			};
-			guard.persist(&guard.inner.lock().unwrap_or_else(|e| e.into_inner()).marker);
-			guard
-		}
-
-		/// One status change of `slot`: `loading` is the model it started
-		/// loading, None when it settled (ready, failed, unloaded).
-		pub(crate) fn observe(&self, slot: Slot, loading: Option<&str>) {
-			let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-			let inner = &mut *inner;
-			let (entry, held) = match slot {
-				Slot::Llm => (&mut inner.marker.llm, &mut inner.held_llm),
-				Slot::Stt => (&mut inner.marker.stt, &mut inner.held_stt),
-			};
-			let next = match loading {
-				Some(id) => {
-					*held = false;
-					Some(id.to_owned())
-				}
-				None if *held => return,
-				None => None,
-			};
-			// load progress repeats the same status many times a second
-			if *entry == next {
-				return;
-			}
-			*entry = next;
-			self.persist(&inner.marker);
-		}
-
-		fn persist(&self, marker: &Marker) {
-			let result = if marker.is_empty() {
-				match std::fs::remove_file(&self.path) {
-					Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-					_ => Ok(()),
-				}
-			} else {
-				std::fs::write(&self.path, marker.render())
-			};
-			if let Err(e) = result {
-				log::warn!("failed to update the model-load marker: {e}");
-			}
-		}
-	}
-
-	#[cfg(test)]
-	mod tests {
-		use super::{loading_model, Guard, Marker, Slot};
-
-		fn marker(llm: Option<&str>, stt: Option<&str>) -> Marker {
-			Marker {
-				llm: llm.map(Into::into),
-				stt: stt.map(Into::into),
-			}
-		}
-
-		#[test]
-		fn the_marker_survives_a_round_trip_and_ignores_junk() {
-			for case in [
-				marker(None, None),
-				marker(Some("gemma-4-E4B"), None),
-				marker(None, Some("whisper-small")),
-				marker(Some("a"), Some("b")),
-			] {
-				assert_eq!(Marker::parse(&case.render()), case);
-			}
-			assert_eq!(
-				Marker::parse("garbage\nllm=\nother=x\nstt= tiny \n"),
-				marker(None, Some("tiny"))
-			);
-		}
-
-		#[test]
-		fn only_a_loading_status_names_a_model_in_flight() {
-			use crate::models::EngineStatus;
-			let payload = |status: EngineStatus| serde_json::to_string(&status).unwrap();
-			// the real event payloads, so a renamed field fails here
-			assert_eq!(
-				loading_model(&payload(EngineStatus::loading("gemma-4-E4B"))).as_deref(),
-				Some("gemma-4-E4B")
-			);
-			for settled in [
-				EngineStatus::ready(Some("gemma-4-E4B")),
-				EngineStatus::error(Some("gemma-4-E4B"), "boom"),
-				EngineStatus::missing(),
-				EngineStatus::external(),
-			] {
-				assert_eq!(loading_model(&payload(settled)), None);
-			}
-			assert_eq!(loading_model("not json"), None);
-		}
-
-		#[test]
-		fn a_load_is_on_disk_while_it_runs_and_gone_when_it_settles() {
-			let dir = tempfile::tempdir().expect("tempdir");
-			let guard = Guard::new(dir.path(), Marker::default());
-			assert_eq!(Marker::read(dir.path()), marker(None, None));
-
-			guard.observe(Slot::Stt, Some("whisper-small"));
-			guard.observe(Slot::Llm, Some("gemma"));
-			// what the next launch finds if the process dies right here
-			assert_eq!(
-				Marker::read(dir.path()),
-				marker(Some("gemma"), Some("whisper-small"))
-			);
-
-			guard.observe(Slot::Stt, None);
-			assert_eq!(Marker::read(dir.path()), marker(Some("gemma"), None));
-			guard.observe(Slot::Llm, None);
-			assert!(!dir.path().join(super::FILE_NAME).exists());
-		}
-
-		#[test]
-		fn an_interrupted_load_stays_recorded_until_that_slot_loads_again() {
-			let dir = tempfile::tempdir().expect("tempdir");
-			let guard = Guard::new(dir.path(), marker(Some("gemma"), None));
-			// the "not loaded automatically" error status this launch
-			// publishes must not clear the record...
-			guard.observe(Slot::Llm, None);
-			assert_eq!(Marker::read(dir.path()), marker(Some("gemma"), None));
-			// ...nor may the other slot's ordinary load
-			guard.observe(Slot::Stt, Some("whisper-small"));
-			guard.observe(Slot::Stt, None);
-			assert_eq!(Marker::read(dir.path()), marker(Some("gemma"), None));
-			// a retry that succeeds clears it
-			guard.observe(Slot::Llm, Some("gemma"));
-			guard.observe(Slot::Llm, None);
-			assert_eq!(Marker::read(dir.path()), marker(None, None));
-		}
-
-		#[test]
-		fn choosing_another_model_replaces_the_interrupted_record() {
-			let dir = tempfile::tempdir().expect("tempdir");
-			let guard = Guard::new(dir.path(), marker(Some("gemma"), None));
-			guard.observe(Slot::Llm, Some("qwen"));
-			assert_eq!(Marker::read(dir.path()), marker(Some("qwen"), None));
-			guard.observe(Slot::Llm, None);
-			assert_eq!(Marker::read(dir.path()), marker(None, None));
-		}
 	}
 }
 
@@ -1177,7 +928,7 @@ mod tests {
 
 	#[test]
 	fn only_a_model_this_launch_would_load_again_is_suspect() {
-		use super::load_guard::Marker;
+		use crate::models::load_guard::Marker;
 		use crate::models::loader::{LlmPlan, LoadPlan, WhisperPlan};
 		let left = Marker {
 			llm: Some("gemma".into()),

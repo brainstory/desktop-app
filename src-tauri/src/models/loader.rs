@@ -118,7 +118,7 @@ pub(crate) fn spawn_migration_and_model_loader(
 /// any slow work: `loading` for an engine that will be loaded, and the
 /// statuses the plan decides without a load (the external endpoints,
 /// Apple Speech). A slot something else already claimed is left alone.
-fn publish_startup_plan(
+pub(super) fn publish_startup_plan(
 	state: &AppState,
 	events: &dyn StatusEvents,
 	settings: &AiSettings,

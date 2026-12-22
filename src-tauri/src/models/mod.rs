@@ -6,6 +6,7 @@
 mod ai_settings;
 mod catalog;
 mod download;
+pub(crate) mod load_guard;
 pub(crate) mod loader;
 mod state;
 

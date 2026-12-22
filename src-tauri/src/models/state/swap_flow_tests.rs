@@ -1057,3 +1057,73 @@ fn cancelling_or_failing_a_load_keeps_the_idle_model_available() {
 	assert_eq!(status.lock().unwrap().state, EngineState::Error);
 	assert!(restored.lock().unwrap().is_empty(), "nothing was reloaded");
 }
+
+/// The startup sequence up to a crash: both slots are announced as
+/// loading first (the migration can run for minutes after that), and
+/// then the speech model's native load takes the process down.
+#[test]
+fn a_crash_in_one_startup_load_is_blamed_on_that_model_only() {
+	use crate::models::load_guard::Marker;
+	let (state, dir) = temp_state("swap-crash-record");
+	let stt = stt_spec("whisper-small-en");
+	let llm = llm_spec("gemma-4-E4B");
+	for spec in [&stt, &llm] {
+		std::fs::write(state.model_path(spec), b"stub").expect("model file");
+	}
+	let mut settings = state.ai_settings();
+	settings.stt_engine = crate::models::SpeechEngine::Whisper;
+	settings.stt_model = stt.id.into();
+	settings.llm_model = llm.id.into();
+	let events = RecordingEvents::new();
+
+	crate::models::loader::publish_startup_plan(&state, &events, &settings, 0, false);
+	assert_eq!(events.snapshot().len(), 2, "both slots are announced");
+	assert!(
+		Marker::read(dir.path()).is_empty(),
+		"no engine is being created yet"
+	);
+
+	// what the next launch would find if the native code ended the process
+	let during_load = Mutex::new(Marker::default());
+	let during_rollback = Mutex::new(Marker::default());
+	let previous = stt_spec("whisper-tiny-en");
+	let slot = FakeSlot::with(FakeEngine {
+		id: previous.id.to_string(),
+		built_ctx: 0,
+	});
+	state
+		.swap_engine(
+			&events,
+			&stt,
+			&state.stt_status,
+			crate::notify_stt,
+			&slot,
+			model_id_of,
+			|engine| model_id_of(engine) == stt.id,
+			|| Ok(()),
+			|_path| {
+				*during_load.lock().unwrap() = Marker::read(dir.path());
+				Err("corrupt file".into())
+			},
+			|_prev| {
+				*during_rollback.lock().unwrap() = Marker::read(dir.path());
+				Ok(())
+			},
+			true,
+			false,
+			|| true,
+			Duration::ZERO,
+		)
+		.expect_err("the load failed");
+	let only_stt = |id: &str| Marker {
+		llm: None,
+		stt: Some(id.to_string()),
+	};
+	assert_eq!(*during_load.lock().unwrap(), only_stt(stt.id));
+	// restoring the previous engine is a native load of that engine
+	assert_eq!(*during_rollback.lock().unwrap(), only_stt(previous.id));
+	assert!(
+		Marker::read(dir.path()).is_empty(),
+		"a load the app survived leaves no record"
+	);
+}

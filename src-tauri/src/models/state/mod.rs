@@ -168,6 +168,9 @@ pub struct AppState {
 	/// shutdown began: new database writes refuse to start so the exit
 	/// path can wait out the in-flight ones instead of cutting them off
 	pub shutting_down: AtomicBool,
+	/// on-disk record of the native loads in progress, for a load that
+	/// ends the process (see `load_guard.rs`)
+	pub(crate) load_guard: crate::models::load_guard::LoadGuard,
 }
 
 /// Whisper reads the model file fresh on each load: after a failed
@@ -308,6 +311,7 @@ pub(crate) use loading::{GENERATION_BUSY, LOAD_CANCELLED};
 impl AppState {
 	pub fn new(db: Db, data_dir: PathBuf) -> Self {
 		Self {
+			load_guard: crate::models::load_guard::LoadGuard::open(&data_dir),
 			db,
 			data_dir,
 			ai_settings_cache: std::sync::Mutex::new(None),

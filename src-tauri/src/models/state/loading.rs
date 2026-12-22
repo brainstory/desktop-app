@@ -407,6 +407,9 @@ impl AppState {
 		// Engine-specific setup (llama backend init), then drop the
 		// previous engine so peak memory stays at one model.
 		let result = (|| -> Result<E, String> {
+			// on disk until the native code has returned, so a load that
+			// ends the process is not repeated on every launch
+			let _running = self.load_guard.enter(spec.kind, spec.id);
 			prepare()?;
 			slot.vacate();
 			load(&path)
@@ -493,7 +496,11 @@ impl AppState {
 					}
 				}
 				if let Some(prev) = rollback_candidate(prev_spec, spec, rollback_on_same) {
-					match rollback(&prev) {
+					let restored = {
+						let _running = self.load_guard.enter(prev.kind, prev.id);
+						rollback(&prev)
+					};
+					match restored {
 						Ok(()) => {
 							log::warn!(
 								"switch to {} failed; previous model {} is active again",

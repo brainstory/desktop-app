@@ -314,6 +314,8 @@ pub(crate) fn shutdown_and_exit(app: &AppHandle) -> ! {
 		state
 			.shutting_down
 			.store(true, std::sync::atomic::Ordering::SeqCst);
+		// a model load this exit cuts off is not a crash of that model
+		state.load_guard.expect_exit();
 		// whole guarded writes first (they may be between statements, or
 		// in a stage outside the database lock), then the connection
 		// itself, leaving a fully checkpointed file
@@ -399,6 +401,10 @@ pub(crate) async fn prepare_for_update(app: AppHandle) -> Result<(), String> {
 		save_window_state(&app);
 		wait_for_zero(&WRITES_IN_FLIGHT, SHUTDOWN_WRITE_WAIT);
 		if let Some(state) = app.try_state::<AppState>() {
+			// The installer ends the process, possibly in the middle of a
+			// model load. (Should the install fail, loads of this run
+			// just go unrecorded.)
+			state.load_guard.expect_exit();
 			state.db.quiesce(SHUTDOWN_WRITE_WAIT);
 		}
 		log::info!("prepared for the update install");
