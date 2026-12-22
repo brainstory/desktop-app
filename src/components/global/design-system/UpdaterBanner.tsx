@@ -14,8 +14,10 @@ import { STORAGE_KEYS } from "@src/tauri/commands";
  * Astro pages are separate documents: navigating unmounts this component
  * and destroys the native Update resource with them. Only safe metadata
  * (version + check time) is persisted; a fresh mount restores the banner
- * from it without any network call, and the install button reacquires a
- * live Update with one user-initiated check before installing.
+ * from it without any network call (only the local update setting is
+ * read: with checks turned off the banner stays away), and the install
+ * button reacquires a live Update with one user-initiated check before
+ * installing.
  */
 
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -26,7 +28,26 @@ const AVAILABLE_UPDATE_KEY = "updater_available_update";
 
 type PersistedUpdate = { version: string; checkedAtMs: number };
 
-type Phase = "available" | "downloading" | "restarting" | "installedPending" | "error";
+type Phase =
+	| "available"
+	| "downloading"
+	| "restarting"
+	| "installedPending"
+	| "error"
+	/** updates were turned off in Settings after the banner appeared:
+	 * installing would mean contacting the update server */
+	| "disabled";
+
+/** The update setting; the backend defaults to on, and an unreadable
+ * setting keeps that default. */
+const readUpdatesEnabled = async (): Promise<boolean> => {
+	try {
+		return await getUpdatesEnabledApi();
+	} catch (err) {
+		console.error("reading the update setting failed", err);
+		return true;
+	}
+};
 
 const readPersistedUpdate = (): PersistedUpdate | null => {
 	try {
@@ -94,6 +115,11 @@ export default function UpdaterBanner() {
 			// banner again without any network call; the install button
 			// reacquires a live Update on demand
 			if (persisted && Date.now() - persisted.checkedAtMs < THROTTLE_MS) {
+				// ...unless updates were turned off since: the install
+				// button could only refuse. The metadata is kept, so
+				// turning them back on brings the banner back.
+				const enabled = await readUpdatesEnabled();
+				if (!enabled || !mountedRef.current) return;
 				setVersion(persisted.version);
 				setPhase("available");
 				return;
@@ -105,13 +131,7 @@ export default function UpdaterBanner() {
 				// storage unavailable: fall through and check unthrottled
 			}
 			if (Date.now() - last < THROTTLE_MS) return;
-			let enabled = true;
-			try {
-				enabled = await getUpdatesEnabledApi();
-			} catch (err) {
-				// the backend defaults to on; an unreadable setting keeps that default
-				console.error("reading the update setting failed", err);
-			}
+			const enabled = await readUpdatesEnabled();
 			// opted out in Settings > Updates: never contact the update server
 			if (!enabled) return;
 			const u = await check();
@@ -156,15 +176,13 @@ export default function UpdaterBanner() {
 			if (!u) {
 				// banner restored from persisted metadata: reacquire a live
 				// Update with one user-initiated check before installing
-				let enabled = true;
-				try {
-					enabled = await getUpdatesEnabledApi();
-				} catch (err) {
-					console.error("reading the update setting failed", err);
-				}
-				// opted out in Settings > Updates: never contact the update server
+				const enabled = await readUpdatesEnabled();
+				// opted out in Settings > Updates: never contact the
+				// update server. Not an "update failed - try again": a
+				// retry would be refused for the same reason, so say
+				// what the reason is.
 				if (!enabled) {
-					setPhase("error");
+					if (mountedRef.current) setPhase("disabled");
 					return;
 				}
 				u = await check();
@@ -253,6 +271,11 @@ export default function UpdaterBanner() {
 				{phase === "error" && (
 					<p className="text-xs text-red-300">Update failed — try again later.</p>
 				)}
+				{phase === "disabled" && (
+					<p className="text-xs text-stone-300">
+						Updates are turned off. Turn them back on in Settings to install this one.
+					</p>
+				)}
 			</div>
 			{phase === "available" && (
 				<button
@@ -269,6 +292,14 @@ export default function UpdaterBanner() {
 				>
 					Try again
 				</button>
+			)}
+			{phase === "disabled" && (
+				<a
+					href="/profile"
+					className="bg-accent-600 hover:bg-accent-700 text-white font-medium rounded-md px-3 py-1.5 shrink-0"
+				>
+					Open Settings
+				</a>
 			)}
 			{phase === "installedPending" && (
 				<button

@@ -93,9 +93,23 @@ describe("UpdaterBanner", () => {
 		expect(await screen.findByText("Update available: 9.9.9")).toBeInTheDocument();
 		expect(screen.getByRole("button", { name: "Restart to update" })).toBeInTheDocument();
 		await flush();
-		// no second network check and no setting read for the restore
+		// no second network check for the restore: only the local
+		// update setting is read
 		expect(vi.mocked(check).mock.calls.length).toBe(checkCalls);
-		expect(vi.mocked(invoke).mock.calls.length).toBe(invokeCalls);
+		expect(vi.mocked(invoke).mock.calls.slice(invokeCalls)).toEqual([["get_updates_enabled"]]);
+	});
+
+	it("does not restore the banner once automatic checks were turned off", async () => {
+		seedAvailable("9.9.9");
+		mockInvoke({ get_updates_enabled: () => false });
+		render(<UpdaterBanner />);
+		await waitFor(() => expect(vi.mocked(invoke)).toHaveBeenCalledWith("get_updates_enabled"));
+		await flush();
+		// its install button could only refuse
+		expect(screen.queryByText(/Update available/)).not.toBeInTheDocument();
+		expect(check).not.toHaveBeenCalled();
+		// the metadata survives: turning updates back on restores it
+		expect(localStorage.getItem(AVAILABLE_UPDATE_KEY)).not.toBeNull();
 	});
 
 	it("performs no second check when remounting within the throttle after a no-update check", async () => {
@@ -114,17 +128,26 @@ describe("UpdaterBanner", () => {
 
 	it("honors the updates-disabled setting when the install click reacquires", async () => {
 		seedAvailable("9.9.9");
-		mockInvoke({ get_updates_enabled: () => false });
+		let enabled = true;
+		mockInvoke({ get_updates_enabled: () => enabled });
 		render(<UpdaterBanner />);
 		const button = await screen.findByRole("button", { name: "Restart to update" });
-		// the restored banner made no calls at all so far
-		expect(vi.mocked(invoke)).not.toHaveBeenCalled();
 		expect(check).not.toHaveBeenCalled();
+		// turned off in Settings while the banner is up
+		enabled = false;
 		fireEvent.click(button);
 		await flush();
 		// opted out: the reacquire must not contact the update server
 		expect(check).not.toHaveBeenCalled();
-		expect(screen.getByText("Update failed — try again later.")).toBeInTheDocument();
+		// and the banner says why, instead of a "failed - try again"
+		// whose retry would be refused the same way
+		expect(screen.getByText(/Updates are turned off/)).toBeInTheDocument();
+		expect(screen.queryByText(/Update failed/)).not.toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+		expect(screen.getByRole("link", { name: "Open Settings" })).toHaveAttribute(
+			"href",
+			"/profile"
+		);
 	});
 
 	it("keeps a failed check retryable on a later mount without consuming the throttle", async () => {
