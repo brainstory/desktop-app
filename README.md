@@ -103,8 +103,8 @@ Capture** (enabling it back fails visibly while the other app holds it).
 
 Grab the latest build for your OS from the [Releases page](https://github.com/brainstory/desktop-app/releases):
 
-- **macOS** — download the `.dmg` (Apple Silicon only; there is no Intel build). Drag
-  Brainstory to Applications and launch it from there.
+- **macOS** — download the `.dmg` (macOS 12 or newer, Apple Silicon only; there is no
+  Intel build). Drag Brainstory to Applications and launch it from there.
 - **Windows** — run the `Brainstory_*_x64-setup.exe` installer (NSIS).
 - **Linux** — install the `.deb`, `.rpm`, or run the `.AppImage` (x86_64). All
   three need glibc 2.38 or newer and WebKitGTK 4.1 — Ubuntu 24.04, Debian 13,

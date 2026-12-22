@@ -153,6 +153,13 @@ jobs:
         shell: bash
         run: bash scripts/tauri-build.sh --bundles app --no-sign
 
+      # A bundle that dyld refuses to load, or that needs a newer macOS than
+      # it advertises, looks fine until a user opens it (0.11.1 shipped an
+      # @rpath load without an LC_RPATH). The nightly also launches the app.
+      - name: Check the app bundle (macOS)
+        if: runner.os == 'macOS'
+        run: bash scripts/check-macos-app.sh src-tauri/target/release/bundle/macos/Brainstory.app
+
       # tauri's own dmg bundler needs Finder/AppleScript; use the repo's
       # headless hdiutil packaging instead
       - name: Package DMG (macOS)

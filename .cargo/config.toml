@@ -11,5 +11,6 @@ rustflags = [
     "-L", "native=src-tauri/windows-xwin-stub",
 ]
 
+# Keep equal to bundle.macOS.minimumSystemVersion in src-tauri/tauri.conf.json.
 [env]
 MACOSX_DEPLOYMENT_TARGET = { value = "12.0", force = true }

@@ -2,6 +2,7 @@ fn main() {
 	println!("cargo:rerun-if-env-changed=REQUIRE_MACOS26_SDK");
 	guard_macos_sdk();
 	link_clang_runtime();
+	link_swift_rpath();
 	tauri_build::build()
 }
 
@@ -37,6 +38,22 @@ fn link_clang_runtime() {
 			 with an undefined ___isPlatformVersionAtLeast"
 		),
 	}
+}
+
+/// The `speech` crate's Swift bridge makes the binary load
+/// `@rpath/libswift_Concurrency.dylib` whenever the link targets a macOS
+/// older than 12 (from 12.0 on the linker records the absolute
+/// /usr/lib/swift path instead). The crate's own build script asks for
+/// `-rpath /usr/lib/swift`, but cargo applies `rustc-link-arg` only to the
+/// package that emits it, so the flag never reached this binary: released
+/// builds carried the @rpath load with no LC_RPATH at all, which dyld
+/// refuses before main(). Emit it here, where it applies to the app binary
+/// (and to this package's tests and examples).
+fn link_swift_rpath() {
+	if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+		return;
+	}
+	println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
 }
 
 /// The `speech` crate compiles its macOS 26 SpeechAnalyzer bridge against
