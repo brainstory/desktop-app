@@ -43,11 +43,13 @@ Downloads are verified against pinned file sizes and SHA-256 hashes before
 being activated, so a truncated or corrupted transfer can't brick a model slot.
 Downloads show speed and estimated time left, can be paused and resumed (Resume
 continues from the bytes already on disk; Discard drops them), and can be
-cancelled from the same card; a hard quit leaves no garbage behind (partial
-`.part` files are swept at the next launch). Switching models
-unloads the old engine only when the new one is ready to take over — if the
-new model fails to load, the previous one is restored and the app keeps
-working. Optionally paste a HuggingFace access token (Settings → AI Models) —
+cancelled from the same card. After a hard quit the partial `.part` file stays
+in the HuggingFace cache for up to 7 days so the download can resume; Discard
+drops it at once, and anything older or no longer resumable is removed at the
+next launch. Switching models unloads the old engine first, so only one model
+is in memory at a time: no local LLM is available until the new one has
+loaded, and if it fails to load, the previous one is loaded again from disk
+and the app keeps working. Optionally paste a HuggingFace access token (Settings → AI Models) —
 authenticated downloads are faster and never hit anonymous rate limits. The
 token is stored locally and never sent back to the UI, only a `••••1234`
 style hint.
@@ -104,19 +106,30 @@ Grab the latest build for your OS from the [Releases page](https://github.com/br
 - **macOS** — download the `.dmg` (Apple Silicon only; there is no Intel build). Drag
   Brainstory to Applications and launch it from there.
 - **Windows** — run the `Brainstory_*_x64-setup.exe` installer (NSIS).
-- **Linux** — install the `.deb`, `.rpm`, or run the `.AppImage`.
+- **Linux** — install the `.deb`, `.rpm`, or run the `.AppImage` (x86_64). All
+  three need glibc 2.38 or newer and WebKitGTK 4.1 — Ubuntu 24.04, Debian 13,
+  Fedora 40 or later. On older releases (Ubuntu 22.04, Debian 12) the app does
+  not start: the loader reports ``version `GLIBC_2.38' not found``.
 
 **The builds are not code-signed.** There are no developer accounts for signing
 certificates, so a warning on first launch is expected:
 
-- **macOS** — the first launch is blocked ("Brainstory" Not Opened / can't be opened
-  because Apple cannot check it for malicious software). Since macOS 15 Sequoia,
-  right-click → **Open** no longer gets past this. Instead click **Done**, open
-  **System Settings → Privacy & Security**, scroll to the message about Brainstory
-  and click **Open Anyway**, then confirm (with your password or Touch ID). From then
-  on it launches normally. If macOS instead says the app "is damaged and can't be
-  opened", the download's quarantine flag is the cause; clear it with
-  `xattr -dr com.apple.quarantine /Applications/Brainstory.app` and launch again.
+- **macOS** — the first launch is blocked. What always works is clearing the
+  download's quarantine flag in Terminal and launching again:
+
+  ```sh
+  xattr -dr com.apple.quarantine /Applications/Brainstory.app
+  ```
+
+  Which dialog you see depends on the build. Releases up to 0.11.1 say
+  Brainstory "is damaged and can't be opened" (their app bundle carries no
+  signature seal at all); that dialog offers no way through, so use the command
+  above. Later builds are sealed with an ad-hoc signature and say "Brainstory"
+  Not Opened / Apple could not verify it is free of malware instead: there you
+  can also click **Done**, open **System Settings → Privacy & Security**, scroll
+  to the message about Brainstory and click **Open Anyway**, then confirm (with
+  your password or Touch ID). Since macOS 15 Sequoia, right-click → **Open** no
+  longer gets past either dialog. From then on it launches normally.
 - **Windows** — SmartScreen shows "Windows protected your PC": click **More info**,
   then **Run anyway**.
 
@@ -126,7 +139,10 @@ Brainstory checks for updates on startup (at most once every 6 hours) against th
 GitHub releases of this repository. When a newer version exists it shows a banner —
 nothing is downloaded or installed until you click **Restart to update**, which
 downloads the update through Tauri's updater, verifies it against the release signing
-key built into the app, installs it and restarts.
+key built into the app, installs it and restarts. On Linux the update is the same
+package type the app was installed from: an AppImage replaces itself, while a `.deb`
+or `.rpm` install downloads the new package and asks for your administrator password
+to install it.
 
 To opt out, turn off **Check for updates automatically** in Settings (on by default).
 The app then never contacts GitHub, and it warns you that you will not hear about new
@@ -233,14 +249,17 @@ pnpm install          # installs frontend deps + the tauri CLI
 pnpm tauri:dev        # dev: astro dev server + debug build
 pnpm tauri:build      # release build + .app + DMG (via scripts/make-dmg.sh,
                       # using plain hdiutil - tauri's own dmg bundler needs
-                      # AppleScript control of Finder and fails headless)
+                      # AppleScript control of Finder and fails headless).
+                      # Unsigned for the updater (--no-sign): no key needed
 pnpm typecheck        # tsc --noEmit + astro check (strict)
 pnpm test             # vitest
 pnpm lint             # eslint
 pnpm vendor:check     # vendored icons/WASM complete, icon names valid
 
 # e2e smoke test (Linux only; needs tauri-driver, xvfb, a debug build and
-# `pnpm astro dev --port 5173` running - the debug binary loads the dev server):
+# `pnpm astro dev --port 5173` running - the debug binary loads the dev server).
+# Quit any running Brainstory first (single-instance lock). The run uses a
+# throwaway data/config dir, kept for inspection when the test fails:
 cd e2e && pnpm install && pnpm test
 ```
 
@@ -272,6 +291,9 @@ cargo install cargo-xwin
 ./scripts/build-windows-local.sh   # -> .../bundle/nsis/Brainstory_*_x64-setup.exe
 ```
 
+The installer it produces carries no updater signature (the script builds with
+`--no-sign` and never loads the release key).
+
 The binary is cross-compiled but never executed locally; runtime verification
 happens via the nightly/release Windows CI builds.
 
@@ -279,7 +301,7 @@ happens via the nightly/release Windows CI builds.
 
 1. From the repository root (cargo must be on `PATH`), bump every version that must
    agree — `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` + `Cargo.lock`, and
-   both `package.json` files:
+   the root `package.json` (`e2e/package.json` carries no version):
 
    ```sh
    node scripts/bump-version.mjs 0.3.0   # semver; a pre-release like 0.3.0-rc.1 works too
@@ -295,7 +317,8 @@ happens via the nightly/release Windows CI builds.
 
 4. The **Release** workflow runs the full CI checks, refuses to build if the tag does
    not match the committed versions, builds all three platforms (signing the updater
-   artifacts with the updater key; the installers themselves are not code-signed), and
+   artifacts with the updater key and checking the signatures against the public key
+   in `tauri.conf.json`; the installers themselves are not code-signed), and
    creates a **draft** GitHub release with the installers, the updater feed
    (`latest.json`), `SHA256SUMS.txt` and build-provenance attestations. Versions with
    a `-` suffix are marked as pre-releases.
