@@ -236,7 +236,13 @@ function RecordButton({
 		voice.retryAfterPermissionError();
 	};
 
+	// The retried transcript is sent like a new recording, so it waits
+	// for everything a new recording waits for: a reply or summary that
+	// is running would overwrite the message or never answer it.
+	const retryLocked = micLocked || isRecording || readyToSend;
+
 	const handleRetryTranscription = (): void => {
+		if (retryLocked) return;
 		clearWarnings();
 		void voice.retryTranscription();
 	};
@@ -434,6 +440,7 @@ function RecordButton({
 				errorMessage={errorMessage}
 				onDismiss={handleDismissWarning}
 				onRetry={canRetryTranscription ? handleRetryTranscription : undefined}
+				retryLocked={retryLocked}
 				secondsRemaining={voice.secondsRemaining - time}
 				isRecording={isRecording}
 			/>

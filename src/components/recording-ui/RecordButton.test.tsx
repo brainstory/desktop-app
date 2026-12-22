@@ -379,6 +379,40 @@ describe("RecordButton", () => {
 			vi.mocked(console.error).mockRestore();
 		});
 
+		it.each([
+			["the coach is replying", { conversationState: CONVERSATION_STATE.WaitingForCoach }],
+			[
+				"a message is about to be sent",
+				{ conversationState: CONVERSATION_STATE.ReadyToSendUserTranscript }
+			],
+			["the summary is being written", { isDisabled: true }]
+		])("holds the transcription retry while %s", async (_when, locked) => {
+			vi.spyOn(console, "error").mockImplementation(() => {});
+			mockInvoke({
+				start_voice_capture: () => null,
+				stop_and_transcribe: () => {
+					throw "connection reset";
+				},
+				retry_last_transcription: () => ({ transcript: "second time lucky" })
+			});
+			const { props, rerender } = renderRecorder();
+			await recordAndStop();
+			rerender(<AudioRecorder {...props} {...locked} />);
+			const retry = screen.getByRole("button", { name: "Try again" });
+			expect(retry).toHaveAttribute("aria-disabled", "true");
+			fireEvent.click(retry);
+			await act(async () => {});
+			expect(callsTo("retry_last_transcription")).toHaveLength(0);
+
+			// the recording is still kept: the retry works once it is over
+			rerender(<AudioRecorder {...props} />);
+			fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+			await act(async () => {});
+			expect(callsTo("retry_last_transcription")).toHaveLength(1);
+			expect(props.onTranscript).toHaveBeenCalledWith("second time lucky");
+			vi.mocked(console.error).mockRestore();
+		});
+
 		it("explains a microphone that was disconnected mid-recording", async () => {
 			vi.spyOn(console, "error").mockImplementation(() => {});
 			const { emit } = captureListen();

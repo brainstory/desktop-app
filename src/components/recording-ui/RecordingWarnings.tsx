@@ -92,6 +92,7 @@ export function RecordingWarnings({
 	errorMessage,
 	onDismiss,
 	onRetry,
+	retryLocked = false,
 	secondsRemaining,
 	isRecording
 }: {
@@ -101,6 +102,8 @@ export function RecordingWarnings({
 	/** given when the failed transcription's recording is still held and
 	 * can be transcribed again */
 	onRetry?: () => void;
+	/** the retry has to wait (the coach is replying, a model is loading) */
+	retryLocked?: boolean;
 	secondsRemaining: number;
 	isRecording: boolean;
 }) {
@@ -119,8 +122,11 @@ export function RecordingWarnings({
 					{warningType === "error" && onRetry && (
 						<button
 							type="button"
-							className="text-sm font-semibold underline hover:no-underline px-2 shrink-0"
-							onClick={onRetry}
+							className="text-sm font-semibold underline hover:no-underline px-2 shrink-0 aria-disabled:opacity-40 aria-disabled:cursor-not-allowed"
+							aria-disabled={retryLocked}
+							onClick={() => {
+								if (!retryLocked) onRetry();
+							}}
 						>
 							Try again
 						</button>
