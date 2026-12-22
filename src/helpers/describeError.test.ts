@@ -117,10 +117,19 @@ describe("describeError", () => {
 			expect(d.action).toContain("smaller model");
 		});
 
-		it("explains a hash mismatch as a damaged download", () => {
-			const d = describeError("hash mismatch: expected abc, got def");
+		it.each([
+			"download failed its integrity check (sha256 abc) - the file was corrupted in transit or changed upstream; please retry",
+			"the copy in /models/x.gguf does not match the pinned model; delete it or re-download"
+		])("explains a damaged model file: %s", (raw) => {
+			const d = describeError(raw);
 			expect(d.kind).toBe("model-file-bad");
 			expect(d.action).toContain("download it again");
+		});
+
+		it("treats a cancelled model load as an outcome, not a failure", () => {
+			const d = describeError("model load cancelled");
+			expect(d.kind).toBe("load-cancelled");
+			expect(d.message).not.toMatch(/fail/i);
 		});
 
 		it("explains a context overflow", () => {

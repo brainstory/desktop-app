@@ -607,6 +607,7 @@ export function ChatSection({
 				<ModelStatusNotice
 					availability={modelAvailability}
 					error={aiStatus.llm.error}
+					modelId={aiStatus.llm.model_id}
 					progress={aiStatus.llm.progress}
 				/>
 				<ChatTopBar

@@ -2,7 +2,7 @@ import { useSnackbar } from "@ds/Snackbar";
 import { useId, useState, type Dispatch, type SetStateAction } from "react";
 import OnOffToggleButton from "@ds/OnOffToggleButton";
 import type { AiSettingsResponse, EngineStatus, ModelStatus } from "@helpers/api/models";
-import { EngineStatusHeader } from "./EngineStatusHeader";
+import { EngineStatusHeader, loadAgain } from "./EngineStatusHeader";
 import { ExternalEndpointFields } from "./ExternalEndpointFields";
 import { ModelList, type ModelListContext } from "./ModelRow";
 
@@ -91,6 +91,7 @@ export function LlmSection({
 				status={status}
 				pending={statusPending}
 				headingId={headingId}
+				onLoad={loadAgain(status, models, modelList.actions.onActivate)}
 			/>
 			<div className="flex gap-2 items-center">
 				<span className="text-sm text-stone-600" id={externalLlmLabelId}>
@@ -161,6 +162,11 @@ export function LlmSection({
 					<p className="text-sm text-stone-500 mt-1">
 						{ctxHelp} Changing this reloads the model.
 					</p>
+					{localModel?.memoryWarning && settings.llmCtxTokens !== 0 && (
+						<p className="text-sm text-amber-700 mt-1">
+							{localModel.memoryWarning}. A smaller window needs less.
+						</p>
+					)}
 				</div>
 			)}
 		</section>

@@ -8,6 +8,7 @@ export type ErrorKind =
 	| "stt-missing"
 	| "model-missing"
 	| "model-loading"
+	| "load-cancelled"
 	| "cancelled"
 	| "external-endpoint"
 	| "external-speech"
@@ -63,6 +64,14 @@ export function describeError(error: unknown): DescribedError {
 			kind: "model-loading",
 			message: "The AI model is still loading.",
 			action: "Give it a moment and try again."
+		};
+	}
+	// the user pressed Cancel on a loading model: an outcome, no failure
+	if (raw.includes("model load cancelled")) {
+		return {
+			kind: "load-cancelled",
+			message: "Loading the AI model was cancelled.",
+			action: "Try again when you want to load it."
 		};
 	}
 	if (isGenerationCancelled(raw)) {
@@ -137,7 +146,10 @@ export function describeError(error: unknown): DescribedError {
 			action: "Try a smaller model or a smaller context window under Settings > AI Models."
 		};
 	}
-	if (raw.includes("hash mismatch") || raw.includes("does not match the pinned model")) {
+	if (
+		raw.includes("failed its integrity check") ||
+		raw.includes("does not match the pinned model")
+	) {
 		return {
 			kind: "model-file-bad",
 			message: "A downloaded model file is damaged or incomplete.",

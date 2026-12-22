@@ -5,16 +5,20 @@ import { $downloads } from "@components/global/downloadStore";
 import { aiSettingsHref, safeHref } from "@helpers/helpers";
 import { invokeCommand } from "@src/tauri/invoke";
 import { describeError } from "@helpers/describeError";
+import { activateModelApi } from "@helpers/api/models";
 
 /** One-line chat notice for a language model that can't answer (yet). */
 export function ModelStatusNotice({
 	availability,
 	error,
+	modelId,
 	progress
 }: {
 	availability: LlmAvailability;
 	/** the backend's load error, for the "error" state */
 	error?: string;
+	/** the model the status is about: what "load it" loads */
+	modelId?: string;
 	/** the load progress 0..1, while loading */
 	progress?: number;
 }) {
@@ -79,9 +83,36 @@ export function ModelStatusNotice({
 			described && described.kind !== "unknown"
 				? `${described.message} ${described.action ?? ""}`.trim()
 				: null;
+		const load = (label: string) =>
+			modelId !== undefined && (
+				<button
+					type="button"
+					className="underline font-semibold"
+					onClick={() => {
+						// how it goes arrives as status events, which
+						// replace this notice
+						activateModelApi(modelId).catch((err) =>
+							console.error("failed to load the model", err)
+						);
+					}}
+				>
+					{label}
+				</button>
+			);
+		if (described?.kind === "load-cancelled") {
+			return (
+				<p role="status" className={`${boxStyle} text-stone-600 bg-stone-100`}>
+					{described.message} {load("Load it now")}{" "}
+					<a className="underline" href={settingsHref}>
+						AI Models
+					</a>
+				</p>
+			);
+		}
 		return (
 			<p role="status" className={`${boxStyle} text-amber-900 bg-amber-50`}>
 				The AI model failed to load{friendly ? `: ${friendly}` : error ? `: ${error}` : "."}{" "}
+				{load("Try again")}{" "}
 				<a className="underline font-semibold" href={settingsHref}>
 					Check Settings &gt; AI Models
 				</a>

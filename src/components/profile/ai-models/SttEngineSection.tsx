@@ -8,7 +8,7 @@ import type {
 	EngineStatus,
 	ModelStatus
 } from "@helpers/api/models";
-import { EngineStatusHeader } from "./EngineStatusHeader";
+import { EngineStatusHeader, loadAgain } from "./EngineStatusHeader";
 import { ExternalEndpointFields } from "./ExternalEndpointFields";
 import { ModelList, type ModelListContext } from "./ModelRow";
 import { localeLabel } from "./format";
@@ -181,6 +181,7 @@ export function SttEngineSection({
 				status={status}
 				pending={statusPending}
 				headingId={headingId}
+				onLoad={loadAgain(status, models, modelList.actions.onActivate)}
 			/>
 			<div className="flex gap-2 items-center">
 				<span className="text-sm text-stone-600" id={externalLabelId}>
