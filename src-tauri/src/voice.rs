@@ -21,6 +21,10 @@ const NO_AUDIO_CAPTURED: &str = "no audio captured";
 /// microphone was open: nothing is recording and nobody is left to stop
 /// it, so the device is released again.
 const CAPTURE_ABANDONED: &str = "recording was abandoned before the microphone opened";
+/// A microphone test asked for while something else is recording.
+const MIC_IN_USE: &str = "a recording is in progress";
+/// A microphone test whose capture was taken over or abandoned.
+const MIC_TEST_INTERRUPTED: &str = "the microphone test was interrupted";
 
 /// The device produced nothing but digital zeros. macOS hands exactly
 /// that to an app without microphone permission (the stream opens and
@@ -176,11 +180,24 @@ struct Capture {
 	/// the page generation (see PAGE_GENERATION) that started this
 	/// capture: only that generation may stop it and receive the WAV
 	generation: u64,
+	/// what the capture is for (see [`Purpose`])
+	purpose: Purpose,
 	sample_rate: u32,
 	sink: Arc<CaptureSink>,
 	/// dropping the capture disconnects the channel, which ends the
 	/// watchdog thread
 	_watchdog: mpsc::Sender<()>,
+}
+
+/// Who a capture belongs to. The settings page's two-second microphone
+/// test shares the one slot with real recordings, but never their audio:
+/// a recording started meanwhile takes the slot over instead of joining
+/// the test's capture (which would end under it), and neither kind of
+/// stop takes the other's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+	Recording,
+	MicTest,
 }
 
 /// The one capture slot.
@@ -193,8 +210,19 @@ enum Slot {
 	/// start, once the device is open, whether the slot is still its own.
 	Starting {
 		id: u64,
+		purpose: Purpose,
 	},
 	Active(Capture),
+}
+
+impl Slot {
+	fn purpose(&self) -> Option<Purpose> {
+		match self {
+			Slot::Idle => None,
+			Slot::Starting { purpose, .. } => Some(*purpose),
+			Slot::Active(capture) => Some(capture.purpose),
+		}
+	}
 }
 
 static CAPTURE: Mutex<Slot> = Mutex::new(Slot::Idle);
@@ -585,7 +613,7 @@ struct StartGuard {
 impl Drop for StartGuard {
 	fn drop(&mut self) {
 		let mut slot = lock_slot();
-		if matches!(*slot, Slot::Starting { id } if id == self.id) {
+		if matches!(*slot, Slot::Starting { id, .. } if id == self.id) {
 			*slot = Slot::Idle;
 		}
 		drop(slot);
@@ -650,8 +678,46 @@ pub fn start_capture() -> Result<(), String> {
 /// opened, and when the page went away - before this ran (the command
 /// sat queued past a page load) or while the device was opening - in
 /// which case nothing is left recording.
+///
+/// A microphone test in progress is no recording: it is cut short and
+/// this start gets a capture of its own.
 pub fn start_capture_for(generation: u64) -> Result<(), String> {
-	let id = {
+	start_as(Purpose::Recording, generation).map(|_| ())
+}
+
+/// The two-second microphone test's capture. Unlike a recording's start
+/// it refuses when the microphone is already in use. The returned id is
+/// what [`stop_mic_test`] takes: whatever else records by then is not
+/// the test's to stop.
+pub fn start_mic_test(generation: u64) -> Result<u64, String> {
+	match start_as(Purpose::MicTest, generation) {
+		Ok(Some(id)) => Ok(id),
+		Ok(None) => Err(MIC_IN_USE.into()),
+		Err(e) if e == CAPTURE_ABANDONED => Err(MIC_TEST_INTERRUPTED.into()),
+		Err(e) => Err(e),
+	}
+}
+
+/// Stop the microphone test's own capture `id`. Errors when it is gone:
+/// a recording took the microphone over, or the page went away.
+pub fn stop_mic_test(id: u64) -> Result<Vec<u8>, String> {
+	let mut slot = lock_slot();
+	if !matches!(&*slot, Slot::Active(capture) if capture.id == id) {
+		return Err(MIC_TEST_INTERRUPTED.into());
+	}
+	let taken = std::mem::replace(&mut *slot, Slot::Idle);
+	drop(slot);
+	let Slot::Active(capture) = taken else {
+		unreachable!("matched as active under the same lock");
+	};
+	finish_capture(capture)
+}
+
+/// Claim the slot for `purpose` and open the device. `Ok(None)` when a
+/// capture is already running (or starting) that this start does not
+/// replace, else the new capture's id.
+fn start_as(purpose: Purpose, generation: u64) -> Result<Option<u64>, String> {
+	let (id, replaced) = {
 		let mut slot = lock_slot();
 		// Checked under the slot lock, where abandon_capture bumps it: a
 		// start issued by a page that is gone must not open a microphone
@@ -659,23 +725,30 @@ pub fn start_capture_for(generation: u64) -> Result<(), String> {
 		if PAGE_GENERATION.load(Ordering::SeqCst) != generation {
 			return Err(CAPTURE_ABANDONED.into());
 		}
-		if !matches!(*slot, Slot::Idle) {
-			return Ok(());
+		match slot.purpose() {
+			None => {}
+			Some(Purpose::MicTest) if purpose == Purpose::Recording => {}
+			Some(_) => return Ok(None),
 		}
 		let id = NEXT_START_ID.fetch_add(1, Ordering::Relaxed);
-		*slot = Slot::Starting { id };
-		id
+		(
+			id,
+			std::mem::replace(&mut *slot, Slot::Starting { id, purpose }),
+		)
 	};
 	let _settle = StartGuard { id };
+	// a replaced microphone test: its device is stopped outside the lock,
+	// and before the same one is opened again
+	drop(replaced);
 
 	check_microphone_permission()?;
 	let opened = open_input_stream()?;
 
 	let mut slot = lock_slot();
-	if !matches!(*slot, Slot::Starting { id: current } if current == id) {
+	if !matches!(*slot, Slot::Starting { id: current, .. } if current == id) {
 		// abandoned while the device was opening (abandon_capture emptied
-		// the slot and bumped the generation): release the device again,
-		// outside the lock
+		// the slot and bumped the generation), or a microphone test that a
+		// recording replaced: release the device again, outside the lock
 		drop(slot);
 		drop(opened);
 		return Err(CAPTURE_ABANDONED.into());
@@ -695,11 +768,12 @@ pub fn start_capture_for(generation: u64) -> Result<(), String> {
 		id,
 		stream,
 		generation,
+		purpose,
 		sample_rate,
 		sink,
 		_watchdog: release_tx,
 	});
-	Ok(())
+	Ok(Some(id))
 }
 
 /// The page that owns the microphone is going away (new page load,
@@ -738,13 +812,20 @@ pub fn stop_capture() -> Result<Vec<u8>, String> {
 	// started in the meantime.
 	let caller_generation = PAGE_GENERATION.load(Ordering::SeqCst);
 	let mut slot = lock_slot();
-	while matches!(*slot, Slot::Starting { .. }) {
+	while matches!(
+		*slot,
+		Slot::Starting {
+			purpose: Purpose::Recording,
+			..
+		}
+	) {
 		slot = CAPTURE_CHANGED
 			.wait(slot)
 			.unwrap_or_else(|e| e.into_inner());
 	}
 	let capture_generation = match &*slot {
-		Slot::Active(capture) => Some(capture.generation),
+		Slot::Active(capture) if capture.purpose == Purpose::Recording => Some(capture.generation),
+		// idle, or a microphone test, which is not this caller's to take
 		_ => None,
 	};
 	if resolve_stop(capture_generation, caller_generation) == StopDecision::NotRecording {
@@ -762,10 +843,16 @@ pub fn stop_capture() -> Result<Vec<u8>, String> {
 		drop(stale);
 		return Err(NOT_RECORDING.to_string());
 	}
-	let Slot::Active(mut capture) = std::mem::replace(&mut *slot, Slot::Idle) else {
+	let Slot::Active(capture) = std::mem::replace(&mut *slot, Slot::Idle) else {
 		unreachable!("resolve_stop only proceeds with an active capture");
 	};
 	drop(slot);
+	finish_capture(capture)
+}
+
+/// Release the device of a capture taken out of the slot and convert
+/// what it recorded.
+fn finish_capture(mut capture: Capture) -> Result<Vec<u8>, String> {
 	// stops the device (outside the lock); the callbacks are done after it
 	drop(capture.stream.take());
 
@@ -1048,9 +1135,76 @@ mod preferred_device_tests {
 mod generation_tests {
 	use std::sync::atomic::Ordering;
 
-	use super::{abandon_capture, resolve_stop, stop_capture, Slot, StopDecision, PAGE_GENERATION};
+	use super::{
+		abandon_capture, resolve_stop, stop_capture, Purpose, Slot, StopDecision, PAGE_GENERATION,
+	};
 
 	static LIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+	fn recording_start(id: u64) -> Slot {
+		Slot::Starting {
+			id,
+			purpose: Purpose::Recording,
+		}
+	}
+
+	/// A running capture without a device, holding `samples` at 16 kHz.
+	fn active(id: u64, purpose: Purpose, samples: &[f32]) -> Slot {
+		let sink = super::CaptureSink::new(16_000, 1);
+		sink.push(samples.iter().copied());
+		Slot::Active(super::Capture {
+			id,
+			stream: None,
+			generation: super::current_page_generation(),
+			purpose,
+			sample_rate: 16_000,
+			sink: std::sync::Arc::new(sink),
+			_watchdog: std::sync::mpsc::channel().0,
+		})
+	}
+
+	#[test]
+	fn a_mic_test_never_takes_a_recording_that_replaced_it() {
+		let _live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+		let test_id = u64::MAX - 10;
+		// the undisturbed test gets its own audio
+		*super::lock_slot() = active(test_id, Purpose::MicTest, &[0.5; 1600]);
+		assert!(super::stop_mic_test(test_id).is_ok());
+		assert!(!super::is_capturing());
+
+		// a recording took the slot over while the test slept
+		*super::lock_slot() = active(test_id + 1, Purpose::Recording, &[0.5; 1600]);
+		assert_eq!(
+			super::stop_mic_test(test_id).unwrap_err(),
+			super::MIC_TEST_INTERRUPTED
+		);
+		assert!(super::is_capturing(), "the recording goes on");
+		// and a test cannot start beside it
+		assert_eq!(
+			super::start_mic_test(super::current_page_generation()).unwrap_err(),
+			super::MIC_IN_USE
+		);
+		assert!(stop_capture().is_ok(), "its owner still gets it");
+	}
+
+	#[test]
+	fn a_recording_replaces_a_running_mic_test_instead_of_joining_it() {
+		let _live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+		let test_id = u64::MAX - 20;
+		*super::lock_slot() = active(test_id, Purpose::MicTest, &[0.5; 1600]);
+		// a stop with only the test running: there is no recording
+		assert_eq!(stop_capture().unwrap_err(), "not recording");
+		assert!(super::is_capturing(), "the test goes on");
+		// Whether or not this machine has a microphone (the start fails
+		// without one), the test's capture is no longer the live one: the
+		// old "already recording, fine" answer left it in the slot.
+		let _ = super::start_capture_for(super::current_page_generation());
+		assert_eq!(
+			super::stop_mic_test(test_id).unwrap_err(),
+			super::MIC_TEST_INTERRUPTED
+		);
+		abandon_capture();
+	}
 
 	#[test]
 	fn abandon_bumps_the_generation_and_a_late_stop_is_not_recording() {
@@ -1082,7 +1236,7 @@ mod generation_tests {
 		drop(held);
 		assert!(!super::is_capturing());
 		// a start that is opening the device counts as a recording
-		*super::lock_slot() = Slot::Starting { id: u64::MAX };
+		*super::lock_slot() = recording_start(u64::MAX);
 		assert!(super::is_capturing());
 		*super::lock_slot() = Slot::Idle;
 	}
@@ -1093,7 +1247,7 @@ mod generation_tests {
 		// a start has claimed the slot and is opening the device (which
 		// can take seconds) - without holding the lock
 		let id = u64::MAX - 1;
-		*super::lock_slot() = Slot::Starting { id };
+		*super::lock_slot() = recording_start(id);
 		let settle = super::StartGuard { id };
 		let before = PAGE_GENERATION.load(Ordering::SeqCst);
 
@@ -1127,7 +1281,7 @@ mod generation_tests {
 	fn a_failed_start_frees_the_slot_and_wakes_a_waiting_stop() {
 		let _live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
 		let id = u64::MAX - 2;
-		*super::lock_slot() = Slot::Starting { id };
+		*super::lock_slot() = recording_start(id);
 		let stop = std::thread::spawn(stop_capture);
 		std::thread::sleep(std::time::Duration::from_millis(50));
 		// the device could not be opened: the start returns its error

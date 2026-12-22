@@ -250,22 +250,12 @@ pub async fn set_input_device(app: tauri::AppHandle, name: Option<String>) -> Re
 #[tauri::command]
 pub async fn test_input_device() -> Result<serde_json::Value, String> {
 	tauri::async_runtime::spawn_blocking(|| {
-		// a live capture (an idea being recorded) must not be stopped and
-		// its audio consumed by a two-second mic test
-		if crate::voice::is_capturing() {
-			return Err("a recording is in progress".into());
-		}
-		// The test owns its capture only within the page generation it
-		// started under: a page load during the two seconds abandons the
-		// test capture and bumps the generation, and whatever records
-		// after that belongs to the new page.
-		let generation = crate::voice::current_page_generation();
-		crate::voice::start_capture_for(generation)?;
+		// The test owns exactly the capture it starts: it refuses while an
+		// idea is being recorded, and a recording started during the two
+		// seconds (or after a page load) is never stopped by it.
+		let test = crate::voice::start_mic_test(crate::voice::current_page_generation())?;
 		std::thread::sleep(std::time::Duration::from_millis(2_000));
-		if !mic_test_may_stop(generation, crate::voice::current_page_generation()) {
-			return Err("the microphone test was interrupted".into());
-		}
-		let wav = crate::voice::stop_capture()?;
+		let wav = crate::voice::stop_mic_test(test)?;
 		let samples = crate::stt::wav_to_samples(&wav)?;
 		let peak = samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
 		// a healthy voice lands well above 0.05; digital silence is ~0
@@ -273,15 +263,6 @@ pub async fn test_input_device() -> Result<serde_json::Value, String> {
 	})
 	.await
 	.map_err(|e| e.to_string())?
-}
-
-/// Whether the microphone test may stop the current capture: only while
-/// the page generation it started under is still the current one. After
-/// a page load the test's own capture is already gone (abandoned), and
-/// `stop_capture` - which reads the generation when it is called - would
-/// take a recording the new page started in the meantime.
-fn mic_test_may_stop(started_under: u64, current: u64) -> bool {
-	started_under == current
 }
 
 /// Replace an idea's summary with a manually edited one. The structured
@@ -729,8 +710,8 @@ fn title_from_result(result: &str) -> String {
 #[cfg(test)]
 mod tests {
 	use super::{
-		draft_title, enabled_log_ids, ensure_title_fits, ensure_within, mic_test_may_stop,
-		store_new_idea, title_for_update, title_from_result, NewIdeaFields, MAX_TITLE_CHARS,
+		draft_title, enabled_log_ids, ensure_title_fits, ensure_within, store_new_idea,
+		title_for_update, title_from_result, NewIdeaFields, MAX_TITLE_CHARS,
 	};
 	use crate::types::IdeaType;
 	use crate::AppState;
@@ -901,14 +882,6 @@ mod tests {
 			state.db.get_daily_status().expect("status").intent_idea_id,
 			Some("intent".to_string())
 		);
-	}
-
-	#[test]
-	fn the_mic_test_only_stops_a_capture_of_its_own_page_generation() {
-		assert!(mic_test_may_stop(7, 7));
-		// a page load in between abandoned the test capture: whatever is
-		// recording now is the new page's
-		assert!(!mic_test_may_stop(7, 8));
 	}
 
 	#[test]
