@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { mockInvoke } from "@src/test/mock-tauri";
+import { failOnUnexpectedInvokes, mockInvoke } from "@src/test/mock-tauri";
 import { REACTIONS } from "@src/const";
 
 import { getReactionsApi, toggleCommentReactionApi, toggleSectionReactionApi } from "./reactions";
+
+// a wrapper that sends a command the test did not route is a bug here
+failOnUnexpectedInvokes();
 
 describe("reaction API wrappers", () => {
 	it("get_reactions sends the idea id and passes sections and comments through", async () => {
