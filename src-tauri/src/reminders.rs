@@ -154,7 +154,19 @@ async fn tick_in_zone(app: &AppHandle, zone: Option<Tz>) -> Duration {
 	.map_err(|e| e.to_string())
 	.and_then(|sent| sent);
 	if let Err(e) = shown {
-		log::warn!("reminder notification failed to show: {e}");
+		// A reminder nobody saw must not count as today's reminder:
+		// leave LAST_FIRED unset and try again shortly. Bounded, so a
+		// permanently refused notification (denied permission) does not
+		// retry all day.
+		let retry = {
+			let mut attempts = FAILED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+			retry_after_failed_send(&mut attempts, &today)
+		};
+		if retry {
+			log::warn!("reminder notification failed to show, retrying later: {e}");
+			return SEND_RETRY_DELAY;
+		}
+		log::error!("reminder notification failed to show {MAX_SEND_ATTEMPTS} times, giving up for today: {e}");
 	}
 	// record the firing off the async worker too (same blocking-DB
 	// rule). A failed write leaves LAST_FIRED unset, so the next wake
@@ -174,6 +186,27 @@ async fn tick_in_zone(app: &AppHandle, zone: Option<Tz>) -> Duration {
 		log::error!("failed to record the fired reminder: {e}");
 	}
 	until_next_due(zone, Timestamp::now(), hour, minute).min(MAX_SLEEP)
+}
+
+/// How many times one day's reminder is sent before a refusing
+/// notification backend is accepted as today's answer.
+const MAX_SEND_ATTEMPTS: u32 = 3;
+
+/// How long the loop waits before re-sending a reminder that failed.
+const SEND_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
+
+/// Failed sends so far: (the day they belong to, how many).
+static FAILED_SENDS: std::sync::Mutex<(String, u32)> = std::sync::Mutex::new((String::new(), 0));
+
+/// Count one failed send for `today` and decide whether the reminder is
+/// tried again (true) or the day is given up on and recorded as handled
+/// (false). A new day starts a new count.
+fn retry_after_failed_send(attempts: &mut (String, u32), today: &str) -> bool {
+	if attempts.0 != today {
+		*attempts = (today.to_string(), 0);
+	}
+	attempts.1 += 1;
+	attempts.1 < MAX_SEND_ATTEMPTS
 }
 
 /// What the DB phase of a tick decided.
@@ -461,6 +494,23 @@ mod tests {
 		)
 		.await;
 		assert!(woke.is_ok(), "the wake-up was lost");
+	}
+
+	#[test]
+	fn a_failed_send_is_retried_a_bounded_number_of_times_per_day() {
+		let mut attempts = (String::new(), 0);
+		// the first failures leave the day open for another try
+		for _ in 1..super::MAX_SEND_ATTEMPTS {
+			assert!(super::retry_after_failed_send(&mut attempts, "2026-09-30"));
+		}
+		// the last one gives up, so the day is recorded and the loop
+		// stops re-sending into a backend that keeps refusing
+		assert!(!super::retry_after_failed_send(&mut attempts, "2026-09-30"));
+		// a new day starts over
+		assert!(super::retry_after_failed_send(&mut attempts, "2026-10-01"));
+		assert_eq!(attempts, ("2026-10-01".to_string(), 1));
+		// the retry must come back before the loop's idle cap
+		assert!(super::SEND_RETRY_DELAY < super::MAX_SLEEP);
 	}
 
 	#[test]
