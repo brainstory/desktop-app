@@ -4,9 +4,10 @@ import {
 	isOwnIdea,
 	parseHeadingIndex,
 	stripNotesSection,
-	stripResultPreview,
-	cardSummaryPreview
+	cardSummaryPreview,
+	draftSummaryOf
 } from "./ideas";
+import { ASK_A_DIFFERENT_QUESTION } from "@src/const";
 
 describe("cardSummaryPreview", () => {
 	it("returns an empty string for missing or non-string input", () => {
@@ -26,40 +27,59 @@ describe("cardSummaryPreview", () => {
 		expect(out.length).toBeLessThanOrEqual(221); // 220 chars + ellipsis
 		expect(out.endsWith("…")).toBe(true);
 	});
+	// the documents the result prompts produce: "# title" plus "##"
+	// sections, with or without blank lines between them
+	it.each([
+		[
+			"# Weekly Cooking Night\n\n## The idea\nOne shared table.\n\n## Why it matters\n- I barely know my neighbors.",
+			"The idea One shared table. Why it matters I barely know my neighbors."
+		],
+		["# Title\n## Section\nBody text here", "Section Body text here"],
+		["# T\n\n### Sub\nBody", "Sub Body"],
+		["just one line", "just one line"]
+	])("cleans %j once, leaving no markers behind", (doc, preview) => {
+		expect(cardSummaryPreview(doc)).toBe(preview);
+		// a card that cleans the stored preview again must not change it
+		expect(cardSummaryPreview(preview)).toBe(preview);
+	});
+
+	it("does not add an ellipsis when nothing was cut", () => {
+		const exact = "a".repeat(220);
+		expect(cardSummaryPreview(exact)).toBe(exact);
+	});
+
+	it("never cuts through an emoji", () => {
+		// the 220th UTF-16 unit falls inside the surrogate pair
+		const out = cardSummaryPreview("a".repeat(219) + "😀" + " tail".repeat(10));
+		expect(out).toBe("a".repeat(219) + "😀…");
+		expect(out.isWellFormed()).toBe(true);
+	});
 });
 
-describe("stripResultPreview", () => {
-	it("returns an empty string for missing or non-string input", () => {
-		expect(stripResultPreview(undefined)).toBe("");
-		expect(stripResultPreview(null)).toBe("");
-		expect(stripResultPreview("")).toBe("");
-		expect(stripResultPreview(42)).toBe("");
+describe("draftSummaryOf", () => {
+	const user = (content: string) => ({ role: "user", content });
+	const assistant = (content: string) => ({ role: "assistant", content });
+
+	it("is the last thing the user said in an unfinished session", () => {
+		expect(draftSummaryOf("", [user("first"), assistant("q?"), user("second")])).toBe("second");
+		expect(draftSummaryOf(null, [assistant("q?")])).toBeUndefined();
+		expect(draftSummaryOf(undefined, null)).toBeUndefined();
 	});
 
-	it("drops the title line before the first blank line", () => {
-		expect(stripResultPreview("Title\n\nBody text")).toBe("Body text");
+	it("is undefined for a finished idea", () => {
+		expect(draftSummaryOf("# Done", [user("first")])).toBeUndefined();
 	});
 
-	it("strips a leading ## from the body", () => {
-		expect(stripResultPreview("Title\n\n## Section\nMore")).toBe("Section More");
-	});
-
-	it("collapses newlines to spaces", () => {
-		expect(stripResultPreview("Title\n\nline one\nline two")).toBe("line one line two");
-	});
-
-	it("appends the ellipsis only when content is actually cut off", () => {
-		const long = "Title\n\n" + "x".repeat(150);
-		const preview = stripResultPreview(long);
-		expect(preview.endsWith("...")).toBe(true);
-		expect(preview.length).toBeLessThan(110);
-
-		const short = "Title\n\nshort body";
-		expect(stripResultPreview(short)).toBe("short body");
-	});
-
-	it("treats a result without a blank line as the whole body", () => {
-		expect(stripResultPreview("just one line")).toBe("just one line");
+	it("skips blank turns and the ask-a-different-question sentinel", () => {
+		const transcript = [
+			user("what I really said"),
+			assistant("q1?"),
+			user(ASK_A_DIFFERENT_QUESTION),
+			assistant("q2?"),
+			user("   ")
+		];
+		expect(draftSummaryOf("", transcript)).toBe("what I really said");
+		expect(draftSummaryOf("", [user(ASK_A_DIFFERENT_QUESTION)])).toBeUndefined();
 	});
 });
 
@@ -88,7 +108,11 @@ describe("stripNotesSection", () => {
 	});
 
 	it("uses the last notes heading, mirroring the backend's rebuild", () => {
-		expect(stripNotesSection("a\n\n## Notes\nold")).toBe("a");
+		// the document has a section of its own called Notes; only the
+		// rebuilt notes section (always last) goes
+		expect(stripNotesSection("a\n\n## Notes\nmine\n\n## More\nb\n\n## Notes\nold")).toBe(
+			"a\n\n## Notes\nmine\n\n## More\nb"
+		);
 	});
 });
 

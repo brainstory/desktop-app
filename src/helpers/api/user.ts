@@ -1,5 +1,5 @@
 import { invokeCommand } from "@src/tauri/invoke";
-import { draftSummaryOf, stripResultPreview } from "@helpers/ideas";
+import { draftSummaryOf, cardSummaryPreview } from "@helpers/ideas";
 import type { DailyStatus, IdeaListItem } from "@src/types";
 import type { DailyStatus as RawDailyStatus } from "@src/tauri/generated/DailyStatus";
 import type { IdeaItem } from "@src/tauri/generated/IdeaItem";
@@ -39,9 +39,8 @@ function toIdeaListItem(idea: IdeaItem): IdeaListItem {
 		id: idea.id,
 		type: idea.type,
 		title: idea?.title,
-		summaryPreview: stripResultPreview(idea?.result),
-		// explicit draft flag: the old "summaryPreview === '...'" sentinel
-		// could never match (stripResultPreview never returns '...')
+		summaryPreview: cardSummaryPreview(idea?.result),
+		// explicit draft flag (an empty preview does not mean "draft")
 		isDraft: !idea?.result,
 		createdAt: idea?.created_at,
 		creatorEmail: idea?.creator_email,

@@ -1,5 +1,6 @@
 import type { CreatorInfo } from "@src/types";
-import { CHAT_TYPE } from "@src/const";
+import { ASK_A_DIFFERENT_QUESTION, CHAT_TYPE } from "@src/const";
+import { truncateGraphemes } from "./helpers";
 import { QUERY_PARAMS } from "@src/tauri/commands";
 
 /** The chat link for a continuation session: a new one on `parentId`,
@@ -99,15 +100,19 @@ function normalizeHeading(heading: string): string {
 		.toLowerCase();
 }
 
+/** How many characters of body text a card preview keeps. */
+const CARD_PREVIEW_MAX = 220;
+
 /**
- * Distill a result document into a short preview line (library grid,
- * feedback cards).
- * Total (never crashes on missing/empty results) and pure, so it can be
- * unit-tested.
+ * Body text for a card (library grid, branches, feedback): the result
+ * document without its `#` title line or markdown markers, on one line.
+ * This is the one place a preview is cleaned - the mappers store its
+ * output as `summaryPreview` and cards render that as is (it works on
+ * the document's lines, so it must see the raw document, not text that
+ * was already flattened). Capped so the 300-character SQL preview window
+ * always suffices (the card clamps to two lines regardless).
+ * Total (never crashes on missing/empty results) and pure.
  */
-/** Body text for the library card: the document without its `#` title
- * line or markdown markers, capped so the 300-character SQL preview
- * window always suffices (the card clamps to two lines regardless). */
 export function cardSummaryPreview(str: unknown): string {
 	if (typeof str !== "string" || str === "") return "";
 	const lines = str
@@ -131,26 +136,14 @@ export function cardSummaryPreview(str: unknown): string {
 		.join(" ")
 		.replace(/\s+/g, " ")
 		.trim();
-	return text.length > 220 ? `${text.slice(0, 220).trimEnd()}…` : text;
-}
-
-export function stripResultPreview(str: unknown): string {
-	// remove the first line before the first \n\n,
-	// and if the next line starts with ##, remove the ##
-	// then replace all newlines with spaces
-	if (typeof str !== "string" || str === "") return "";
-	const removedFirstLine = str.includes("\n\n") ? str.substring(str.indexOf("\n\n") + 2) : str;
-	const removedFirstLineAndHash = removedFirstLine.replace(/^##/, "");
-	const removedNewLines = removedFirstLineAndHash.replace(/\n/g, " ");
-	const trimmed = removedNewLines.trim();
-	if (!trimmed) return "";
-	// only append the ellipsis when something was actually cut off
-	return trimmed.length > 100 ? trimmed.substring(0, 100).trim() + "..." : trimmed;
+	// cut by user-perceived characters, never through an emoji
+	const cut = truncateGraphemes(text, CARD_PREVIEW_MAX);
+	return cut.length < text.length ? `${cut.trimEnd()}…` : text;
 }
 
 /**
- * Preview line for an unfinished (draft) session: its last non-empty user
- * message. `undefined` for a finished idea (non-empty result) or a draft
+ * Preview line for an unfinished (draft) session: the last thing the user
+ * actually said (blank turns and the skip-question sentinel do not count). `undefined` for a finished idea (non-empty result) or a draft
  * with nothing said yet.
  */
 export function draftSummaryOf(
@@ -158,8 +151,16 @@ export function draftSummaryOf(
 	transcript: { role: string; content: string }[] | null | undefined
 ): string | undefined {
 	if (result) return undefined;
-	return transcript?.filter((message) => message.role === "user" && message.content !== "").pop()
-		?.content;
+	// the "ask a different question" sentinel is recorded as a user turn
+	// but is not something the user said
+	return transcript
+		?.filter(
+			(message) =>
+				message.role === "user" &&
+				message.content.trim() !== "" &&
+				message.content !== ASK_A_DIFFERENT_QUESTION
+		)
+		.pop()?.content;
 }
 
 /** The finished feedback (it has a result): what feedback counts and

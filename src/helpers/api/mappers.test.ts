@@ -82,7 +82,7 @@ describe("getIdeaChildrenApi", () => {
 				itemIndex: 0
 			}
 		]);
-		// first line (before \n\n) dropped, leading ## stripped
+		// title line dropped, heading markers stripped
 		expect(children[0]!.summaryPreview).toBe("Point one body text");
 		expect(children[0]!.isDraft).toBe(false);
 	});
@@ -340,6 +340,26 @@ describe("getIdeaChildrenApi malformed structured feedback", () => {
 });
 
 describe("getAllIdeasApi", () => {
+	it("stores a card preview with the title and every markdown marker removed", async () => {
+		mockInvoke({
+			get_all_ideas: () => ({
+				ideas: [
+					{
+						id: "i1",
+						result: "# Weekly Cooking Night\n\n## The idea\nOne shared table.\n\n## Why it matters\n- I barely know my neighbors."
+					},
+					// no blank line after the title: the body must survive
+					{ id: "i2", result: "# Title\n## Section\nBody text here" }
+				]
+			})
+		});
+		const ideas = await getAllIdeasApi();
+		expect(ideas[0]!.summaryPreview).toBe(
+			"The idea One shared table. Why it matters I barely know my neighbors."
+		);
+		expect(ideas[1]!.summaryPreview).toBe("Section Body text here");
+	});
+
 	it("sets isDraft and draftSummary from the last user message", async () => {
 		mockInvoke({
 			get_all_ideas: () => ({

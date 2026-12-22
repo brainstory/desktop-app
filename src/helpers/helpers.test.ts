@@ -2,10 +2,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	callApiWithRetry,
 	formatISO8601ToHumanReadable,
+	initialOf,
 	isModerationError,
 	normalizeApiError,
 	parseBackendUtc,
-	safeHref
+	safeHref,
+	truncateGraphemes
 } from "./helpers";
 import { isTransientTranscriptionError } from "@components/recording-ui/transcription";
 
@@ -258,5 +260,40 @@ describe("safeHref", () => {
 		expect(safeHref("dashboard")).toBeNull(); // bare relative
 		expect(safeHref("")).toBeNull();
 		expect(safeHref("vbscript:x")).toBeNull();
+	});
+});
+
+describe("truncateGraphemes", () => {
+	it("returns short text unchanged", () => {
+		expect(truncateGraphemes("abc", 3)).toBe("abc");
+		expect(truncateGraphemes("", 5)).toBe("");
+	});
+
+	it("counts user-perceived characters, not UTF-16 units", () => {
+		expect(truncateGraphemes("abcdef", 3)).toBe("abc");
+		// substring(0, 3) would end in a lone surrogate
+		expect(truncateGraphemes("ab😀cd", 3)).toBe("ab😀");
+		expect(truncateGraphemes("ab😀cd", 3).isWellFormed()).toBe(true);
+		// a family emoji (joined code points) and a flag stay whole
+		expect(truncateGraphemes("👨‍👩‍👧🇩🇪x", 2)).toBe("👨‍👩‍👧🇩🇪");
+	});
+});
+
+describe("initialOf", () => {
+	it("is the upper-cased first character of the trimmed name", () => {
+		expect(initialOf("  ada lovelace")).toBe("A");
+		expect(initialOf("élodie")).toBe("É");
+	});
+
+	it("keeps a leading emoji whole", () => {
+		// charAt(0) is half of the surrogate pair
+		expect(initialOf("😀 Ada")).toBe("😀");
+		expect(initialOf("🇩🇪 Team")).toBe("🇩🇪");
+	});
+
+	it("falls back for a missing or blank name", () => {
+		expect(initialOf(null)).toBe("?");
+		expect(initialOf("   ")).toBe("?");
+		expect(initialOf(undefined, "You")).toBe("Y");
 	});
 });

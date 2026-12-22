@@ -7,7 +7,7 @@ import type { IdeaItem } from "@src/tauri/generated/IdeaItem";
 
 import { safeParse } from "valibot";
 import { FeedbackItemSchema, ResultSectionsSchema, StructuredFeedbackSchema } from "./schemas";
-import { draftSummaryOf, stripResultPreview } from "@helpers/ideas";
+import { draftSummaryOf, cardSummaryPreview } from "@helpers/ideas";
 
 /** Validate a stored result document; null for absent or malformed. */
 function parseResultJson(blob: IdeaItem["result_json"], ideaId: string): IdeaDetail["resultJson"] {
@@ -99,7 +99,7 @@ export async function getIdeaChildrenApi(idea_id: string): Promise<IdeaFeedbackI
 			id: idea.id,
 			type: idea?.type,
 			title: idea?.title,
-			summaryPreview: stripResultPreview(idea?.result),
+			summaryPreview: cardSummaryPreview(idea?.result),
 			// an unfinished feedback session (no result yet)
 			isDraft: !idea?.result,
 			createdAt: idea?.created_at,

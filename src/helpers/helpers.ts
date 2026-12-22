@@ -153,3 +153,46 @@ export function safeHref(href: string): string | null {
 	if (/^\/(?![/\\])/.test(href) || /^https?:\/\//i.test(href)) return href;
 	return null;
 }
+
+/** Iterate user-perceived characters (grapheme clusters), so an emoji,
+ * a flag or a letter with a combining accent is never split. Falls back
+ * to code points where Intl.Segmenter is missing - still never half a
+ * surrogate pair. */
+function* graphemesOf(text: string): Generator<string> {
+	if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
+		for (const { segment } of new Intl.Segmenter(undefined, {
+			granularity: "grapheme"
+		}).segment(text)) {
+			yield segment;
+		}
+		return;
+	}
+	yield* text;
+}
+
+/** The first `max` user-perceived characters of `text`. Unlike
+ * slice/substring (which count UTF-16 units) this cannot cut an emoji in
+ * half and leave a replacement character behind. */
+export function truncateGraphemes(text: string, max: number): string {
+	// every grapheme is at least one UTF-16 unit
+	if (text.length <= max) return text;
+	let out = "";
+	let count = 0;
+	for (const grapheme of graphemesOf(text)) {
+		if (count >= max) break;
+		out += grapheme;
+		count++;
+	}
+	return out;
+}
+
+/** The avatar initial for a display name: its first user-perceived
+ * character, upper-cased (`charAt(0)` shows half an emoji as a broken
+ * box). `fallback` stands in for a missing or blank name. */
+export function initialOf(name: string | null | undefined, fallback = "?"): string {
+	const trimmed = (name ?? "").trim() || fallback;
+	for (const grapheme of graphemesOf(trimmed)) {
+		return grapheme.toUpperCase();
+	}
+	return "";
+}
