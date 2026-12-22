@@ -40,7 +40,6 @@ export const COMMANDS = {
 	listInputDevices: "list_input_devices",
 	setInputDevice: "set_input_device",
 	testInputDevice: "test_input_device",
-	regenerateResult: "regenerate_result",
 	openDataFolder: "open_data_folder",
 	openLogFolder: "open_log_folder",
 	copyDiagnostics: "copy_diagnostics",
@@ -149,10 +148,6 @@ interface CommandSignatures {
 	listInputDevices: { args: undefined; result: { name: string; isDefault: boolean }[] };
 	setInputDevice: { args: { name?: string }; result: null };
 	testInputDevice: { args: undefined; result: { peak: number } };
-	regenerateResult: {
-		args: { ideaId: string; onEvent: Channel };
-		result: GenerationResult;
-	};
 	openDataFolder: { args: undefined; result: null };
 	openLogFolder: { args: undefined; result: null };
 	copyDiagnostics: { args: undefined; result: string };

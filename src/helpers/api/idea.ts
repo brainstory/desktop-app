@@ -1,8 +1,6 @@
-import { Channel } from "@tauri-apps/api/core";
 import { invokeCommand } from "@src/tauri/invoke";
 import { CHAT_TYPE, TOPICS, type ChatType } from "@src/const";
 import type { ChatMessage, IdeaDetail, IdeaFeedbackItem } from "@src/types";
-import type { GenerationResult } from "@helpers/chat";
 import type { IdeaItem } from "@src/tauri/generated/IdeaItem";
 
 import { safeParse } from "valibot";
@@ -173,18 +171,6 @@ export async function updateIdeaApi(
  * idea was created - the daily-intent session's backfill path. */
 export function linkIdeaLogApi(ideaId: string, logId: string): Promise<null> {
 	return invokeCommand("linkIdeaLog", { ideaId, logId });
-}
-
-/** Regenerate an idea's summary from its stored transcript; events
- * (status/chunk/cumulative) arrive on the returned channel, the invoke
- * resolves with the generation result once the new summary is saved. */
-export function regenerateResultApi(ideaId: string): {
-	channel: Channel;
-	invokePromise: Promise<GenerationResult>;
-} {
-	const channel = new Channel();
-	const invokePromise = invokeCommand("regenerateResult", { ideaId, onEvent: channel });
-	return { channel, invokePromise };
 }
 
 /** Replace an idea's summary with a manually edited one. */
