@@ -3,6 +3,7 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { getUpdatesEnabledApi } from "@helpers/api/settings";
 import { STORAGE_KEYS } from "@src/tauri/commands";
+import { invokeCommand } from "@src/tauri/invoke";
 
 /**
  * Update check + install banner. Only active inside the Tauri webview
@@ -96,6 +97,24 @@ const closeDiscarded = (u: Update | null) => {
 	u.close().catch((err) => console.error("closing update resource failed", err));
 };
 
+/** how long the page's last autosave gets to reach the backend */
+const PAGE_FLUSH_GRACE_MS = 300;
+
+/** Bring everything to rest before the installer runs. On Windows it
+ * ends the app the moment it starts, with none of the normal quit path:
+ * a pending autosave, the window position and the tail of the log would
+ * be lost. Best effort - a failure here must not block the update. */
+const settleBeforeInstall = async (): Promise<void> => {
+	// the page's own "I am going away" signal, as the quit path sends it
+	window.dispatchEvent(new Event("pagehide"));
+	await new Promise((resolve) => setTimeout(resolve, PAGE_FLUSH_GRACE_MS));
+	try {
+		await invokeCommand("prepareForUpdate");
+	} catch (err) {
+		console.error("preparing for the update failed", err);
+	}
+};
+
 export default function UpdaterBanner() {
 	const [version, setVersion] = useState<string | null>(null);
 	const [phase, setPhase] = useState<Phase | null>(null);
@@ -160,8 +179,8 @@ export default function UpdaterBanner() {
 		return () => {
 			mountedRef.current = false;
 			// release a held-but-uninstalled update exactly once; a
-			// successfully downloadAndInstall-ed one was already consumed
-			// by the backend (nothing left to close, per the plugin typings)
+			// successfully installed one was already consumed by the
+			// backend (nothing left to close, per the plugin typings)
 			const held = heldRef.current;
 			heldRef.current = null;
 			closeDiscarded(held);
@@ -208,11 +227,13 @@ export default function UpdaterBanner() {
 			// every attempt starts from zero bytes again
 			setDownloaded(0);
 			setTotal(undefined);
-			await u.downloadAndInstall((event) => {
+			await u.download((event) => {
 				if (event.event === "Started") setTotal(event.data.contentLength ?? undefined);
 				if (event.event === "Progress") setDownloaded((n) => n + event.data.chunkLength);
 			});
-			// a successful downloadAndInstall consumed the backend resource
+			await settleBeforeInstall();
+			await u.install();
+			// a successful install consumed the backend resource
 			heldRef.current = null;
 			// the update is installed now; never advertise it again
 			clearPersistedUpdate();
