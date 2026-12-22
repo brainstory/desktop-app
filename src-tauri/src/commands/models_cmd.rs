@@ -437,23 +437,27 @@ fn unregister_download(state: &AppState, model_id: &str) {
 }
 
 /// Cancel the in-flight model load (the load's progress callback
-/// aborts). A cancel belongs to the load it was pressed for: with no
+/// aborts), or the one startup announced and has not begun. A cancel belongs to the load it was pressed for: with no
 /// load holding the LLM slot there is nothing to cancel, and the
 /// request is dropped instead of being left behind as a flag that
 /// would abort the NEXT, unrelated load the moment it starts.
 #[tauri::command]
 pub fn cancel_model_load(app: tauri::AppHandle) -> Result<(), String> {
 	use tauri::Manager;
-	request_llm_load_cancel(&app.state::<AppState>());
+	request_llm_load_cancel(&app.state::<AppState>(), &crate::AppStatusEvents(&app));
 	Ok(())
 }
 
 /// Set the LLM load's cancel flag when a load (or anything else that
-/// claimed the slot) is in flight; returns whether it was set. A flag
+/// claimed the slot) is in flight, or call off the load startup still
+/// has ahead of it; returns whether there was anything to cancel. A flag
 /// set while the claim belongs to something that does not consume it
 /// (the rollback after a cancelled switch, a delete) is cleared by the
 /// next load when it claims the slot.
-fn request_llm_load_cancel(state: &AppState) -> bool {
+fn request_llm_load_cancel(state: &AppState, events: &dyn crate::StatusEvents) -> bool {
+	if state.cancel_announced_llm_load(events) {
+		return true;
+	}
 	if !state.llm_loading.load(Ordering::SeqCst) {
 		return false;
 	}
@@ -1941,7 +1945,8 @@ mod tests {
 		// nothing holds the LLM slot: the request has no load to cancel,
 		// and a flag left behind would abort the next, unrelated load
 		// at its first progress callback
-		assert!(!super::request_llm_load_cancel(&state));
+		let events = RecordingEvents(std::sync::Mutex::new(Vec::new()));
+		assert!(!super::request_llm_load_cancel(&state, &events));
 		assert!(
 			!state.llm_load_cancel.load(Ordering::Relaxed),
 			"no stale cancel is left for a later load"
@@ -1949,8 +1954,36 @@ mod tests {
 
 		// a load in flight: the cancel is delivered
 		state.llm_loading.store(true, Ordering::SeqCst);
-		assert!(super::request_llm_load_cancel(&state));
+		assert!(super::request_llm_load_cancel(&state, &events));
 		assert!(state.llm_load_cancel.load(Ordering::Relaxed));
+	}
+
+	#[test]
+	fn a_startup_load_can_be_cancelled_before_it_holds_the_slot() {
+		use crate::models::{EngineStatus, StartupLoad};
+		let (state, _dir) = temp_state("cancel-announced");
+		let events = RecordingEvents(std::sync::Mutex::new(Vec::new()));
+		// startup says "loading" while the migration still runs
+		*state.llm_status.lock().unwrap() = EngineStatus::loading("gemma-4-E4B");
+		*state.startup_llm_load.lock().unwrap() = StartupLoad::Announced(0);
+
+		assert!(super::request_llm_load_cancel(&state, &events));
+		assert_eq!(
+			*state.llm_status.lock().unwrap(),
+			EngineStatus::error(Some("gemma-4-E4B"), crate::models::LOAD_CANCELLED)
+		);
+		assert_eq!(
+			*events.0.lock().unwrap(),
+			["llm:Error:Some(\"gemma-4-E4B\")"]
+		);
+		assert!(
+			!state.llm_load_cancel.load(Ordering::Relaxed),
+			"no stale cancel is left for a later load"
+		);
+		assert!(!state.llm_loading.load(Ordering::SeqCst), "slot released");
+		// a load decided by a later save is not the one that was cancelled
+		assert!(state.begin_announced_llm_load(1));
+		assert!(!state.begin_announced_llm_load(0), "startup skips its load");
 	}
 
 	fn mark_paused(state: &AppState, model_id: &str, pct: f64) {

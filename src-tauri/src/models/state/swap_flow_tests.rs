@@ -1146,7 +1146,14 @@ fn a_crash_in_one_startup_load_is_blamed_on_that_model_only() {
 	settings.llm_model = llm.id.into();
 	let events = RecordingEvents::new();
 
-	crate::models::loader::publish_startup_plan(&state, &events, &settings, 0, false);
+	crate::models::loader::publish_startup_plan(
+		&state,
+		&events,
+		&settings,
+		0,
+		false,
+		&Marker::default(),
+	);
 	assert_eq!(events.snapshot().len(), 2, "both slots are announced");
 	assert!(
 		Marker::read(dir.path()).is_empty(),

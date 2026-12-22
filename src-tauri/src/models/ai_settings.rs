@@ -459,7 +459,6 @@ impl AiSettings {
 	];
 
 	pub fn load(db: &Db) -> Self {
-		let get = |k: &str| db.get_setting(k).unwrap_or_default();
 		// Read once each, in the order of [`Self::SECRETS`]: a value the
 		// keychain refused to hand out is remembered as unreadable, not as
 		// "no key set" (see `secrets_unreadable`).
@@ -467,6 +466,25 @@ impl AiSettings {
 		let secrets_unreadable = [0, 1, 2].map(|i: usize| secrets[i].unreadable);
 		let [hf_token, ext_llm_api_key, ext_stt_api_key] =
 			secrets.map(|loaded| loaded.value.unwrap_or_default());
+		Self {
+			hf_token,
+			ext_llm_api_key,
+			ext_stt_api_key,
+			// one keychain probe per secret, here - the settings page reads
+			// this cached array instead of re-probing three more times
+			secrets_plaintext: Self::SECRETS
+				.map(|secret| crate::secrets::served_from_plaintext_fallback(secret, db)),
+			secrets_unreadable,
+			..Self::load_without_secrets(db)
+		}
+	}
+
+	/// The settings from the database alone. The keychain, which can block
+	/// on a locked keyring or an access prompt, is not touched: every
+	/// secret is empty and marked as not read. Enough to decide what runs
+	/// where; use [`Self::load`] for anything that calls out or saves.
+	pub(crate) fn load_without_secrets(db: &Db) -> Self {
+		let get = |k: &str| db.get_setting(k).unwrap_or_default();
 		Self {
 			llm_mode: {
 				// Only two modes exist; an unknown stored value (legacy or
@@ -533,19 +551,16 @@ impl AiSettings {
 				}
 			},
 			noise_reduction: get(setting::AI_NOISE_REDUCTION) == "true",
-			hf_token,
+			hf_token: String::new(),
 			hf_endpoint: get(setting::HF_ENDPOINT),
 			ext_llm_base_url: get(setting::EXT_LLM_BASE_URL),
-			ext_llm_api_key,
+			ext_llm_api_key: String::new(),
 			ext_llm_model: get(setting::EXT_LLM_MODEL),
 			ext_stt_base_url: get(setting::EXT_STT_BASE_URL),
-			ext_stt_api_key,
+			ext_stt_api_key: String::new(),
 			ext_stt_model: get(setting::EXT_STT_MODEL),
-			// one keychain probe per secret, here - the settings page reads
-			// this cached array instead of re-probing three more times
-			secrets_plaintext: Self::SECRETS
-				.map(|secret| crate::secrets::served_from_plaintext_fallback(secret, db)),
-			secrets_unreadable,
+			secrets_plaintext: [false; 3],
+			secrets_unreadable: [true; 3],
 			secrets_force_write: [false; 3],
 		}
 	}

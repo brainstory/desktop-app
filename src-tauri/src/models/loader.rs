@@ -5,7 +5,8 @@
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::models;
-use crate::models::{find_model, AiSettings, AppState, EngineSlotClaim, ModelKind};
+use crate::models::load_guard::Marker;
+use crate::models::{find_model, AiSettings, AppState, EngineSlotClaim, ModelKind, StartupLoad};
 
 /// Delivery of engine-status events. Production emits Tauri events to
 /// the webview; tests record or drop them, so the load/reconcile flow
@@ -63,7 +64,7 @@ pub(crate) fn notify_stt(status: &super::EngineStatus, events: &dyn StatusEvents
 /// `generation` is the settings generation `settings` was captured at,
 /// so this run can tell newer committed settings from its own snapshot.
 pub(crate) fn spawn_model_loader(app: AppHandle, settings: AiSettings, generation: u64) {
-	std::thread::spawn(move || run_model_loader(app, settings, generation));
+	std::thread::spawn(move || run_model_loader(&app, &settings, generation, &Marker::default()));
 }
 
 /// Watch for the local LLM sitting unused and unload it (see
@@ -88,58 +89,57 @@ pub(crate) fn spawn_idle_unloader(app: AppHandle) {
 /// Startup path: migrate legacy app-dir downloads into the hub cache
 /// first (hash-verified, so a corrupt file never poisons a
 /// content-addressed store), then load. Ordered so the loader never
-/// mmaps a file the migration is about to move.
-pub(crate) fn spawn_migration_and_model_loader(
-	app: AppHandle,
-	settings: AiSettings,
+/// mmaps a file the migration is about to move. Blocking. The slots
+/// named in `held` are left as they are.
+pub(crate) fn run_startup_loads(
+	app: &AppHandle,
+	settings: &AiSettings,
 	generation: u64,
+	held: &Marker,
 ) {
-	std::thread::spawn(move || {
-		if let Some(state) = app.try_state::<AppState>() {
-			// Both statuses start as `missing`, and the migration (hash
-			// checks of multi-GB files) and the speech-model load can
-			// run for a long time before the LLM load publishes
-			// anything: say what is about to load first, so the UI and
-			// waiting generations see "loading", not "not downloaded".
-			publish_startup_plan(
-				&state,
-				&AppStatusEvents(&app),
-				&settings,
-				generation,
-				crate::apple::speech_available(),
-			);
-			super::migrate_legacy_models(&state.models_dir(), &super::primary_hub_cache());
-		}
-		run_model_loader(app, settings, generation);
-	});
+	if let Some(state) = app.try_state::<AppState>() {
+		super::migrate_legacy_models(&state.models_dir(), &super::primary_hub_cache());
+	}
+	run_model_loader(app, settings, generation, held);
 }
 
 /// Publish what the startup plan is about to do with each slot, before
 /// any slow work: `loading` for an engine that will be loaded, and the
 /// statuses the plan decides without a load (the external endpoints,
-/// Apple Speech). A slot something else already claimed is left alone.
-pub(super) fn publish_startup_plan(
+/// Apple Speech). Both statuses start as `missing`, which until this ran
+/// would read as "nothing is downloaded". A slot something else already
+/// claimed is left alone, and so is one named in `held`.
+pub(crate) fn publish_startup_plan(
 	state: &AppState,
 	events: &dyn StatusEvents,
 	settings: &AiSettings,
 	generation: u64,
 	apple_available: bool,
+	held: &Marker,
 ) {
 	let plan = plan_model_load(settings, apple_available, |spec| {
 		state.is_model_downloaded(spec)
 	});
 	let llm = match plan.llm {
+		_ if held.llm.is_some() => None,
 		LlmPlan::Load(id) => Some(super::EngineStatus::loading(id)),
 		LlmPlan::External => Some(super::EngineStatus::external()),
 		LlmPlan::Missing => None,
 	};
 	if let (Some(status), Some(_claim)) = (llm, EngineSlotClaim::try_acquire(&state.llm_loading)) {
 		if !state.llm_settings_stale(generation) {
+			if status.state == models::EngineState::Loading {
+				*state
+					.startup_llm_load
+					.lock()
+					.unwrap_or_else(|e| e.into_inner()) = StartupLoad::Announced(generation);
+			}
 			*state.llm_status.lock().unwrap_or_else(|e| e.into_inner()) = status;
 			state.emit_llm_status_events(events);
 		}
 	}
 	let stt = match (plan.whisper, plan.stt_status) {
+		_ if held.stt.is_some() => None,
 		// decided without the local engine
 		(_, Some(decided @ (SttStatusPlan::External | SttStatusPlan::AppleReady))) => {
 			Some(stt_status_for(decided))
@@ -241,20 +241,21 @@ pub(crate) fn plan_model_load(
 	}
 }
 
-fn run_model_loader(app: AppHandle, settings: AiSettings, generation: u64) {
+fn run_model_loader(app: &AppHandle, settings: &AiSettings, generation: u64, held: &Marker) {
 	let Some(state) = app.try_state::<AppState>() else {
 		return;
 	};
-	let events = AppStatusEvents(&app);
+	let events = AppStatusEvents(app);
 	let stt_load = |spec: &models::ModelSpec| state.load_stt_events(&events, spec, generation);
 	let llm_load = |spec: &models::ModelSpec| state.load_llm_events(&events, spec, generation);
 	reconcile_model_state(
 		&state,
 		&events,
-		&settings,
+		settings,
 		generation,
 		SLOT_WAIT,
 		crate::apple::speech_available(),
+		held,
 		&stt_load,
 		&llm_load,
 	);
@@ -289,7 +290,7 @@ const APPLE_UNSUPPORTED_NOTICE: &str =
 /// publishes nothing (the other slot's arm still runs - a speech-model
 /// change does not retire the LLM's share of this run); a slot that
 /// stays busy past `slot_wait` aborts this run's arm for it rather than
-/// mutating unclaimed.
+/// mutating unclaimed. The arm of a slot named in `held` does not run.
 ///
 /// `stt_load`/`llm_load` perform the claimed engine loads (the test
 /// seam; production uses [`AppState::load_stt_events`]/
@@ -304,6 +305,7 @@ fn reconcile_model_state(
 	generation: u64,
 	slot_wait: std::time::Duration,
 	apple_available: bool,
+	held: &Marker,
 	stt_load: &dyn Fn(&models::ModelSpec) -> Result<(), String>,
 	llm_load: &dyn Fn(&models::ModelSpec) -> Result<(), String>,
 ) {
@@ -317,8 +319,12 @@ fn reconcile_model_state(
 	});
 	// The catalog scan above is file-system work; each arm re-checks its
 	// own slot's staleness before and under its claim.
-	reconcile_whisper_slot(state, events, &plan, generation, slot_wait, stt_load);
-	reconcile_llm_slot(state, events, &plan, generation, slot_wait, llm_load);
+	if held.stt.is_none() {
+		reconcile_whisper_slot(state, events, &plan, generation, slot_wait, stt_load);
+	}
+	if held.llm.is_none() {
+		reconcile_llm_slot(state, events, &plan, generation, slot_wait, llm_load);
+	}
 }
 
 /// Reconcile one slot to the settings as they are right now. For a load
@@ -559,6 +565,10 @@ fn reconcile_llm_slot(
 				if state.llm_settings_stale(generation) {
 					return;
 				}
+				if !state.begin_announced_llm_load(generation) {
+					log::info!("not loading {id}: cancelled before the load began");
+					return;
+				}
 				claim.release();
 				match llm_load(spec) {
 					Ok(()) => return,
@@ -726,6 +736,7 @@ mod loader_plan_tests {
 #[cfg(test)]
 mod loader_reconcile_tests {
 	use super::{reconcile_model_state, StatusEvents};
+	use crate::models::load_guard::Marker;
 	use crate::models::{self, AiSettings, AppState, LlmMode, ModelKind, SpeechEngine, SttMode};
 	use std::sync::{Arc, Mutex};
 	use std::time::Duration;
@@ -845,6 +856,7 @@ mod loader_reconcile_tests {
 			0,
 			SHORT_WAIT,
 			false,
+			&Marker::default(),
 			&stt_runner,
 			&llm_runner,
 		);
@@ -902,6 +914,7 @@ mod loader_reconcile_tests {
 				generation,
 				SHORT_WAIT,
 				false,
+				&Marker::default(),
 				&stt_runner,
 				&llm_runner,
 			);
@@ -949,6 +962,7 @@ mod loader_reconcile_tests {
 			0,
 			SHORT_WAIT,
 			false,
+			&Marker::default(),
 			&stt_runner,
 			&llm_runner,
 		);
@@ -1015,6 +1029,7 @@ mod loader_reconcile_tests {
 			generation,
 			SHORT_WAIT,
 			false,
+			&Marker::default(),
 			&stt_runner,
 			&llm_runner,
 		);
@@ -1070,6 +1085,7 @@ mod loader_reconcile_tests {
 			generation,
 			SHORT_WAIT,
 			false,
+			&Marker::default(),
 			&stt_runner,
 			&llm_runner,
 		);
@@ -1122,6 +1138,7 @@ mod loader_reconcile_tests {
 			generation,
 			SHORT_WAIT,
 			true,
+			&Marker::default(),
 			&stt_runner,
 			&llm_runner,
 		);
@@ -1173,6 +1190,7 @@ mod loader_reconcile_tests {
 			generation,
 			SHORT_WAIT,
 			false,
+			&Marker::default(),
 			&stt_runner,
 			&llm_runner,
 		);
@@ -1211,7 +1229,15 @@ mod loader_reconcile_tests {
 		let events = RecordingEvents::new();
 		let never = |_: &models::ModelSpec| -> Result<(), String> { panic!("nothing to load") };
 		reconcile_model_state(
-			&state, &*events, &captured, generation, SHORT_WAIT, false, &never, &never,
+			&state,
+			&*events,
+			&captured,
+			generation,
+			SHORT_WAIT,
+			false,
+			&Marker::default(),
+			&never,
+			&never,
 		);
 		let status = state.stt_status.lock().unwrap().clone();
 		assert_eq!(status.state, crate::models::EngineState::Error);
@@ -1250,6 +1276,7 @@ mod loader_reconcile_tests {
 			generation,
 			SHORT_WAIT,
 			true,
+			&Marker::default(),
 			&stt_runner,
 			&llm_runner,
 		);
@@ -1285,6 +1312,7 @@ mod loader_reconcile_tests {
 				generation,
 				SHORT_WAIT,
 				apple_available,
+				&Marker::default(),
 				&stt_runner,
 				&llm_runner,
 			);
@@ -1331,6 +1359,7 @@ mod loader_reconcile_tests {
 			generation,
 			SHORT_WAIT,
 			false,
+			&Marker::default(),
 			&stt_runner,
 			&llm_runner,
 		);
@@ -1384,6 +1413,7 @@ mod loader_reconcile_tests {
 			generation,
 			SHORT_WAIT,
 			false,
+			&Marker::default(),
 			&stt_runner,
 			&llm_runner,
 		);
@@ -1425,6 +1455,7 @@ mod loader_reconcile_tests {
 			generation,
 			SHORT_WAIT,
 			false,
+			&Marker::default(),
 			&stt_runner,
 			&llm_runner,
 		);
@@ -1445,6 +1476,7 @@ mod loader_reconcile_tests {
 			generation,
 			SHORT_WAIT,
 			false,
+			&Marker::default(),
 			&stt_runner,
 			&llm_runner,
 		);
@@ -1461,7 +1493,7 @@ mod loader_reconcile_tests {
 		mark_downloaded(&state, "gemma-4-E4B", ModelKind::Llm);
 		let settings = local_settings(&state, "whisper-small-en", "gemma-4-E4B");
 		let events = RecordingEvents::new();
-		super::publish_startup_plan(&state, &*events, &settings, 0, false);
+		super::publish_startup_plan(&state, &*events, &settings, 0, false, &Marker::default());
 		assert_eq!(
 			*state.llm_status.lock().unwrap(),
 			crate::models::EngineStatus::loading("gemma-4-E4B")
@@ -1484,11 +1516,84 @@ mod loader_reconcile_tests {
 		// Apple Speech needs no load at all: ready right away
 		let mut auto = settings.clone();
 		auto.stt_engine = SpeechEngine::Auto;
-		super::publish_startup_plan(&state, &*events, &auto, 0, true);
+		super::publish_startup_plan(&state, &*events, &auto, 0, true, &Marker::default());
 		assert_eq!(
 			*state.stt_status.lock().unwrap(),
 			crate::models::EngineStatus::ready(Some("apple-speech"))
 		);
+	}
+
+	#[test]
+	fn a_load_cancelled_while_startup_was_still_busy_does_not_begin() {
+		let (state, _dir) = loader_state("startup-cancel");
+		mark_downloaded(&state, "whisper-small-en", ModelKind::Stt);
+		mark_downloaded(&state, "gemma-4-E4B", ModelKind::Llm);
+		let settings = local_settings(&state, "whisper-small-en", "gemma-4-E4B");
+		let events = RecordingEvents::new();
+		let run = |cancel: bool| {
+			super::publish_startup_plan(&state, &*events, &settings, 0, false, &Marker::default());
+			let llm_loads = LoadRecorder::default();
+			// Cancel is pressed while the speech model loads
+			let stt_runner = |_: &models::ModelSpec| {
+				assert_eq!(state.cancel_announced_llm_load(&*events), cancel);
+				Ok(())
+			};
+			let idle_runner = |_: &models::ModelSpec| Ok(());
+			let stt_load: &dyn Fn(&models::ModelSpec) -> Result<(), String> =
+				if cancel { &stt_runner } else { &idle_runner };
+			reconcile_model_state(
+				&state,
+				&*events,
+				&settings,
+				0,
+				SHORT_WAIT,
+				false,
+				&Marker::default(),
+				stt_load,
+				&|spec| llm_loads.record(spec),
+			);
+			llm_loads.requests()
+		};
+		assert!(run(true).is_empty(), "the cancelled load began anyway");
+		assert_eq!(
+			*state.llm_status.lock().unwrap(),
+			crate::models::EngineStatus::error(Some("gemma-4-E4B"), models::LOAD_CANCELLED)
+		);
+		assert_eq!(run(false), ["gemma-4-E4B"]);
+		// the announcement ended with the load it was for
+		assert!(!state.cancel_announced_llm_load(&*events));
+	}
+
+	#[test]
+	fn a_held_back_model_is_neither_announced_nor_loaded() {
+		let (state, _dir) = loader_state("startup-held");
+		mark_downloaded(&state, "whisper-small-en", ModelKind::Stt);
+		mark_downloaded(&state, "gemma-4-E4B", ModelKind::Llm);
+		let settings = local_settings(&state, "whisper-small-en", "gemma-4-E4B");
+		let events = RecordingEvents::new();
+		let held = Marker {
+			llm: Some("gemma-4-E4B".into()),
+			stt: None,
+		};
+		super::publish_startup_plan(&state, &*events, &settings, 0, false, &held);
+		assert_eq!(
+			events.snapshot(),
+			["stt:Loading:Some(\"whisper-small-en\")"]
+		);
+		let (stt_loads, llm_loads) = (LoadRecorder::default(), LoadRecorder::default());
+		reconcile_model_state(
+			&state,
+			&*events,
+			&settings,
+			0,
+			SHORT_WAIT,
+			false,
+			&held,
+			&|spec| stt_loads.record(spec),
+			&|spec| llm_loads.record(spec),
+		);
+		assert_eq!(stt_loads.requests(), ["whisper-small-en"]);
+		assert!(llm_loads.requests().is_empty());
 	}
 
 	#[test]
@@ -1497,14 +1602,14 @@ mod loader_reconcile_tests {
 		let settings = local_settings(&state, "whisper-small-en", "gemma-4-E4B");
 		let events = RecordingEvents::new();
 		// nothing is downloaded: "missing" is already the truth
-		super::publish_startup_plan(&state, &*events, &settings, 0, false);
+		super::publish_startup_plan(&state, &*events, &settings, 0, false, &Marker::default());
 		assert!(events.snapshot().is_empty(), "{:?}", events.snapshot());
 		// a slot something else is loading into is not overwritten
 		mark_downloaded(&state, "gemma-4-E4B", ModelKind::Llm);
 		state
 			.llm_loading
 			.store(true, std::sync::atomic::Ordering::SeqCst);
-		super::publish_startup_plan(&state, &*events, &settings, 0, false);
+		super::publish_startup_plan(&state, &*events, &settings, 0, false, &Marker::default());
 		assert_eq!(
 			*state.llm_status.lock().unwrap(),
 			crate::models::EngineStatus::missing()

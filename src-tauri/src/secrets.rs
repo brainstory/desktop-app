@@ -1112,6 +1112,30 @@ mod tests {
 		});
 	}
 
+	/// Startup announces what it will load from these settings while the
+	/// keychain may still be waiting for the person to answer a prompt.
+	#[cfg(debug_assertions)]
+	#[test]
+	fn the_routing_settings_load_without_asking_the_keychain() {
+		use crate::models::AiSettings;
+		let (db, _dir) = temp_db("routing-only");
+		db.set_setting(crate::keys::setting::AI_LLM_MODEL, "gemma-4-E2B-qat")
+			.expect("seed");
+		db.set_setting(crate::keys::setting::AI_LLM_CTX_TOKENS, "65536")
+			.expect("seed");
+		let prompting = || KeychainBackend {
+			available: Box::new(|_| panic!("keychain probed")),
+			get: Box::new(|_| panic!("keychain read")),
+			set: Box::new(|_, _| panic!("keychain written")),
+			delete: Box::new(|_| panic!("keychain written")),
+		};
+		let settings = with_fake_backend(prompting(), || AiSettings::load_without_secrets(&db));
+		assert_eq!(settings.llm_model, "gemma-4-E2B-qat");
+		assert_eq!(settings.llm_ctx_tokens, 65536);
+		// not known, as opposed to known to be absent
+		assert_eq!(settings.secrets_unreadable, [true; 3]);
+	}
+
 	#[test]
 	fn db_keys_are_distinct_and_stable() {
 		let mut keys: Vec<&str> = ALL.iter().map(|s| s.db_key()).collect();

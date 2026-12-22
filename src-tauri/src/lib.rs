@@ -22,8 +22,8 @@ use jiff::Timestamp;
 use tauri::{Emitter, Manager, WindowEvent, Wry};
 
 use models::loader::{
-	notify_llm, notify_stt, plan_model_load, spawn_idle_unloader, spawn_migration_and_model_loader,
-	spawn_model_loader, AppStatusEvents, LlmPlan, StatusEvents, WhisperPlan,
+	notify_llm, notify_stt, plan_model_load, publish_startup_plan, run_startup_loads,
+	spawn_idle_unloader, spawn_model_loader, AppStatusEvents, LlmPlan, StatusEvents, WhisperPlan,
 };
 use models::{AiSettings, AppState};
 
@@ -237,8 +237,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 		.ai_settings_generation
 		.load(std::sync::atomic::Ordering::SeqCst);
 	let startup_app = app.handle().clone();
-	// Off the main thread: the secret migration and the settings load
-	// read the keychain, which can block on a locked keyring or an
+	// Off the main thread: the secret migration reads the keychain, which can block on a locked keyring or an
 	// access prompt - and the window already exists, so on this thread
 	// that was a frozen blank window.
 	std::thread::spawn(move || start_models(startup_app, startup_generation));
@@ -256,40 +255,59 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 /// Shown on a model that was loading when the previous run died.
 const INTERRUPTED_LOAD: &str = "Brainstory closed unexpectedly while loading this model last time, so it was not loaded automatically. Activate it again to retry, or choose another model.";
 
-/// The background half of startup: move legacy secrets into the
-/// keychain, read the settings and load the active models - except a
-/// model whose load the previous run did not survive (see
+/// The background half of startup: say what is about to load, move
+/// legacy secrets into the keychain and load the active models - except
+/// a model whose load the previous run did not survive (see
 /// [`models::load_guard`]).
 fn start_models(app: tauri::AppHandle, generation: u64) {
+	let state = app.state::<AppState>();
+	// Which models load where is all in the database, and the statuses
+	// read "nothing downloaded" until it is announced: do that before
+	// anything that can take long (the keychain may be waiting for the
+	// person to answer a prompt).
+	let settings = AiSettings::load_without_secrets(&state.db);
+	let held = announce_startup(
+		&state,
+		&AppStatusEvents(&app),
+		&settings,
+		generation,
+		apple::speech_available(),
+	);
 	// is there anywhere to show the tray icon? (asks the session bus
 	// through a helper process, hence not on the main thread)
 	app::refresh_tray_host();
-	let state = app.state::<AppState>();
 	// Move any plaintext secrets from early builds into the keychain.
 	secrets::migrate_from_db(&state.db);
-	let settings = AiSettings::load(&state.db);
-	let plan = plan_model_load(&settings, apple::speech_available(), |spec| {
+	run_startup_loads(&app, &settings, generation, &held);
+}
+
+/// Publish what this launch does with each engine slot. Returns the
+/// models that must not be loaded.
+///
+/// A native load that ends the process (an illegal instruction, a ggml
+/// abort, the OOM killer) would otherwise repeat on every launch, before
+/// the user can reach the settings that pick another model. Such a model
+/// stays unloaded and its status says why; the other slot starts as
+/// usual.
+fn announce_startup(
+	state: &AppState,
+	events: &dyn StatusEvents,
+	settings: &AiSettings,
+	generation: u64,
+	apple_available: bool,
+) -> models::load_guard::Marker {
+	let plan = plan_model_load(settings, apple_available, |spec| {
 		state.is_model_downloaded(spec)
 	});
 	let suspects = state
 		.load_guard
 		.retain_interrupted(|left| suspect_loads(left, &plan));
-	if suspects.is_empty() {
-		spawn_migration_and_model_loader(app.clone(), settings, generation);
-		return;
-	}
-
-	// A native load that ends the process (an illegal instruction, a
-	// ggml abort, the OOM killer) would otherwise repeat on every
-	// launch, before the user can reach the settings that pick another
-	// model. Leave that model unloaded and say why.
-	let events = AppStatusEvents(&app);
 	if let Some(id) = &suspects.llm {
 		log::error!("not loading {id}: the previous run ended while it was loading");
 		if !state.llm_settings_stale(generation) {
 			*state.llm_status.lock().unwrap_or_else(|e| e.into_inner()) =
 				models::EngineStatus::error(Some(id), INTERRUPTED_LOAD);
-			state.emit_llm_status_events(&events);
+			state.emit_llm_status_events(events);
 		}
 	}
 	if let Some(id) = &suspects.stt {
@@ -304,17 +322,18 @@ fn start_models(app: tauri::AppHandle, generation: u64) {
 				models::EngineStatus::error(Some(id), INTERRUPTED_LOAD)
 			};
 			*state.stt_status.lock().unwrap_or_else(|e| e.into_inner()) = status;
-			state.emit_stt_status_events(&events);
+			state.emit_stt_status_events(events);
 		}
 	}
-	// the rest of the normal startup path, for the slot that is fine
-	models::migrate_legacy_models(&state.models_dir(), &models::primary_hub_cache());
-	if suspects.llm.is_none() {
-		models::loader::reconcile_slot_to_current(&state, &events, models::ModelKind::Llm);
-	}
-	if suspects.stt.is_none() {
-		models::loader::reconcile_slot_to_current(&state, &events, models::ModelKind::Stt);
-	}
+	publish_startup_plan(
+		state,
+		events,
+		settings,
+		generation,
+		apple_available,
+		&suspects,
+	);
+	suspects
 }
 
 /// Which of the loads planned for this launch were still running when
@@ -1013,6 +1032,63 @@ mod tests {
 			&plan(WhisperPlan::Load("whisper-small"), LlmPlan::Load("gemma"))
 		)
 		.is_empty());
+	}
+
+	struct NoEvents;
+	impl crate::StatusEvents for NoEvents {
+		fn llm_status(&self, _: &crate::models::EngineStatus) {}
+		fn stt_status(&self, _: &crate::models::EngineStatus) {}
+	}
+
+	#[test]
+	fn the_healthy_model_is_announced_while_an_interrupted_one_is_held_back() {
+		use crate::models::{load_guard::Marker, AiSettings, AppState, EngineState, EngineStatus};
+		let (llm, stt) = ("gemma-4-E4B", "whisper-small-en");
+		let start = |left: &str| {
+			let dir = tempfile::tempdir().expect("tempdir");
+			std::fs::create_dir_all(dir.path().join("models")).expect("models dir");
+			std::fs::write(dir.path().join("model-load.marker"), left).expect("marker");
+			let db = crate::db::Db::open(&dir.path().join("t.db")).expect("db");
+			let state = AppState::new(db, dir.path().to_path_buf());
+			for (id, kind) in [
+				(llm, crate::models::ModelKind::Llm),
+				(stt, crate::models::ModelKind::Stt),
+			] {
+				let spec = crate::models::find_model(id, kind).expect("catalog model");
+				std::fs::write(state.model_path(spec), b"stub").expect("model file");
+			}
+			let mut settings = AiSettings::load_without_secrets(&state.db);
+			settings.stt_engine = crate::models::SpeechEngine::Whisper;
+			settings.stt_model = stt.into();
+			settings.llm_model = llm.into();
+			let held = super::announce_startup(&state, &NoEvents, &settings, 0, false);
+			let llm_status = state.llm_status.lock().unwrap().clone();
+			let stt_status = state.stt_status.lock().unwrap().clone();
+			(held, llm_status, stt_status)
+		};
+
+		let (held, llm_status, stt_status) = start("");
+		assert!(held.is_empty());
+		assert_eq!(llm_status, EngineStatus::loading(llm));
+		assert_eq!(stt_status, EngineStatus::loading(stt));
+
+		// the healthy slot must not read "missing" through the migration
+		let (held, llm_status, stt_status) = start("stt=whisper-small-en\n");
+		assert_eq!(
+			held,
+			Marker {
+				llm: None,
+				stt: Some(stt.into())
+			}
+		);
+		assert_eq!(llm_status, EngineStatus::loading(llm));
+		assert_eq!(stt_status.state, EngineState::Error);
+		assert_eq!(stt_status.error.as_deref(), Some(super::INTERRUPTED_LOAD));
+
+		let (held, llm_status, stt_status) = start("llm=gemma-4-E4B\n");
+		assert_eq!(held.llm.as_deref(), Some(llm));
+		assert_eq!(llm_status.error.as_deref(), Some(super::INTERRUPTED_LOAD));
+		assert_eq!(stt_status, EngineStatus::loading(stt));
 	}
 
 	#[test]

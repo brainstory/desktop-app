@@ -95,6 +95,19 @@ impl EngineStatus {
 	}
 }
 
+/// The stretch of startup in which the LLM reads `loading` although its
+/// load waits behind the migration and the speech model. Carries the
+/// settings generation startup planned at: a load decided by a later
+/// save is a different one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupLoad {
+	/// nothing announced, or the load has begun
+	None,
+	Announced(u64),
+	/// cancelled before it began: startup skips it
+	Cancelled(u64),
+}
+
 pub struct AppState {
 	pub db: Db,
 	pub data_dir: PathBuf,
@@ -168,6 +181,9 @@ pub struct AppState {
 	/// the engine the last idle unload took out; says something about
 	/// now only while the LLM is `ready` with nothing resident
 	pub(crate) idle_llm: std::sync::Mutex<Option<idle::IdleLlm>>,
+	/// the LLM load startup announced but has not begun, so it can be
+	/// cancelled before it holds the slot
+	pub(crate) startup_llm_load: std::sync::Mutex<StartupLoad>,
 	/// shutdown began: new database writes refuse to start so the exit
 	/// path can wait out the in-flight ones instead of cutting them off
 	pub shutting_down: AtomicBool,
@@ -345,6 +361,7 @@ impl AppState {
 			quit_on_close: AtomicBool::new(false),
 			llm_last_used: std::sync::Mutex::new(std::time::Instant::now()),
 			idle_llm: std::sync::Mutex::new(None),
+			startup_llm_load: std::sync::Mutex::new(StartupLoad::None),
 			shutting_down: AtomicBool::new(false),
 		}
 	}
@@ -445,6 +462,52 @@ impl AppState {
 			}
 		}
 		Some(dir)
+	}
+
+	/// Cancel the LLM load startup announced and has not begun; returns
+	/// whether there was one. Reported like any other cancelled first
+	/// load.
+	pub(crate) fn cancel_announced_llm_load(&self, events: &dyn crate::StatusEvents) -> bool {
+		// Asked before claiming too: once the announced load has begun it
+		// must not find the slot busy with this check.
+		if !matches!(*lock(&self.startup_llm_load), StartupLoad::Announced(_)) {
+			return false;
+		}
+		// with the slot taken, whatever holds it is what gets cancelled
+		let Some(_claim) = EngineSlotClaim::try_acquire(&self.llm_loading) else {
+			return false;
+		};
+		{
+			let mut status = lock(&self.llm_status);
+			let mut startup = lock(&self.startup_llm_load);
+			let StartupLoad::Announced(generation) = *startup else {
+				return false;
+			};
+			if status.state != EngineState::Loading {
+				return false;
+			}
+			*startup = StartupLoad::Cancelled(generation);
+			*status = EngineStatus::error(status.model_id.as_deref(), LOAD_CANCELLED);
+		}
+		self.emit_llm_status_events(events);
+		true
+	}
+
+	/// The LLM load planned at `generation` is about to begin: end its
+	/// announcement. False when it was cancelled before it got here.
+	/// Call with the slot claimed.
+	pub(crate) fn begin_announced_llm_load(&self, generation: u64) -> bool {
+		let mut startup = lock(&self.startup_llm_load);
+		match *startup {
+			StartupLoad::Announced(planned) | StartupLoad::Cancelled(planned)
+				if planned == generation =>
+			{
+				let cancelled = matches!(*startup, StartupLoad::Cancelled(_));
+				*startup = StartupLoad::None;
+				!cancelled
+			}
+			_ => true,
+		}
 	}
 
 	pub fn emit_llm_status(&self, app: &AppHandle) {
