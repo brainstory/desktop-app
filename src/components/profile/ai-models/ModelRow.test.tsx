@@ -25,6 +25,7 @@ function renderRow(
 		rate?: { bytesPerSec: number; etaSecs: number | null };
 		error?: string;
 		pending?: "delete" | "activate";
+		standby?: string;
 	} = {}
 ) {
 	const actions = {
@@ -42,6 +43,7 @@ function renderRow(
 			rate={overrides.rate}
 			error={overrides.error}
 			pending={overrides.pending}
+			standby={overrides.standby}
 			{...actions}
 		/>
 	);
@@ -83,8 +85,42 @@ describe("ModelRow", () => {
 		const bar = screen.getByRole("progressbar", { name: "MiniCPM5 2B download progress" });
 		expect(bar).toHaveAttribute("aria-valuenow", "42");
 		expect(screen.getByText("42%")).toBeInTheDocument();
+		// cancelling drops the staged file, and the button sits next to
+		// Pause: one click only arms it
 		await user.click(screen.getByRole("button", { name: "Cancel" }));
+		expect(actions.onCancel).not.toHaveBeenCalled();
+		await user.click(screen.getByRole("button", { name: /Really cancel\? Progress is lost/ }));
 		expect(actions.onCancel).toHaveBeenCalledWith("m1");
+	});
+
+	it("words a failure on a downloaded model as a load failure, not a download one", () => {
+		renderRow({
+			model: { downloaded: true },
+			error: "Download failed: not enough memory to load the model"
+		});
+		const alert = screen.getByRole("alert");
+		expect(alert).toHaveTextContent(
+			"Downloaded, but turning it on failed: not enough memory to load the model"
+		);
+		expect(alert).not.toHaveTextContent("Download failed");
+		// the file is there: nothing to retry downloading
+		expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "Use" })).toBeInTheDocument();
+	});
+
+	it("marks the configured model as standby instead of offering a Use that changes nothing", () => {
+		renderRow({ model: { downloaded: true }, standby: "Fallback" });
+		expect(screen.getByText("Fallback")).toBeInTheDocument();
+		expect(screen.queryByText("Active")).not.toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "Use" })).not.toBeInTheDocument();
+		// it can still be deleted
+		expect(screen.getByRole("button", { name: "Delete" })).toBeInTheDocument();
+	});
+
+	it("shows the standby badge in place of Active when another engine does the work", () => {
+		renderRow({ model: { downloaded: true, active: true }, standby: "Selected" });
+		expect(screen.getByText("Selected")).toBeInTheDocument();
+		expect(screen.queryByText("Active")).not.toBeInTheDocument();
 	});
 
 	it("deletes on the second click of the armed button", async () => {

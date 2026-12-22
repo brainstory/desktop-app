@@ -1,4 +1,4 @@
-import { useState, type Dispatch, type SetStateAction } from "react";
+import { useRef, useState, type Dispatch, type SetStateAction } from "react";
 import Button from "@ds/Button";
 import { useSnackbar } from "@ds/Snackbar";
 import { normalizeApiError } from "@helpers/helpers";
@@ -88,6 +88,12 @@ export function ExternalEndpointFields({
 	// a typed-but-unsaved API key: Test uses it instead of the stored one,
 	// so a candidate can be validated before it is ever saved
 	const [candidateKey, setCandidateKey] = useState("");
+	// a save or a test in flight: both buttons wait for it (a test sends a
+	// real generation/transcription request and can take many seconds)
+	const [busy, setBusy] = useState<"save" | "test" | null>(null);
+	// the guard is a ref, not the state: two activations in one tick
+	// would both read the stale render's `busy`
+	const busyRef = useRef(false);
 
 	// only this endpoint's edited fields are sent: the backend validates
 	// every key it receives, so re-sending an untouched stale value would
@@ -99,17 +105,52 @@ export function ExternalEndpointFields({
 	) as Partial<AiSettingsResponse>;
 	const dirty = Object.keys(changed).length > 0;
 
+	// The external LLM has no fallback: with the mode on "external" and no
+	// URL every chat fails (speech-to-text falls back to this computer by
+	// itself). Removing the URL therefore also switches back to the local
+	// model, in the same save.
+	const clearsActiveLlmUrl =
+		kind === "llm" &&
+		savedSettings?.llmMode === "external" &&
+		k.urlKey in changed &&
+		(settings[k.urlKey] ?? "").trim() === "";
+	const updates: Partial<AiSettingsResponse> = clearsActiveLlmUrl
+		? { ...changed, llmMode: "local" }
+		: changed;
+
 	const save = (): Promise<void> =>
-		saveAiSettingsApi(changed)
+		saveAiSettingsApi(updates)
 			.then(() => {
-				setSavedSettings((prev) => (prev ? { ...prev, ...changed } : prev));
+				setSavedSettings((prev) => (prev ? { ...prev, ...updates } : prev));
+				if (clearsActiveLlmUrl) {
+					setSettings((prev) => (prev ? { ...prev, llmMode: "local" } : prev));
+				}
 				refreshModels();
-				openSnackbar(true, `${k.name} endpoint saved`);
+				openSnackbar(
+					true,
+					clearsActiveLlmUrl
+						? "LLM endpoint removed - switched back to the model on this computer"
+						: `${k.name} endpoint saved`
+				);
 			})
 			.catch((e: unknown) => {
 				openSnackbar(false, normalizeApiError(e));
 				throw e;
 			});
+
+	/** Run one save/test at a time, with the buttons showing it. */
+	const runExclusive = (what: "save" | "test", action: () => Promise<unknown>): void => {
+		if (busyRef.current) return;
+		busyRef.current = true;
+		setBusy(what);
+		void action()
+			// each step reports its own failure
+			.catch(() => {})
+			.finally(() => {
+				busyRef.current = false;
+				setBusy(null);
+			});
+	};
 
 	const saveAndTest = (): void => {
 		const runTest = () =>
@@ -117,14 +158,8 @@ export function ExternalEndpointFields({
 				.test(candidateKey)
 				.then((msg) => openSnackbar(true, msg))
 				.catch((e) => openSnackbar(false, normalizeApiError(e)));
-		if (dirty) {
-			save()
-				.then(runTest)
-				.catch(() => {});
-		} else {
-			// runTest reports its own failure
-			void runTest();
-		}
+		// a failed save skips the test: it would test a stale endpoint
+		runExclusive("test", () => (dirty ? save().then(runTest) : runTest()));
 	};
 
 	return (
@@ -181,13 +216,21 @@ export function ExternalEndpointFields({
 			<div className="flex flex-wrap gap-3">
 				<Button
 					variant="pink"
-					disabled={!dirty}
-					onClick={() => void save().catch(() => {})}
+					disabled={!dirty || busy !== null}
+					onClick={() => runExclusive("save", save)}
 				>
-					{dirty ? `Save ${k.name} endpoint` : "Endpoint saved"}
+					{busy === "save"
+						? "Saving…"
+						: dirty
+							? `Save ${k.name} endpoint`
+							: "Endpoint saved"}
 				</Button>
-				<Button variant="bordered" onClick={saveAndTest}>
-					Test {k.name} endpoint
+				<Button variant="bordered" disabled={busy !== null} onClick={saveAndTest}>
+					{busy === "test" ? (
+						<span aria-live="polite">Testing…</span>
+					) : (
+						`Test ${k.name} endpoint`
+					)}
 				</Button>
 			</div>
 			<SecretRow

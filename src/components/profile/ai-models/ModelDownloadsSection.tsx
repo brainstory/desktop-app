@@ -71,7 +71,18 @@ function EndpointField({
 	initial?: string;
 	onSave: (value: string) => void;
 }) {
-	const [value, setValue] = useState(initial ?? "");
+	const stored = initial ?? "";
+	const [value, setValue] = useState(stored);
+	// `initial` is the STORED value and moves with every confirmed save
+	// (the backend may also tidy what was typed, e.g. a trailing slash):
+	// follow it (the "adjust state when props change" render-time
+	// pattern), or Save would keep comparing against the value from page
+	// load and a saved mirror could not be cleared again
+	const [prevStored, setPrevStored] = useState(stored);
+	if (prevStored !== stored) {
+		setPrevStored(stored);
+		setValue(stored);
+	}
 	return (
 		<div className="flex flex-wrap gap-2">
 			<input
@@ -82,11 +93,7 @@ function EndpointField({
 				placeholder="https://huggingface.co"
 				className="border border-stone-300 text-stone-900 text-sm rounded-lg focus:ring-accent-500 focus:border-accent-500 flex-1 min-w-0 p-2"
 			/>
-			<Button
-				variant="pink"
-				disabled={value === (initial ?? "")}
-				onClick={() => onSave(value)}
-			>
+			<Button variant="pink" disabled={value === stored} onClick={() => onSave(value)}>
 				Save
 			</Button>
 		</div>

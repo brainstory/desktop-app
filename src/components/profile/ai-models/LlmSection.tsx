@@ -23,6 +23,8 @@ interface LlmSectionProps {
 	setSettings: Dispatch<SetStateAction<AiSettingsResponse | null>>;
 	setSavedSettings: Dispatch<SetStateAction<AiSettingsResponse | null>>;
 	status: EngineStatus;
+	/** the engine states have not been reported yet (see $aiStatus) */
+	statusPending?: boolean;
 	models: ModelStatus[];
 	modelList: ModelListContext;
 	save: (updates: Partial<AiSettingsResponse>) => void;
@@ -38,6 +40,7 @@ export function LlmSection({
 	setSettings,
 	setSavedSettings,
 	status,
+	statusPending,
 	models,
 	modelList,
 	save,
@@ -86,6 +89,7 @@ export function LlmSection({
 			<EngineStatusHeader
 				title="Language model (brainstorming & writeups)"
 				status={status}
+				pending={statusPending}
 				headingId={headingId}
 			/>
 			<div className="flex gap-2 items-center">

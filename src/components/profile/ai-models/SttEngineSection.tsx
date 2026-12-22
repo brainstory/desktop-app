@@ -67,6 +67,8 @@ const ENGINE_OPTIONS = [
 interface SttEngineSectionProps {
 	settings: AiSettingsResponse;
 	status: EngineStatus;
+	/** the engine states have not been reported yet (see $aiStatus) */
+	statusPending?: boolean;
 	models: ModelStatus[];
 	modelList: ModelListContext;
 	appleStt: AppleSttStatus | null;
@@ -85,6 +87,7 @@ interface SttEngineSectionProps {
 export function SttEngineSection({
 	settings,
 	status,
+	statusPending,
 	models,
 	modelList,
 	appleStt,
@@ -162,12 +165,21 @@ export function SttEngineSection({
 					? "Used by Apple Speech; missing languages are fetched by macOS on first use. The English-only whisper fallback always transcribes English."
 					: "Used by Apple Speech. Missing languages are fetched by macOS on first use.";
 	const noiseLabelId = useId();
+	// The configured speech model while another engine transcribes: the
+	// listing marks no row active under Apple Speech (and marks one active
+	// under an external endpoint that actually does the work), so name
+	// the selected model for what it is instead.
+	const standby =
+		whisperModel?.downloaded && (usingExternal || appleActive)
+			? { modelId: whisperModel.id, label: usingExternal ? "Selected" : "Fallback" }
+			: undefined;
 
 	return (
 		<section aria-labelledby={headingId} className="flex flex-col gap-3">
 			<EngineStatusHeader
 				title="Speech-to-text (transcribes you)"
 				status={status}
+				pending={statusPending}
 				headingId={headingId}
 			/>
 			<div className="flex gap-2 items-center">
@@ -298,7 +310,7 @@ export function SttEngineSection({
 			<h4 className="font-semibold text-stone-700 text-sm">
 				{appleActive ? "Speech model (fallback)" : "Speech model"}
 			</h4>
-			<ModelList models={models} {...modelList} />
+			<ModelList models={models} {...modelList} standby={standby} />
 			<details
 				open={endpointOpen}
 				onToggle={(e) => setEndpointOpen(e.currentTarget.open)}

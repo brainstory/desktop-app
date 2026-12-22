@@ -103,34 +103,53 @@ export function AiModelsCard() {
 		(smallest, m) => (!smallest || m.sizeBytes < smallest.sizeBytes ? m : smallest),
 		null
 	);
+	// The engine states are placeholders ("missing") until the backend
+	// reported in: nothing may be read as missing before that.
+	const statusPending = runtime.loaded === false;
+	// "What's being used right now" and the setup banners describe what
+	// is STORED: `settings` is the live form and changes with every
+	// keystroke in the endpoint fields, long before anything is saved.
+	const stored = savedSettings ?? settings;
 	const needsLlm =
-		llmStatus.state === "missing" && settings.llmMode !== "external" && !settings.extLlmBaseUrl;
+		!statusPending &&
+		llmStatus.state === "missing" &&
+		stored.llmMode !== "external" &&
+		!stored.extLlmBaseUrl;
 	// mirrors the backend's effective_stt_engine resolution
 	const appleActive =
 		settings.sttEngine === "apple" || (settings.sttEngine === "auto" && !!appleStt?.available);
 	// mirrors the backend's uses_external_stt: switched on AND a URL saved
-	const usingExternalStt = settings.sttMode === "external" && !!settings.extSttBaseUrl;
-	const needsStt = sttStatus.state === "missing" && !usingExternalStt && !appleActive;
+	const usingExternalStt = stored.sttMode === "external" && !!stored.extSttBaseUrl;
+	const needsStt =
+		!statusPending && sttStatus.state === "missing" && !usingExternalStt && !appleActive;
 
-	const usingExternalLlm = settings.llmMode === "external";
+	/** A local model's line: the listing's `active` flag only means
+	 * "selected", so whether it actually runs comes from the engine. */
+	const localLabel = (list: typeof models.llm, status: typeof llmStatus): string => {
+		const active = list.find((m) => m.active);
+		if (!active) return "Local model (none selected)";
+		if (!active.downloaded) return `Local ${active.label} (not downloaded yet)`;
+		if (statusPending) return `Local ${active.label} (checking…)`;
+		const suffix =
+			status.state === "ready"
+				? "ready"
+				: status.state === "loading"
+					? "loading…"
+					: status.state === "error"
+						? "failed to load"
+						: "not loaded";
+		return `Local ${active.label} (${suffix})`;
+	};
+
+	const usingExternalLlm = stored.llmMode === "external";
 	const activeLlmLabel = usingExternalLlm
-		? `External endpoint ${settings.extLlmBaseUrl} (${settings.extLlmModel || "default model"})`
-		: (() => {
-				const active = models.llm.find((m) => m.active);
-				if (active?.downloaded) return `Local ${active.label} (ready)`;
-				if (active) return `Local ${active.label} (not downloaded yet)`;
-				return "Local model (none selected)";
-			})();
+		? `External endpoint ${stored.extLlmBaseUrl} (${stored.extLlmModel || "default model"})`
+		: localLabel(models.llm, llmStatus);
 	const activeSttLabel = usingExternalStt
-		? `External endpoint ${settings.extSttBaseUrl}`
+		? `External endpoint ${stored.extSttBaseUrl}`
 		: appleActive
 			? `Apple Speech on-device (${localeLabel(settings.sttLanguage || "en-US")})`
-			: (() => {
-					const active = models.stt.find((m) => m.active);
-					if (active?.downloaded) return `Local ${active.label} (ready)`;
-					if (active) return `Local ${active.label} (not downloaded yet)`;
-					return "Local model (none selected)";
-				})();
+			: localLabel(models.stt, sttStatus);
 
 	return (
 		<Card
@@ -199,6 +218,7 @@ export function AiModelsCard() {
 				setSettings={setSettings}
 				setSavedSettings={setSavedSettings}
 				status={llmStatus}
+				statusPending={statusPending}
 				models={models.llm}
 				modelList={modelList}
 				save={save}
@@ -211,6 +231,7 @@ export function AiModelsCard() {
 			<SttEngineSection
 				settings={settings}
 				status={sttStatus}
+				statusPending={statusPending}
 				models={models.stt}
 				modelList={modelList}
 				appleStt={appleStt}

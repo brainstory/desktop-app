@@ -14,10 +14,14 @@ const STATUS_LABELS = {
 export function EngineStatusHeader({
 	title,
 	status,
+	pending = false,
 	headingId
 }: {
 	title: string;
 	status: EngineStatus;
+	/** the backend has not reported the engine states yet: `status` is a
+	 * placeholder and must not be shown as "Not downloaded" */
+	pending?: boolean;
 	/** id for the heading, so the section can be labelled by it */
 	headingId?: string;
 }) {
@@ -30,17 +34,19 @@ export function EngineStatusHeader({
 				<span
 					className={cn(
 						"text-xs font-medium uppercase rounded-full px-2 py-1",
-						status.state === "ready"
-							? "bg-green-100 text-green-700"
-							: status.state === "error"
-								? "bg-red-100 text-red-700"
-								: "bg-stone-100 text-stone-600"
+						pending
+							? "bg-stone-100 text-stone-600"
+							: status.state === "ready"
+								? "bg-green-100 text-green-700"
+								: status.state === "error"
+									? "bg-red-100 text-red-700"
+									: "bg-stone-100 text-stone-600"
 					)}
 				>
-					{STATUS_LABELS[status.state] ?? status.state}
+					{pending ? "Checking…" : (STATUS_LABELS[status.state] ?? status.state)}
 				</span>
 			</div>
-			{status.error && (
+			{!pending && status.error && (
 				<p className="text-sm text-red-600">
 					{(() => {
 						const described = describeError(status.error);

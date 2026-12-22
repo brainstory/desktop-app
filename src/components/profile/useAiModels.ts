@@ -43,9 +43,11 @@ import { QUERY_PARAMS } from "@src/tauri/commands";
 
 /**
  * The only settings fields a secret save can change: the response carries
- * presence + masked hint, never the raw secret. Merging just these keys
- * refreshes the secret controls without clobbering unrelated unsaved
- * endpoint/model edits in the form.
+ * presence + masked hint, never the raw secret, plus whether any stored
+ * secret sits in the unencrypted database fallback (the backend
+ * recomputes that after every save; the "not encrypted" warning reads
+ * it). Merging just these keys refreshes the secret controls without
+ * clobbering unrelated unsaved endpoint/model edits in the form.
  */
 const SECRET_PRESENCE_KEYS = [
 	"hfTokenSet",
@@ -53,19 +55,48 @@ const SECRET_PRESENCE_KEYS = [
 	"extLlmApiKeySet",
 	"extLlmApiKeyHint",
 	"extSttApiKeySet",
-	"extSttApiKeyHint"
+	"extSttApiKeyHint",
+	"secretsPlaintext"
 ] as const;
+
+/**
+ * What activating a model changes in the settings: a language model
+ * becomes the local model AND switches the mode to local; a speech model
+ * becomes the configured speech model.
+ */
+const SELECTION_KEYS = ["llmMode", "llmModel", "sttModel"] as const;
+
+/** Merge only `keys` of `fresh` into `base`. */
+const mergeKeys = (
+	base: AiSettingsResponse,
+	fresh: AiSettingsResponse,
+	keys: readonly (keyof AiSettingsResponse)[]
+): AiSettingsResponse => ({
+	...base,
+	...(Object.fromEntries(keys.map((key) => [key, fresh[key]])) as Partial<AiSettingsResponse>)
+});
 
 /** Merge only the secret presence/hint fields of `fresh` into `base`. */
 const mergeSecretPresence = (
 	base: AiSettingsResponse,
 	fresh: AiSettingsResponse
-): AiSettingsResponse => ({
-	...base,
-	...(Object.fromEntries(
-		SECRET_PRESENCE_KEYS.map((key) => [key, fresh[key]])
-	) as Partial<AiSettingsResponse>)
-});
+): AiSettingsResponse => mergeKeys(base, fresh, SECRET_PRESENCE_KEYS);
+
+/**
+ * Forget a model's parked download state after its files were deleted.
+ * Deleting (or discarding a paused download) emits no download event,
+ * and the listing only ever adds entries, so the paused marker and a
+ * recorded failure would otherwise outlive the files they describe.
+ */
+function forgetParkedDownload(modelId: string): void {
+	const state = $downloads.get();
+	if (!(modelId in state.paused) && !(modelId in state.failures)) return;
+	const paused = { ...state.paused };
+	const failures = { ...state.failures };
+	delete paused[modelId];
+	delete failures[modelId];
+	$downloads.set({ ...state, paused, failures });
+}
 
 export function useAiModels() {
 	const { openSnackbar } = useSnackbar();
@@ -89,6 +120,20 @@ export function useAiModels() {
 	const [modelsError, setModelsError] = useState(false);
 	/** last persisted snapshot of the endpoint fields, for dirty tracking */
 	const [savedSettings, setSavedSettings] = useState<AiSettingsResponse | null>(null);
+	/** latest confirmed snapshot for the save callbacks (see save) */
+	const savedSettingsRef = useRef(savedSettings);
+	useEffect(() => {
+		savedSettingsRef.current = savedSettings;
+	}, [savedSettings]);
+	/** per settings key: the newest immediate save started / confirmed */
+	const saveSeqRef = useRef(0);
+	const latestSaveRef = useRef<Partial<Record<keyof AiSettingsResponse, number>>>({});
+	const confirmedSaveRef = useRef<Partial<Record<keyof AiSettingsResponse, number>>>({});
+	/** download events seen so far, and the count at each model's last
+	 * one: a listing requested before a model's last event is older than
+	 * that event and must not seed the model back (see refreshModels) */
+	const eventCountRef = useRef(0);
+	const lastEventRef = useRef<Record<string, number>>({});
 	const runtime = useStore($aiStatus);
 	const {
 		active: activeDownloads,
@@ -111,6 +156,13 @@ export function useAiModels() {
 
 	/** Catalog + downloaded/active flags (downloads, deletes, activation, mode). */
 	const refreshModels = useCallback(() => {
+		const requestedAt = eventCountRef.current;
+		// the backend snapshots its progress map and then checks every
+		// file before answering: a download that ended (or paused) in
+		// between is still reported as running, and no later event would
+		// ever remove the re-seeded entry
+		const isStale = (modelId: string): boolean =>
+			(lastEventRef.current[modelId] ?? 0) > requestedAt;
 		listModelsApi()
 			.then((data) => {
 				setModels(data);
@@ -123,6 +175,7 @@ export function useAiModels() {
 				const pausedEntries: Record<string, { pct: number; label: string }> = {};
 				for (const list of [data.llm, data.stt]) {
 					for (const model of list) {
+						if (isStale(model.id)) continue;
 						if (model.downloading) {
 							entries[model.id] = {
 								pct: model.progress ?? -1,
@@ -164,13 +217,20 @@ export function useAiModels() {
 		loadSettings();
 	}, [loadSettings]);
 
-	/** Re-sync only the saved snapshot (the dirty flag's reference);
-	 * `settings` keeps the live form state. */
-	const reloadSavedSettings = () => {
+	/**
+	 * Activation moved the selection in the backend (see SELECTION_KEYS):
+	 * re-read just those keys into the form and the saved snapshot, so
+	 * the external switch, the "right now" summary and the model hints
+	 * follow without discarding unsaved endpoint edits.
+	 */
+	const syncSelection = useCallback(() => {
 		getAiSettingsApi()
-			.then((saved) => setSavedSettings(saved))
+			.then((fresh) => {
+				setSettings((prev) => (prev ? mergeKeys(prev, fresh, SELECTION_KEYS) : prev));
+				setSavedSettings((prev) => (prev ? mergeKeys(prev, fresh, SELECTION_KEYS) : prev));
+			})
 			.catch((e) => console.error("failed to reload ai settings", e));
-	};
+	}, []);
 
 	useEffect(() => {
 		loadSettings();
@@ -187,6 +247,9 @@ export function useAiModels() {
 		// second registration next to it): the feed above owns display
 		// state, this owns the catalog refreshes and toasts.
 		const unsubscribeEvents = onDownloadEvent((event) => {
+			if (event.modelId) {
+				lastEventRef.current[event.modelId] = ++eventCountRef.current;
+			}
 			switch (event.kind) {
 				case "done":
 					setDownloadLanded(true);
@@ -200,8 +263,10 @@ export function useAiModels() {
 					break;
 				case "activated":
 					// the selection moved to the finished download: the
-					// "Active" badge must follow
+					// "Active" badge and the settings that name the
+					// selection must follow
 					refreshModels();
+					syncSelection();
 					break;
 				case "error":
 					openSnackbar(false, formatDownloadError(event.message));
@@ -253,24 +318,40 @@ export function useAiModels() {
 	 * Immediate single-action save (toggles, engine chips, language).
 	 * Sends ONLY the changed keys: the backend validates every key it
 	 * receives, so spreading the whole form persisted half-typed endpoint
-	 * fields and let one stale stored value fail every save. A failure
-	 * reverts just these keys to their previous values.
+	 * fields and let one stale stored value fail every save.
+	 *
+	 * Saves can overlap (two quick picks in a select). Each key remembers
+	 * its newest save: a failure puts a key back to its last CONFIRMED
+	 * value - never to an optimistic one that was not stored - and only
+	 * when no newer save for that key has been started since; a late
+	 * answer to an older save never overrides a newer confirmed one.
 	 */
 	const save = (updates: Partial<AiSettingsResponse>): void => {
 		if (!settings) return;
 		const keys = Object.keys(updates) as (keyof AiSettingsResponse)[];
-		const previous = Object.fromEntries(
-			keys.map((key) => [key, settings[key]])
-		) as Partial<AiSettingsResponse>;
+		const seq = ++saveSeqRef.current;
+		for (const key of keys) latestSaveRef.current[key] = seq;
+		const pick = (source: Partial<AiSettingsResponse>, wanted: (keyof AiSettingsResponse)[]) =>
+			Object.fromEntries(
+				wanted.map((key) => [key, source[key]])
+			) as Partial<AiSettingsResponse>;
 		setSettings((prev) => (prev ? { ...prev, ...updates } : prev));
 		saveAiSettingsApi(updates)
 			.then(() => {
-				setSavedSettings((prev) => (prev ? { ...prev, ...updates } : prev));
+				const newest = keys.filter((key) => seq > (confirmedSaveRef.current[key] ?? 0));
+				for (const key of newest) confirmedSaveRef.current[key] = seq;
+				const confirmed = pick(updates, newest);
+				setSavedSettings((prev) => (prev ? { ...prev, ...confirmed } : prev));
 				// mode/engine changes move the active flags
 				refreshModels();
 			})
 			.catch((e) => {
-				setSettings((prev) => (prev ? { ...prev, ...previous } : prev));
+				const stored = savedSettingsRef.current;
+				const unsuperseded = keys.filter((key) => latestSaveRef.current[key] === seq);
+				if (stored && unsuperseded.length > 0) {
+					const restored = pick(stored, unsuperseded);
+					setSettings((prev) => (prev ? { ...prev, ...restored } : prev));
+				}
 				openSnackbar(false, normalizeApiError(e));
 			});
 	};
@@ -326,8 +407,21 @@ export function useAiModels() {
 		if (!settings) return;
 		saveAiSettingsApi({ hfEndpoint: value })
 			.then(() => {
-				reloadSavedSettings();
 				openSnackbar(true, value.trim() ? "Mirror saved" : "Mirror cleared");
+				// Confirmed. The field's Save is gated on the stored value,
+				// so both the form and the saved snapshot must follow it -
+				// as the backend stored it when the re-read works, as it
+				// was sent otherwise.
+				const adopt = (hfEndpoint: string) => {
+					setSettings((prev) => (prev ? { ...prev, hfEndpoint } : prev));
+					setSavedSettings((prev) => (prev ? { ...prev, hfEndpoint } : prev));
+				};
+				return getAiSettingsApi()
+					.then((fresh) => adopt(fresh.hfEndpoint))
+					.catch((e) => {
+						console.error("failed to reload ai settings", e);
+						adopt(value.trim());
+					});
 			})
 			.catch((e) => openSnackbar(false, normalizeApiError(e)));
 	};
@@ -336,6 +430,10 @@ export function useAiModels() {
 		(modelId: string): void => {
 			void run(
 				deleteModelApi(modelId).then(() => {
+					// no download event follows a delete: drop the paused
+					// marker / recorded failure of the files just removed
+					lastEventRef.current[modelId] = ++eventCountRef.current;
+					forgetParkedDownload(modelId);
 					refreshModels();
 				}),
 				{ key: `${modelId}:delete` }
@@ -360,11 +458,21 @@ export function useAiModels() {
 
 	const activateModel = useCallback(
 		(modelId: string): void => {
-			void run(activateModelApi(modelId).then(refreshModels), {
-				key: `${modelId}:activate`
-			});
+			const label =
+				modelsRef.current.llm.concat(modelsRef.current.stt).find((m) => m.id === modelId)
+					?.label ?? modelId;
+			void run(
+				activateModelApi(modelId).then(() => {
+					// a failure recorded when turning this model on failed
+					// earlier is settled by this success
+					clearDownloadFailure(modelId);
+					refreshModels();
+					syncSelection();
+				}),
+				{ key: `${modelId}:activate`, success: `${label} selected` }
+			);
 		},
-		[run, refreshModels]
+		[run, refreshModels, syncSelection]
 	);
 
 	// Row-shaped projection of the store (ModelRow reads plain numbers)

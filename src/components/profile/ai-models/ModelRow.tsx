@@ -36,7 +36,14 @@ interface ModelRowProps extends ModelRowActions {
 	/** a long-running action for this row (delete/activate can wait out a
 	 * model load): its buttons say what is happening */
 	pending?: "delete" | "activate";
+	/** this model is the configured one, but another engine does the work
+	 * right now (Apple Speech, an external endpoint): the badge to show
+	 * instead of "Active", e.g. "Fallback" */
+	standby?: string;
 }
+
+/** The store words every failure as a download failure; see ModelRow. */
+const DOWNLOAD_FAILED_PREFIX = "Download failed: ";
 
 /**
  * One catalog model: status, actions and download progress. Memoised so a
@@ -49,6 +56,7 @@ export const ModelRow = memo(function ModelRow({
 	rate,
 	error,
 	pending,
+	standby,
 	onDownload,
 	onCancel,
 	onPause,
@@ -62,6 +70,20 @@ export const ModelRow = memo(function ModelRow({
 	const shownPct = isPaused ? (pausedPct ?? model.progress) : progress;
 	const pct = shownPct === undefined ? null : downloadPercent(shownPct);
 	const isPending = pending !== undefined;
+	// A failure recorded for a model whose file is on disk cannot be a
+	// download failure: the transfer finished and turning the model on
+	// failed. Say that, instead of "Download failed" beside Use/Delete.
+	const shownError =
+		error && model.downloaded
+			? `Downloaded, but turning it on failed: ${
+					error.startsWith(DOWNLOAD_FAILED_PREFIX)
+						? error.slice(DOWNLOAD_FAILED_PREFIX.length)
+						: error
+				}`
+			: error;
+	// the configured model while another engine is in charge: it is not
+	// "Active", and "Use" would do nothing visible (it is already the one)
+	const isStandby = standby !== undefined && model.downloaded;
 	const rateLine =
 		isPaused || isDownloading
 			? isPaused
@@ -76,21 +98,27 @@ export const ModelRow = memo(function ModelRow({
 				<div>
 					<p className="font-semibold text-stone-900">
 						{model.label}
-						{model.active && (
-							<span className="ml-2 text-xs font-medium text-pink-600 uppercase">
-								Active
+						{isStandby ? (
+							<span className="ml-2 text-xs font-medium text-stone-600 uppercase">
+								{standby}
 							</span>
+						) : (
+							model.active && (
+								<span className="ml-2 text-xs font-medium text-pink-600 uppercase">
+									Active
+								</span>
+							)
 						)}
 					</p>
 					<p className="text-sm text-stone-500">{model.description}</p>
-					{error && (
+					{shownError && (
 						<p role="alert" className="text-sm text-red-600 mt-1">
-							{error}
+							{shownError}
 						</p>
 					)}
 				</div>
 				<div className="flex gap-2 items-center shrink-0">
-					{model.downloaded && !model.active && (
+					{model.downloaded && !model.active && !isStandby && (
 						<Button
 							variant="bordered"
 							disabled={isPending}
@@ -119,9 +147,7 @@ export const ModelRow = memo(function ModelRow({
 							<Button variant="bordered" onClick={() => onPause(model.id)}>
 								Pause
 							</Button>
-							<Button variant="bordered" onClick={() => onCancel(model.id)}>
-								Cancel
-							</Button>
+							<CancelDownloadButton onConfirm={() => onCancel(model.id)} />
 						</>
 					)}
 					{isPaused && (
@@ -185,6 +211,13 @@ export interface ModelListContext {
 	actions: ModelRowActions;
 }
 
+/** The configured model of a section whose work another engine does. */
+export interface StandbyModel {
+	modelId: string;
+	/** badge shown instead of "Active" */
+	label: string;
+}
+
 /** A section's catalog models as rows. */
 export function ModelList({
 	models,
@@ -193,8 +226,9 @@ export function ModelList({
 	downloadRates,
 	failures,
 	pending,
-	actions
-}: ModelListContext & { models: ModelStatus[] }) {
+	actions,
+	standby
+}: ModelListContext & { models: ModelStatus[]; standby?: StandbyModel }) {
 	// `pending` is a lookup (the api-action hook's keyed flags): resolve
 	// each row's own action before handing it to the memoised row
 	return models.map((model) => (
@@ -206,6 +240,7 @@ export function ModelList({
 			rate={downloadRates[model.id]}
 			error={failures[model.id]?.message}
 			pending={pending(model.id)}
+			standby={standby?.modelId === model.id ? standby.label : undefined}
 			{...actions}
 		/>
 	));
@@ -245,6 +280,30 @@ function DeleteModelButton({
 				</span>
 			) : (
 				"Delete"
+			)}
+		</Button>
+	);
+}
+
+/**
+ * Cancel a running download behind the same two-click confirm as a
+ * discard: the backend drops the staged `.part`, so a slip onto the
+ * button next to Pause would throw the whole transfer away.
+ */
+function CancelDownloadButton({ onConfirm }: { onConfirm: () => void }) {
+	const { isConfirming, secondsLeft, confirm } = useConfirmClick();
+	return (
+		<Button
+			variant="bordered"
+			onClick={() => {
+				if (confirm()) onConfirm();
+			}}
+			classes={isConfirming ? "ring-red-400 text-red-600 whitespace-nowrap" : ""}
+		>
+			{isConfirming ? (
+				<span aria-live="polite">{`Really cancel? Progress is lost (${secondsLeft ?? 0}s)`}</span>
+			) : (
+				"Cancel"
 			)}
 		</Button>
 	);
