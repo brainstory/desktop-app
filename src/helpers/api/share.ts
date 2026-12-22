@@ -35,9 +35,19 @@ export function exportMarkdownApi(
 	return invokeCommand("exportMarkdown", { ideaId, includeTranscript });
 }
 
-/** Shorten a leading home directory to ~ for display. */
+/** Folders directly under the users directory that are nobody's home. */
+const SHARED_USER_DIRS = new Set(["shared", "public", "default", "all users", "guest"]);
+
+/**
+ * Shorten a leading home directory to ~ for display. The home directory
+ * is recognised by shape (`/Users/<name>`, `/home/<name>`,
+ * `<drive>:\Users\<name>`), so only a whole first component under the
+ * users directory counts, and never a shared one such as /Users/Shared.
+ */
 export function shortenHomePath(path: string): string {
-	return path.replace(/^(?:\/Users|C:\\Users)[/\\]?[^/\\]+/, "~");
+	const match = /^(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\)([^/\\]+)(?=[/\\]|$)/.exec(path);
+	if (!match || SHARED_USER_DIRS.has(match[1]!.toLowerCase())) return path;
+	return `~${path.slice(match[0].length)}`;
 }
 
 /** Import a shared idea or feedback JSON file. Opens a file dialog.
