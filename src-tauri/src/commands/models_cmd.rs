@@ -40,6 +40,7 @@ pub async fn list_models(app: tauri::AppHandle) -> Result<serde_json::Value, Str
 			.filter(|(_, entry)| entry.paused)
 			.map(|(id, entry)| (id.clone(), entry.pct))
 			.collect();
+		let total_memory = physical_memory_bytes();
 		let build = |kind: ModelKind| -> Vec<serde_json::Value> {
 			let list: &[crate::models::ModelSpec] = match kind {
 				ModelKind::Llm => &crate::models::LLM_MODELS,
@@ -56,7 +57,12 @@ pub async fn list_models(app: tauri::AppHandle) -> Result<serde_json::Value, Str
 					// the marker a pause left behind
 					let active_pct = progress.get(spec.id).copied();
 					let paused_pct = paused.get(spec.id).copied();
-					serde_json::to_value(ModelStatus {
+					let memory_warning = total_memory.and_then(|total| {
+						memory_warning(spec, &settings, total, |other| {
+							state.is_model_downloaded(other)
+						})
+					});
+					let mut row = serde_json::to_value(ModelStatus {
 						id: spec.id.to_string(),
 						label: spec.label.to_string(),
 						description: spec.description.to_string(),
@@ -99,7 +105,14 @@ pub async fn list_models(app: tauri::AppHandle) -> Result<serde_json::Value, Str
 							ModelKind::Stt => None,
 						},
 					})
-					.expect("serializing a ModelStatus row cannot fail")
+					.expect("serializing a ModelStatus row cannot fail");
+					// Advisory only, so it rides along as an optional key:
+					// present when this model is likely too large for the
+					// machine's memory (see `memory_warning`).
+					if let (Some(warning), Some(fields)) = (memory_warning, row.as_object_mut()) {
+						fields.insert("memoryWarning".into(), json!(warning));
+					}
+					row
 				})
 				.collect()
 		};
@@ -144,6 +157,100 @@ pub async fn get_apple_stt_status() -> Result<serde_json::Value, String> {
 	.map_err(|e| format!("apple stt status task failed: {e}"))?
 }
 
+/// Physical memory of this machine in bytes, where the platform reports
+/// it through sysconf (Linux, macOS); None elsewhere - the advisory
+/// built on it is then simply absent.
+fn physical_memory_bytes() -> Option<u64> {
+	#[cfg(unix)]
+	{
+		// SAFETY: sysconf takes no pointers and has no preconditions; it
+		// returns -1 for a name the system does not support.
+		let (pages, page_size) = unsafe {
+			(
+				libc::sysconf(libc::_SC_PHYS_PAGES),
+				libc::sysconf(libc::_SC_PAGESIZE),
+			)
+		};
+		(pages > 0 && page_size > 0).then(|| (pages as u64).saturating_mul(page_size as u64))
+	}
+	#[cfg(not(unix))]
+	{
+		None
+	}
+}
+
+/// The share of physical memory local models may plan to occupy before
+/// the row warns: two thirds, leaving the rest to the OS, the webview
+/// and everything else the person has open.
+const MEMORY_BUDGET_NUMERATOR: u64 = 2;
+const MEMORY_BUDGET_DENOMINATOR: u64 = 3;
+
+/// What running `spec` keeps resident, roughly: its files (the weights
+/// are mapped whole), for an LLM the KV cache of the configured context
+/// window, plus the selected model of the OTHER kind when that one is
+/// downloaded - the speech model and the LLM are loaded side by side.
+fn estimated_memory_bytes(
+	spec: &crate::models::ModelSpec,
+	settings: &crate::models::AiSettings,
+	downloaded: impl Fn(&crate::models::ModelSpec) -> bool,
+) -> u64 {
+	let window = |tokens: u32| -> u64 {
+		if tokens == 0 {
+			crate::llm::DEFAULT_N_CTX as u64
+		} else {
+			tokens as u64
+		}
+	};
+	let own = match spec.kind {
+		ModelKind::Llm => spec.total_size_bytes().saturating_add(
+			kv_bytes_per_token(spec).saturating_mul(window(settings.llm_ctx_tokens)),
+		),
+		ModelKind::Stt => spec.total_size_bytes(),
+	};
+	let companion = match spec.kind {
+		ModelKind::Llm => (!settings.uses_external_stt())
+			.then(|| find_model(&settings.stt_model, ModelKind::Stt))
+			.flatten(),
+		ModelKind::Stt => (!settings.uses_external_llm())
+			.then(|| find_model(&settings.llm_model, ModelKind::Llm))
+			.flatten(),
+	}
+	.filter(|other| downloaded(other))
+	.map(|other| match other.kind {
+		ModelKind::Llm => other.total_size_bytes().saturating_add(
+			kv_bytes_per_token(other).saturating_mul(window(settings.llm_ctx_tokens)),
+		),
+		ModelKind::Stt => other.total_size_bytes(),
+	})
+	.unwrap_or(0);
+	own.saturating_add(companion)
+}
+
+/// A one-line advisory when `spec` is likely too large for a machine
+/// with `total_memory` bytes of RAM, None when it fits. Nothing in the
+/// model flow refuses on memory - the person may know better (swap, a
+/// machine about to be upgraded) - but downloading and activating a
+/// 5 GB model on an 8 GB laptop without a word ends in heavy swapping
+/// or the app being killed, with nothing saying why.
+fn memory_warning(
+	spec: &crate::models::ModelSpec,
+	settings: &crate::models::AiSettings,
+	total_memory: u64,
+	downloaded: impl Fn(&crate::models::ModelSpec) -> bool,
+) -> Option<String> {
+	let needed = estimated_memory_bytes(spec, settings, downloaded);
+	let budget = total_memory / MEMORY_BUDGET_DENOMINATOR * MEMORY_BUDGET_NUMERATOR;
+	if needed <= budget {
+		return None;
+	}
+	let gb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+	Some(format!(
+		"Needs about {:.1} GB of memory with the other selected model; this computer has {:.0} GB, so it may run slowly or fail to load",
+		gb(needed),
+		gb(total_memory)
+	))
+}
+
 /// Removes the download's bookkeeping entries when dropped, so even a
 /// panicking task can't wedge future downloads with a stale entry.
 struct DownloadGuard {
@@ -152,9 +259,10 @@ struct DownloadGuard {
 }
 
 /// Bytes-per-second and ETA from consecutive progress reports. Progress
-/// arrives every ~2 MB (or on completion), so each delta is a meaningful
-/// sample; the rate is lightly smoothed so the label does not flicker,
-/// and the ETA derives from the smoothed rate.
+/// arrives a few times a second while bytes flow (and once up front for
+/// a resumed transfer, which makes that report the baseline), so each
+/// delta is a meaningful sample; the rate is lightly smoothed so the
+/// label does not flicker, and the ETA derives from the smoothed rate.
 struct ProgressRate {
 	total: u64,
 	last: Option<(std::time::Instant, u64)>,
@@ -313,16 +421,28 @@ fn unregister_download(state: &AppState, model_id: &str) {
 }
 
 /// Cancel the in-flight model load (the load's progress callback
-/// aborts). Safe when no load is running: the flag is consumed by the
-/// next load's completion check.
+/// aborts). A cancel belongs to the load it was pressed for: with no
+/// load holding the LLM slot there is nothing to cancel, and the
+/// request is dropped instead of being left behind as a flag that
+/// would abort the NEXT, unrelated load the moment it starts.
 #[tauri::command]
 pub fn cancel_model_load(app: tauri::AppHandle) -> Result<(), String> {
 	use tauri::Manager;
-	let state = app.state::<AppState>();
-	state
-		.llm_load_cancel
-		.store(true, std::sync::atomic::Ordering::Relaxed);
+	request_llm_load_cancel(&app.state::<AppState>());
 	Ok(())
+}
+
+/// Set the LLM load's cancel flag when a load (or anything else that
+/// claimed the slot) is in flight; returns whether it was set. A flag
+/// set while the claim belongs to something that does not consume it
+/// (the rollback after a cancelled switch, a delete) is cleared by the
+/// next load when it claims the slot.
+fn request_llm_load_cancel(state: &AppState) -> bool {
+	if !state.llm_loading.load(Ordering::SeqCst) {
+		return false;
+	}
+	state.llm_load_cancel.store(true, Ordering::Relaxed);
+	true
 }
 
 /// Everything the download pre-flight resolved, produced in one pass on
@@ -548,7 +668,19 @@ pub async fn download_model(
 				// snapshots), so it must be reported as a failure instead
 				// of "done": the UI would otherwise show a downloaded
 				// model the app cannot load.
-				if let Err(e) = crate::models::materialize_snapshot_in(&cache, file, spec.sha256) {
+				// (links, and on a filesystem without them a multi-GB
+				// copy: blocking work, kept off the async worker)
+				let published = {
+					let cache = cache.clone();
+					let file = file.clone();
+					let snapshot = spec.sha256;
+					tauri::async_runtime::spawn_blocking(move || {
+						crate::models::materialize_snapshot_in(&cache, &file, snapshot)
+					})
+					.await
+					.unwrap_or_else(|e| Err(format!("publish task failed: {e}")))
+				};
+				if let Err(e) = published {
 					log::error!(
 						"could not create the cache snapshot for {} ({}): {e}",
 						spec.id,
@@ -584,38 +716,51 @@ pub async fn download_model(
 					// Load the model now when the loader's plan calls for
 					// it - or, when nothing local is set up for this kind
 					// yet, after activating it first (see DownloadPlan).
-					let state = app_handle.state::<AppState>();
-					let load_generation =
-						match download_plan(&state, &spec, crate::apple::speech_available()) {
-							DownloadPlan::LoadSelected(generation) => Some(generation),
-							DownloadPlan::ActivateThenLoad => {
-								match state.mutate_ai_settings(|s| {
-									apply_activation(s, &spec);
-									Ok(())
-								}) {
-									Ok((_settings, generation)) => {
-										// the models list's "Active" badge must
-										// move without waiting for another event
-										let _ = app_handle.emit(
-											"model-download",
-											DownloadEvent::Activated {
-												model_id: model_id.clone(),
-												label: spec_label.clone(),
-											},
-										);
-										Some(generation)
-									}
-									Err(e) => {
-										log::error!(
-											"could not activate the downloaded model {}: {e}",
-											spec.id
-										);
-										None
+					// The plan stats every catalog file and the activation
+					// writes the settings row (database, keychain probes):
+					// blocking work, kept off the async worker.
+					let (load_generation, activated) = {
+						let app = app_handle.clone();
+						let spec = spec.clone();
+						tauri::async_runtime::spawn_blocking(move || {
+							let state = app.state::<AppState>();
+							match download_plan(&state, &spec, crate::apple::speech_available()) {
+								DownloadPlan::LoadSelected(generation) => (Some(generation), false),
+								DownloadPlan::ActivateThenLoad => {
+									match state.mutate_ai_settings(|s| {
+										apply_activation(s, &spec);
+										Ok(())
+									}) {
+										Ok((_settings, generation)) => (Some(generation), true),
+										Err(e) => {
+											log::error!(
+												"could not activate the downloaded model {}: {e}",
+												spec.id
+											);
+											(None, false)
+										}
 									}
 								}
+								DownloadPlan::Nothing => (None, false),
 							}
-							DownloadPlan::Nothing => None,
-						};
+						})
+						.await
+						.unwrap_or_else(|e| {
+							log::error!("post-download plan task failed: {e}");
+							(None, false)
+						})
+					};
+					if activated {
+						// the models list's "Active" badge must move without
+						// waiting for another event
+						let _ = app_handle.emit(
+							"model-download",
+							DownloadEvent::Activated {
+								model_id: model_id.clone(),
+								label: spec_label.clone(),
+							},
+						);
+					}
 					if let Some(generation) = load_generation {
 						// A load failure must not read as a successful
 						// activation (the runtime-status event fires from
@@ -628,7 +773,30 @@ pub async fn download_model(
 							let events = crate::AppStatusEvents(&app2);
 							match spec.kind {
 								ModelKind::Llm => state.load_llm_events(&events, &spec, generation),
-								ModelKind::Stt => state.load_stt_events(&events, &spec, generation),
+								ModelKind::Stt => {
+									let loaded = state.load_stt_events(&events, &spec, generation);
+									// The load path reports the local model itself
+									// (ready, or its error). When something else
+									// transcribes - Apple Speech in auto mode, with
+									// this model only its fallback - the loader's
+									// own reconciliation puts that status back,
+									// exactly as it does at startup.
+									let decided_elsewhere = crate::plan_model_load(
+										&state.ai_settings(),
+										crate::apple::speech_available(),
+										|candidate| state.is_model_downloaded(candidate),
+									)
+									.stt_status
+									.is_some();
+									if decided_elsewhere {
+										crate::models::loader::reconcile_slot_to_current(
+											&state,
+											&events,
+											ModelKind::Stt,
+										);
+									}
+									loaded
+								}
 							}
 						})
 						.await
@@ -668,6 +836,22 @@ pub async fn download_model(
 							.lock()
 							.unwrap_or_else(|e| e.into_inner())
 							.remove(&model_id);
+						// A multi-file model publishes each file as it lands,
+						// so a cancel during a later file would leave the
+						// finished ones (Parakeet's 652 MB encoder) on disk
+						// behind a row that shows neither Delete nor
+						// Discard. Take them back: a cancel frees the space.
+						if !spec.companions.is_empty() {
+							let cache = cache.clone();
+							let spec = spec.clone();
+							let cleanup = tauri::async_runtime::spawn_blocking(move || {
+								discard_published_files(&cache, &spec)
+							})
+							.await;
+							if let Err(e) = cleanup {
+								log::warn!("cancel cleanup task failed: {e}");
+							}
+						}
 						let _ = on_event.send(DownloadEvent::Cancelled {
 							model_id: None,
 							label: None,
@@ -735,6 +919,45 @@ pub async fn download_model(
 	Ok(())
 }
 
+/// Take back the files a cancelled multi-file download already
+/// published: each file's entry under `snapshots/<main sha256>/` (a
+/// folder only this app writes - other tools name theirs after a
+/// commit), the folder once empty, any staged remainder, and the blob
+/// unless a snapshot of another tool still carries that file. Best
+/// effort: a failure is logged and the rest still goes.
+fn discard_published_files(cache: &std::path::Path, spec: &crate::models::ModelSpec) {
+	for file in spec.all_file_specs() {
+		let blob = crate::models::hf_blob_path(cache, &file);
+		let Some(repo_dir) = blob.parent().and_then(std::path::Path::parent) else {
+			continue;
+		};
+		let snapshot_dir = repo_dir.join("snapshots").join(spec.sha256);
+		let entry = snapshot_dir.join(file.filename);
+		if entry.symlink_metadata().is_ok() {
+			if let Err(e) = std::fs::remove_file(&entry) {
+				log::warn!("could not remove {}: {e}", entry.display());
+				continue;
+			}
+		}
+		// only succeeds once the folder is empty, which is the point
+		let _ = std::fs::remove_dir(&snapshot_dir);
+		if let Err(e) = crate::models::remove_staged_part(&blob) {
+			log::warn!("could not remove the staged part of {}: {e}", file.filename);
+		}
+		// Still resolvable without this app's entry: another tool
+		// fetched the same file into its own snapshot. Its link and the
+		// blob behind it are not this download's to remove.
+		if crate::models::hf_cache_model_path(cache, &file).is_some() {
+			continue;
+		}
+		// nothing publishes the file any more: prune its blob (kept
+		// when a snapshot still links to it under another name)
+		if let Err(e) = crate::models::remove_cached_model(cache, &file, &Default::default()) {
+			log::warn!("could not remove the cached {}: {e}", file.filename);
+		}
+	}
+}
+
 /// Why `spec` cannot be deleted right now, if anything: its download
 /// is still running, or just finished and is about to auto-load (the
 /// cancel entry holds the slot until that load is done). Download
@@ -800,12 +1023,17 @@ fn delete_model_files(
 /// The exclusive delete for `spec` against the real runtime slots,
 /// over an injectable event sink and hub-cache list (tests point the
 /// caches at temp dirs; production passes every candidate).
+/// `discarding_pause` is set when the delete is the Discard of a paused
+/// download: there may be nothing on disk at all (a pause that landed
+/// before the first byte), and dropping the pause is then the whole
+/// job, not a "model file not found" failure.
 fn delete_model_events(
 	state: &AppState,
 	events: &dyn crate::StatusEvents,
 	spec: &crate::models::ModelSpec,
 	caches: &[std::path::PathBuf],
 	slot_wait: std::time::Duration,
+	discarding_pause: bool,
 ) -> Result<(), String> {
 	// Hash verification of snapshot files runs BEFORE the engine-slot
 	// claim: the delete can wait a long time for an in-flight model load,
@@ -819,7 +1047,7 @@ fn delete_model_events(
 		.map(|file| crate::models::verified_snapshot_files(caches, file))
 		.collect();
 	let delete_files = || {
-		let mut deleted = false;
+		let mut deleted = discarding_pause;
 		for (file, verified) in files.iter().zip(&verified) {
 			deleted |= delete_model_files(state, file, caches, verified)?;
 		}
@@ -838,6 +1066,45 @@ fn delete_model_events(
 	state.delete_model_kind_events(events, spec, &blocked, &delete_files, slot_wait)
 }
 
+/// Delete `spec` and, with it, the marker of a paused download of it.
+/// Returns whether such a paused download was discarded, so the caller
+/// can tell the UI (which keeps its own "paused" entry until an event
+/// clears it).
+///
+/// The marker is removed only AFTER the delete went through: a delete
+/// that is refused because the model is downloading again (Resume
+/// followed at once by Discard) must leave the pause control of that
+/// running download intact.
+fn delete_model_and_pause_marker(
+	state: &AppState,
+	events: &dyn crate::StatusEvents,
+	spec: &crate::models::ModelSpec,
+	caches: &[std::path::PathBuf],
+	slot_wait: std::time::Duration,
+) -> Result<bool, String> {
+	let is_paused = || {
+		state
+			.download_pauses
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.get(spec.id)
+			.is_some_and(|entry| entry.paused)
+	};
+	delete_model_events(state, events, spec, caches, slot_wait, is_paused())?;
+	// The delete held the engine slot with no download registered, so
+	// an entry still marked paused is the one this delete discards; a
+	// download that registered since replaced it with a live entry.
+	let mut pauses = state
+		.download_pauses
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
+	let discarded = pauses.get(spec.id).is_some_and(|entry| entry.paused);
+	if discarded {
+		pauses.remove(spec.id);
+	}
+	Ok(discarded)
+}
+
 #[tauri::command]
 pub async fn delete_model(app: tauri::AppHandle, model_id: String) -> Result<(), String> {
 	// Dropping the mmapped engine and removing a multi-GB file can stall
@@ -847,16 +1114,23 @@ pub async fn delete_model(app: tauri::AppHandle, model_id: String) -> Result<(),
 		let spec = find_model(&model_id, ModelKind::Llm)
 			.or_else(|| find_model(&model_id, ModelKind::Stt))
 			.ok_or_else(|| format!("unknown model {model_id}"))?;
-		// a paused download's marker goes with the model (its staged file
-		// is removed by the delete path itself)
-		state
-			.download_pauses
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.remove(&model_id);
 		let events = crate::AppStatusEvents(&app);
 		let caches = crate::models::hf_hub_cache_candidates();
-		delete_model_events(&state, &events, spec, &caches, DELETE_SLOT_WAIT)
+		let discarded_pause =
+			delete_model_and_pause_marker(&state, &events, spec, &caches, DELETE_SLOT_WAIT)?;
+		if discarded_pause {
+			// Discard of a paused download: the download store drops its
+			// "paused" entry only on an event, and without one the row
+			// kept offering Resume for a transfer that no longer exists.
+			let _ = app.emit(
+				"model-download",
+				DownloadEvent::Cancelled {
+					model_id: Some(spec.id.to_string()),
+					label: Some(spec.label.to_string()),
+				},
+			);
+		}
+		Ok(())
 	})
 	.await
 	.map_err(|e| format!("delete task failed: {e}"))?
@@ -969,6 +1243,32 @@ fn apply_activation(settings: &mut crate::models::AiSettings, spec: &crate::mode
 	}
 }
 
+/// [`apply_activation`] for an explicit "Use" on a model row: the
+/// person asked for THIS model, so the routing follows it as well. For
+/// a speech model that means local transcription by the local engine -
+/// with Apple Speech (chosen, or picked by auto) or the external
+/// endpoint in front, the model would load, occupy memory and never
+/// transcribe, while its row kept offering "Use". The LLM half of the
+/// same rule lives in [`apply_activation`]. A finished download does
+/// not go through here: it must not overturn an engine choice.
+fn apply_explicit_activation(
+	settings: &mut crate::models::AiSettings,
+	spec: &crate::models::ModelSpec,
+	apple_available: bool,
+) {
+	apply_activation(settings, spec);
+	if spec.kind == ModelKind::Stt {
+		if settings.uses_external_stt() {
+			settings.stt_mode = crate::models::SttMode::Local;
+		}
+		if settings.stt_engine.effective_with(apple_available)
+			!= crate::models::SpeechEngine::Whisper
+		{
+			settings.stt_engine = crate::models::SpeechEngine::Whisper;
+		}
+	}
+}
+
 /// Explicitly activate (and load if needed) a downloaded model. The
 /// settings row is only updated once the engine actually loaded, so the
 /// recorded active model can never disagree with the runtime.
@@ -1014,9 +1314,10 @@ pub async fn activate_model(app: tauri::AppHandle, model_id: String) -> Result<(
 				// with the runtime; the patch applies to the LATEST state,
 				// so a settings save that landed while the engine was
 				// loading survives this commit
+				let apple_available = crate::apple::speech_available();
 				state
 					.mutate_ai_settings(|s| {
-						apply_activation(s, &spec);
+						apply_explicit_activation(s, &spec, apple_available);
 						Ok(())
 					})
 					.map(|_| ())
@@ -1562,7 +1863,7 @@ mod tests {
 		std::fs::write(state.model_path(spec), b"stub").expect("model file");
 		let events = RecordingEvents(std::sync::Mutex::new(Vec::new()));
 
-		super::delete_model_events(&state, &events, spec, &[], Duration::from_secs(5))
+		super::delete_model_events(&state, &events, spec, &[], Duration::from_secs(5), false)
 			.expect("the delete succeeds");
 
 		assert!(
@@ -1575,8 +1876,9 @@ mod tests {
 			events.0.lock().unwrap()
 		);
 
-		let err = super::delete_model_events(&state, &events, spec, &[], Duration::from_secs(5))
-			.expect_err("nothing is left to delete");
+		let err =
+			super::delete_model_events(&state, &events, spec, &[], Duration::from_secs(5), false)
+				.expect_err("nothing is left to delete");
 		assert_eq!(err, "model file not found");
 	}
 	/// A multi-file model goes as a whole: every file's snapshot link
@@ -1616,6 +1918,7 @@ mod tests {
 			spec,
 			&[cache.path().to_path_buf()],
 			Duration::from_secs(5),
+			false,
 		)
 		.expect("the delete succeeds");
 
@@ -1634,6 +1937,290 @@ mod tests {
 		assert!(
 			!state.models_dir().join(spec.id).exists(),
 			"link folder removed"
+		);
+	}
+
+	#[test]
+	fn a_load_cancel_without_a_load_is_dropped_instead_of_kept_for_the_next_one() {
+		let (state, _dir) = temp_state("cancel-load");
+		// nothing holds the LLM slot: the request has no load to cancel,
+		// and a flag left behind would abort the next, unrelated load
+		// at its first progress callback
+		assert!(!super::request_llm_load_cancel(&state));
+		assert!(
+			!state.llm_load_cancel.load(Ordering::Relaxed),
+			"no stale cancel is left for a later load"
+		);
+
+		// a load in flight: the cancel is delivered
+		state.llm_loading.store(true, Ordering::SeqCst);
+		assert!(super::request_llm_load_cancel(&state));
+		assert!(state.llm_load_cancel.load(Ordering::Relaxed));
+	}
+
+	fn mark_paused(state: &AppState, model_id: &str, pct: f64) {
+		let _ = register_download(state, model_id).expect("register");
+		{
+			let mut pauses = state
+				.download_pauses
+				.lock()
+				.unwrap_or_else(|e| e.into_inner());
+			let entry = pauses.get_mut(model_id).expect("pause entry");
+			entry.pct = pct;
+			entry.paused = true;
+		}
+		unregister_download(state, model_id);
+	}
+
+	fn pause_entry(state: &AppState, model_id: &str) -> Option<bool> {
+		state
+			.download_pauses
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.get(model_id)
+			.map(|entry| entry.paused)
+	}
+
+	#[test]
+	fn discarding_a_paused_download_succeeds_even_with_nothing_on_disk() {
+		use std::time::Duration;
+		let (state, _dir) = temp_state("discard");
+		let spec = crate::models::find_model("whisper-small-en", crate::models::ModelKind::Stt)
+			.expect("catalog model");
+		let events = RecordingEvents(std::sync::Mutex::new(Vec::new()));
+		// paused while still waiting for the server's headers: no byte
+		// was staged, so there is no file for the delete to remove
+		mark_paused(&state, spec.id, 0.0);
+
+		let discarded = super::delete_model_and_pause_marker(
+			&state,
+			&events,
+			spec,
+			&[],
+			Duration::from_secs(5),
+		)
+		.expect("Discard is not a 'model file not found' failure");
+
+		assert!(
+			discarded,
+			"the caller is told to emit the event that clears the UI's paused row"
+		);
+		assert_eq!(pause_entry(&state, spec.id), None, "the marker is gone");
+
+		// with neither a marker nor a file, a delete has nothing to do
+		let err = super::delete_model_and_pause_marker(
+			&state,
+			&events,
+			spec,
+			&[],
+			Duration::from_secs(5),
+		)
+		.expect_err("nothing is left to delete");
+		assert_eq!(err, "model file not found");
+	}
+
+	#[test]
+	fn discarding_a_paused_download_removes_its_staged_bytes() {
+		use std::time::Duration;
+		let (state, _dir) = temp_state("discard-part");
+		let cache = tempfile::tempdir().expect("cache");
+		let spec = crate::models::find_model("whisper-small-en", crate::models::ModelKind::Stt)
+			.expect("catalog model");
+		let events = RecordingEvents(std::sync::Mutex::new(Vec::new()));
+		let part = crate::models::part_path(&crate::models::hf_blob_path(cache.path(), spec));
+		std::fs::create_dir_all(part.parent().unwrap()).expect("blobs dir");
+		std::fs::write(&part, b"staged prefix").expect("staged part");
+		mark_paused(&state, spec.id, 30.0);
+
+		let discarded = super::delete_model_and_pause_marker(
+			&state,
+			&events,
+			spec,
+			&[cache.path().to_path_buf()],
+			Duration::from_secs(5),
+		)
+		.expect("discard");
+
+		assert!(discarded);
+		assert!(!part.exists(), "the staged prefix is removed");
+		assert_eq!(pause_entry(&state, spec.id), None);
+	}
+
+	#[test]
+	fn a_refused_delete_leaves_the_running_downloads_pause_control_alone() {
+		use std::time::Duration;
+		let (state, _dir) = temp_state("refused-delete");
+		let spec = crate::models::find_model("whisper-small-en", crate::models::ModelKind::Stt)
+			.expect("catalog model");
+		let events = RecordingEvents(std::sync::Mutex::new(Vec::new()));
+		// Resume followed at once by Discard: the model is downloading
+		// again when the delete arrives
+		let (_cancel, pause) = register_download(&state, spec.id).expect("register");
+
+		let err = super::delete_model_and_pause_marker(
+			&state,
+			&events,
+			spec,
+			&[],
+			Duration::from_secs(5),
+		)
+		.expect_err("a downloading model cannot be deleted");
+		assert_eq!(err, "model is currently downloading");
+
+		// the refused delete must not have eaten the pause entry: Pause
+		// has to keep working on the transfer that is still running
+		assert_eq!(pause_entry(&state, spec.id), Some(false));
+		let pauses = state
+			.download_pauses
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		let entry = pauses.get(spec.id).expect("pause entry survives");
+		entry.token.store(true, Ordering::Relaxed);
+		assert!(
+			pause.load(Ordering::Relaxed),
+			"the entry still controls the running download"
+		);
+	}
+
+	#[test]
+	fn using_a_speech_model_routes_transcription_to_it() {
+		use crate::models::{find_model, LlmMode, ModelKind, SpeechEngine, SttMode};
+		let (state, _dir) = temp_state("explicit-activate");
+		let stt = find_model("whisper-small-en", ModelKind::Stt).unwrap();
+		let base = state.ai_settings();
+
+		// Apple Speech chosen explicitly: "Use" on a local speech model
+		// means that model transcribes - not "load it and keep using
+		// Apple Speech"
+		let mut apple = base.clone();
+		apple.stt_engine = SpeechEngine::Apple;
+		super::apply_explicit_activation(&mut apple, stt, true);
+		assert_eq!(apple.stt_model, "whisper-small-en");
+		assert_eq!(apple.stt_engine, SpeechEngine::Whisper);
+
+		// auto on a system where auto means Apple Speech: same
+		let mut auto_apple = base.clone();
+		auto_apple.stt_engine = SpeechEngine::Auto;
+		super::apply_explicit_activation(&mut auto_apple, stt, true);
+		assert_eq!(auto_apple.stt_engine, SpeechEngine::Whisper);
+
+		// auto where the local engine already transcribes: the engine
+		// choice is left as the person set it
+		let mut auto_local = base.clone();
+		auto_local.stt_engine = SpeechEngine::Auto;
+		super::apply_explicit_activation(&mut auto_local, stt, false);
+		assert_eq!(auto_local.stt_engine, SpeechEngine::Auto);
+		assert_eq!(auto_local.stt_model, "whisper-small-en");
+
+		// the external endpoint in front: back to this computer
+		let mut external = base.clone();
+		external.stt_engine = SpeechEngine::Whisper;
+		external.stt_mode = SttMode::External;
+		external.ext_stt_base_url = "http://localhost:9000".into();
+		external.llm_mode = LlmMode::External;
+		super::apply_explicit_activation(&mut external, stt, false);
+		assert_eq!(external.stt_mode, SttMode::Local);
+		assert_eq!(
+			external.llm_mode,
+			LlmMode::External,
+			"the LLM routing is untouched"
+		);
+
+		// a finished download only records the model: it must not
+		// overturn an explicit engine choice
+		let mut downloaded = base.clone();
+		downloaded.stt_engine = SpeechEngine::Apple;
+		super::apply_activation(&mut downloaded, stt);
+		assert_eq!(downloaded.stt_engine, SpeechEngine::Apple);
+		assert_eq!(downloaded.stt_model, "whisper-small-en");
+	}
+
+	#[test]
+	fn cancelling_a_multi_file_download_takes_back_the_files_that_landed() {
+		let cache = tempfile::tempdir().expect("cache");
+		let spec = crate::models::find_model("parakeet-tdt-0.6b-v3", crate::models::ModelKind::Stt)
+			.expect("catalog model");
+		let files = spec.all_file_specs();
+		// the encoder and the first companion finished and were
+		// published; the cancel lands while the next file transfers
+		for file in &files[..2] {
+			let blob = crate::models::hf_blob_path(cache.path(), file);
+			std::fs::create_dir_all(blob.parent().unwrap()).expect("blobs dir");
+			std::fs::write(&blob, file.filename).expect("blob");
+			crate::models::materialize_snapshot_in(cache.path(), file, spec.sha256)
+				.expect("publish");
+		}
+		let repo = crate::models::hf_blob_path(cache.path(), spec)
+			.parent()
+			.and_then(std::path::Path::parent)
+			.expect("repo dir")
+			.to_path_buf();
+		// another tool fetched the first companion into its own (commit
+		// named) snapshot: that copy is not this download's to remove
+		#[cfg(target_family = "unix")]
+		let foreign = {
+			let foreign = repo.join("snapshots").join("commit-of-another-tool");
+			std::fs::create_dir_all(&foreign).expect("foreign snapshot");
+			std::os::unix::fs::symlink(
+				std::path::Path::new("../../blobs").join(files[1].sha256),
+				foreign.join(files[1].filename),
+			)
+			.expect("foreign link");
+			foreign
+		};
+
+		super::discard_published_files(cache.path(), spec);
+
+		assert!(
+			!crate::models::hf_blob_path(cache.path(), spec).exists(),
+			"the finished main file no longer occupies the disk"
+		);
+		assert!(
+			!repo.join("snapshots").join(spec.sha256).exists(),
+			"the model's own snapshot folder is gone"
+		);
+		#[cfg(target_family = "unix")]
+		{
+			assert!(
+				foreign.join(files[1].filename).is_file(),
+				"another tool's snapshot entry still resolves"
+			);
+			assert!(crate::models::hf_blob_path(cache.path(), &files[1]).is_file());
+		}
+		#[cfg(not(target_family = "unix"))]
+		assert!(!crate::models::hf_blob_path(cache.path(), &files[1]).exists());
+	}
+
+	#[test]
+	fn a_model_too_large_for_the_machine_is_flagged() {
+		use crate::models::{find_model, ModelKind};
+		let (state, _dir) = temp_state("memory");
+		let settings = state.ai_settings();
+		let large = find_model("gemma-4-E4B", ModelKind::Llm).unwrap();
+		const GB: u64 = 1024 * 1024 * 1024;
+
+		// a 5.2 GB model on an 8 GB laptop: flagged, with both figures
+		let warning =
+			super::memory_warning(large, &settings, 8 * GB, |_| false).expect("too large for 8 GB");
+		assert!(warning.contains("8 GB"), "names the machine: {warning}");
+		// the same model with room to spare: nothing to say
+		assert_eq!(
+			super::memory_warning(large, &settings, 32 * GB, |_| false),
+			None
+		);
+
+		// the estimate covers the weights, the KV cache of the window
+		// and the other kind's selected model when it is downloaded
+		let alone = super::estimated_memory_bytes(large, &settings, |_| false);
+		let window = crate::llm::DEFAULT_N_CTX as u64;
+		assert_eq!(
+			alone,
+			large.total_size_bytes() + super::kv_bytes_per_token(large) * window
+		);
+		let speech = find_model(&settings.stt_model, ModelKind::Stt).expect("default stt model");
+		assert_eq!(
+			super::estimated_memory_bytes(large, &settings, |_| true),
+			alone + speech.total_size_bytes()
 		);
 	}
 }
