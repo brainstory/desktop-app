@@ -388,20 +388,41 @@ pub async fn save_ai_settings(app: tauri::AppHandle, ai: serde_json::Value) -> R
 				return Err("change was not saved (the new server was not confirmed)".into());
 			}
 		}
-		// one critical section over read-latest, apply and persist, so a
-		// concurrent writer (model activation, another save) can never be
-		// overwritten by a stale full snapshot
-		let (settings, generation) = state.mutate_ai_settings(|s| s.apply_updates(&ai))?;
-
-		// Activate models that are ready to go with the new settings.
-		// Started only after the mutation committed, never under its
-		// lock. The returned generation is the pair of the settings
-		// snapshot: the loader treats any later generation as newer and
-		// lets that run own the outcome.
-		crate::spawn_model_loader(work_app.clone(), settings, generation);
-		Ok(())
+		save_and_load(state, &ai, |settings, generation| {
+			crate::spawn_model_loader(work_app.clone(), settings, generation);
+		})
 	})
 	.await
+}
+
+/// Persist an AI settings update and hand what was committed to
+/// `start_loader`, which activates the models that are ready to go with
+/// it.
+///
+/// One critical section covers read-latest, apply and persist, so a
+/// concurrent writer (model activation, another save) can never be
+/// overwritten by a stale full snapshot. The loader is started only
+/// after the mutation committed, never under its lock; the generation is
+/// the pair of the settings snapshot: the loader treats any later
+/// generation as newer and lets that run own the outcome.
+///
+/// A save can fail at a secret after its settings row committed. That
+/// routing IS live, so the loader runs for it before the failure is
+/// reported - otherwise chats would keep failing on a local model nobody
+/// loads until the next save.
+fn save_and_load(
+	state: &AppState,
+	ai: &serde_json::Value,
+	start_loader: impl FnOnce(crate::models::AiSettings, u64),
+) -> Result<(), String> {
+	let (committed, outcome) = match state.mutate_ai_settings_reporting(|s| s.apply_updates(ai)) {
+		Ok(committed) => (Some(committed), Ok(())),
+		Err(failure) => (failure.committed.map(|live| *live), Err(failure.message)),
+	};
+	if let Some((settings, generation)) = committed {
+		start_loader(settings, generation);
+	}
+	outcome
 }
 
 #[tauri::command]
@@ -644,6 +665,60 @@ pub async fn set_updates_enabled(app: tauri::AppHandle, enabled: bool) -> Result
 		store_updates_enabled(state, enabled)
 	})
 	.await
+}
+
+#[cfg(test)]
+mod save_and_load_tests {
+	use super::save_and_load;
+	use crate::models::{AppState, LlmMode};
+
+	#[test]
+	fn a_save_that_fails_at_a_secret_still_loads_the_committed_routing() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db_path = dir.path().join("t.db");
+		let db = crate::db::Db::open(&db_path).expect("db");
+		let state = AppState::new(db, dir.path().to_path_buf());
+		let mut loads = Vec::new();
+		save_and_load(
+			&state,
+			&serde_json::json!({
+				"llmMode": "external",
+				"extLlmBaseUrl": "http://localhost:1234/v1",
+			}),
+			|settings, generation| loads.push((settings.llm_mode, generation)),
+		)
+		.expect("start in external mode");
+		// the key's own write is refused, after the settings row
+		rusqlite::Connection::open(&db_path)
+			.expect("open")
+			.execute_batch(&format!(
+				"CREATE TRIGGER refuse BEFORE INSERT ON settings WHEN NEW.key = '{}'
+				 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+				crate::secrets::Secret::ExtLlmApiKey.store_key()
+			))
+			.expect("trigger");
+
+		save_and_load(
+			&state,
+			&serde_json::json!({ "llmMode": "local", "extLlmApiKey": "fake-test-key" }),
+			|settings, generation| loads.push((settings.llm_mode, generation)),
+		)
+		.expect_err("the failure is still reported");
+		assert_eq!(
+			loads,
+			vec![(LlmMode::External, 1), (LlmMode::Local, 2)],
+			"the committed local mode got its loader run"
+		);
+
+		// an update that commits nothing starts nothing
+		save_and_load(
+			&state,
+			&serde_json::json!({ "llmMode": "nonsense" }),
+			|settings, generation| loads.push((settings.llm_mode, generation)),
+		)
+		.expect_err("rejected");
+		assert_eq!(loads.len(), 2);
+	}
 }
 
 #[cfg(test)]
