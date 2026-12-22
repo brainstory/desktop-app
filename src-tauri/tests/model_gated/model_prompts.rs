@@ -7,6 +7,7 @@
 //! oversized payloads; they need a fixture whose trained context is at
 //! least 8192 tokens (smaller windows degenerate: the summarize budget
 //! `trained - 4096 - 64` saturates at zero and generation collapses).
+//! Skipped when LLM_MODEL_PATH is not set.
 //! Run: LLM_MODEL_PATH=<gguf> cargo test --test model_gated model_prompts -- --nocapture
 
 use brainstory_lib::llm::LocalLlm;
@@ -53,10 +54,11 @@ fn assert_clean(label: &str, returned: &str, streamed: &str) {
 fn model_prompt_suite() {
 	// one model load, serial phases: two parallel Metal contexts from
 	// two independent tests collide on GPU memory
-	let path = std::env::var("LLM_MODEL_PATH").expect("set LLM_MODEL_PATH to a llama gguf");
-	let backend =
-		Arc::new(llama_cpp_2::llama_backend::LlamaBackend::init().expect("backend init failed"));
-	let llm = LocalLlm::load(backend, std::path::Path::new(&path), "test", 0).expect("load failed");
+	let Some(path) = crate::gated_path("LLM_MODEL_PATH", "a llama gguf") else {
+		return;
+	};
+	let _one_model_at_a_time = crate::model_lock();
+	let llm = LocalLlm::load(crate::llama_backend(), &path, "test", 0).expect("load failed");
 	real_prompts_work_end_to_end(&llm);
 	kv_cache_reuse_produces_completions_and_skips_prefix_decode(&llm);
 	oversized_payload_fit_probes(&llm);
@@ -207,18 +209,19 @@ fn long_transcript(bytes: usize, multibyte: bool) -> Vec<ChatMessage> {
 ///   the generation cap to ~0 or fail the decode;
 /// - a multibyte-heavy oversized transcript exercises the byte-based
 ///   cut end to end;
-/// - an immutable payload too large for the window (a huge parent
-///   idea, which lives in the SYSTEM prompt and is never truncated)
-///   currently empties the user reply, stays over budget, and fails
-///   at prompt decode. That error is the documented current failure
-///   mode; the proposed fix must replace it with a clear too-large
-///   error before any decode happens (update this assertion then).
+/// - a huge parent idea lives in the SYSTEM prompt, which the fitter
+///   never truncates; `PromptRequest::system_prompt` caps it to the
+///   window it is budgeted for (`cap_idea_document`), so the request
+///   the app actually builds still fits and generates;
+/// - a system prompt that is past the window anyway (built directly,
+///   bypassing that cap) is refused with the clear "too long for the
+///   current context window" error before anything is decoded - not a
+///   prompt-decode failure, a hang or a generation over a cut prompt.
 ///
 /// What these runs CANNOT show is tag integrity of the final prompt:
 /// `generate` exposes only the token count, so whether the closing
-/// `</t>`/`</oid>` survive a cut is established by reading
-/// `build_prompt` (they do not: the cut keeps a prefix and appends the
-/// notice) - a fix needs a test seam exposing the fitted prompt.
+/// `</t>`/`</oid>` survive a fit is covered by the unit tests of the
+/// fitting code in `llm/`, not here.
 ///
 /// The already-fitting control is `real_prompts_work_end_to_end`
 /// above: a small transcript that triggers no truncation.
@@ -268,9 +271,10 @@ fn oversized_payload_fit_probes(llm: &LocalLlm) {
 		&streamed,
 	);
 
-	// ~270 KB of idea (~30k+ tokens for any tokenizer) in the system
-	// prompt: past the 16384 window itself, so the message the fitter
-	// CAN truncate is emptied and the prompt still does not fit.
+	// ~270 KB of parent idea (~30k+ tokens for any tokenizer), far past
+	// the window. The request is budgeted for the window the model was
+	// actually loaded with, as the command layer does, so the idea is
+	// capped to what fits and the reply is generated normally.
 	let huge_idea = PromptRequest {
 		chat_type: ChatType::Feedback,
 		messages: vec![
@@ -288,24 +292,45 @@ fn oversized_payload_fit_probes(llm: &LocalLlm) {
 		react_to_author: Some("Ada".into()),
 		react_to_is_current_user: false,
 		structured_feedback: false,
-		built_ctx: 16_384,
+		built_ctx: llm.built_ctx(),
 		model_is_large: false,
 	};
+	let capped_system = huge_idea.system_prompt();
+	assert!(
+		capped_system.len() < 270_000,
+		"the idea was not capped: {} byte system prompt",
+		capped_system.len()
+	);
+	let (returned, streamed) = generate(llm, &huge_idea);
+	assert_clean(
+		"feedback reply on a huge (capped) parent idea",
+		&returned,
+		&streamed,
+	);
+
+	// The same ~270 KB handed over as the system prompt itself, with no
+	// cap applied: nothing the fitter may cut can make this fit, so it
+	// must be refused up front with the error the UI explains.
 	let cancel = Arc::new(AtomicBool::new(false));
-	let system = huge_idea.system_prompt();
+	let oversized_system = "This idea body keeps repeating its core point.\n".repeat(6_000);
+	let mut streamed_anything = false;
 	let err = llm
 		.generate(
-			&system,
+			&oversized_system,
 			&huge_idea.messages,
 			None,
 			&cancel,
 			None,
-			&mut |_| {},
+			|_| streamed_anything = true,
 		)
-		.expect_err("a system payload past the window must fail, not hang or generate");
+		.expect_err("a system prompt past the window must fail, not hang or generate");
 	assert!(
-		err.contains("decode"),
-		"expected the documented prompt-decode failure, got: {err}"
+		err.contains("too long for the current context window"),
+		"expected the clear too-long error, got: {err}"
+	);
+	assert!(
+		!streamed_anything,
+		"nothing may be generated for a refused prompt"
 	);
 	println!("[f21] oversized system payload error: {err}");
 }

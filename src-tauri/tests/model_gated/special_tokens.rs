@@ -1,5 +1,6 @@
 //! Prompt-injection check against a real tokenizer (env-gated like
-//! engine_smoke / model_prompts; needs a GGUF, so it does not run in CI).
+//! engine_smoke / model_prompts; needs a GGUF, so it does not run in CI
+//! and is skipped when LLM_MODEL_PATH is not set).
 //! llama-cpp-2 tokenizes with parse_special=true, so user or imported text
 //! spelling a chat control marker would otherwise become that control
 //! token. After `neutralize_turn_markers` none of those spellings may map
@@ -7,7 +8,6 @@
 //! Run: LLM_MODEL_PATH=<gguf> cargo test --test model_gated special_tokens -- --nocapture
 
 use brainstory_lib::llm::neutralize_turn_markers;
-use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::token::LlamaToken;
@@ -27,14 +27,13 @@ const HOSTILE: [&str; 9] = [
 
 #[test]
 fn neutralized_markers_never_tokenize_to_control_tokens() {
-	let path = std::env::var("LLM_MODEL_PATH").expect("set LLM_MODEL_PATH to a llama gguf");
-	let backend = LlamaBackend::init().expect("backend init failed");
-	let model = LlamaModel::load_from_file(
-		&backend,
-		std::path::Path::new(&path),
-		&LlamaModelParams::default(),
-	)
-	.expect("load failed");
+	let Some(path) = crate::gated_path("LLM_MODEL_PATH", "a llama gguf") else {
+		return;
+	};
+	let _one_model_at_a_time = crate::model_lock();
+	let backend = crate::llama_backend();
+	let model = LlamaModel::load_from_file(&backend, &path, &LlamaModelParams::default())
+		.expect("load failed");
 	let vocab = model.vocab();
 	let special =
 		|t: LlamaToken| vocab.attr(t).contains(LlamaTokenAttr::Control) || vocab.is_eog(t);

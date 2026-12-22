@@ -58,9 +58,14 @@ fn assert_heard_twice(engine: &str, transcript: &str) {
 fn speech_pipeline_transcribes_real_speech() {
 	let (Some(model_dir), Some(wav)) = (env_path("PARAKEET_MODEL_DIR"), env_path("SPEECH_WAV"))
 	else {
+		assert!(
+			std::env::var_os("MODEL_GATED_REQUIRE").is_none(),
+			"MODEL_GATED_REQUIRE is set but PARAKEET_MODEL_DIR / SPEECH_WAV are not"
+		);
 		eprintln!("skipped: set PARAKEET_MODEL_DIR and SPEECH_WAV");
 		return;
 	};
+	let _one_model_at_a_time = crate::model_lock();
 	let speech = wav_to_samples(&std::fs::read(wav).expect("read SPEECH_WAV")).expect("decode");
 	// Diagnose a broken synthesizer/fixture before blaming VAD or the model.
 	assert!(
