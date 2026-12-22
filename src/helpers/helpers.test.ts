@@ -117,6 +117,18 @@ describe("formatISO8601ToHumanReadable", () => {
 		expect(expected).toContain("7:30 PM");
 	});
 
+	it("follows a change of the computer's timezone while running", () => {
+		const day = () => formatISO8601ToHumanReadable("2026-09-15T23:30:00", { day: "numeric" });
+		try {
+			vi.stubEnv("TZ", "UTC");
+			expect(day()).toBe("15");
+			vi.stubEnv("TZ", "Asia/Tokyo");
+			expect(day()).toBe("16");
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	it("keeps the local-zone default when no timezone is given", () => {
 		const local = new Date("2026-09-15T10:30:00Z").toLocaleDateString("en-US", {
 			hour: "numeric"
