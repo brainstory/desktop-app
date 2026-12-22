@@ -92,6 +92,17 @@ fn prompt_budget(n_ctx: u32, max_new_tokens: u32) -> usize {
 	(n_ctx as usize).saturating_sub(max_new_tokens as usize + 64)
 }
 
+/// Prompt room of an interview reply in a `n_ctx` window, whichever
+/// engine writes it: what is left after the reply and the larger of the
+/// two engines' reasoning reserves. The document attached to an
+/// interview is capped against this
+/// ([`crate::prompts::PromptRequest::system_prompt`]), so the engines'
+/// own fits always find room beside it.
+pub(crate) fn interview_prompt_budget(n_ctx: u32) -> usize {
+	let reasoning = external::reasoning_allowance(n_ctx).max(local::max_think_reserve(n_ctx));
+	prompt_budget(n_ctx, MAX_NEW_TOKENS_RESPONSE.saturating_add(reasoning))
+}
+
 /// Break control-token-shaped sequences so tokenizing the text with
 /// parse_special=true can never turn user/imported content into turn
 /// boundaries or header control tokens: Gemma 2/3 "<start_of_turn>" /
@@ -211,8 +222,8 @@ pub type SummaryRenderRef<'a> = &'a (dyn Fn(&[ChatMessage]) -> String + Send + S
 /// conservative (overestimating trims a little early, which is safe).
 /// Bytes, not characters: English runs ~4 bytes per token, while CJK
 /// text costs about a token per (3-byte) character - counting
-/// characters underestimated it threefold. Matches the bytes/3 rule
-/// [`crate::prompts::cap_idea_document`] uses.
+/// characters underestimated it threefold. Matches the bytes/3 rule the
+/// idea caps in [`crate::prompts`] use.
 pub fn approx_tokens(text: &str) -> usize {
 	text.len() / 3 + 8
 }

@@ -2520,6 +2520,7 @@ mod engine_wait_tests {
 		stt_load_failure, GENERATION_CANCELLED, LOAD_WAIT_MAX, LOAD_WAIT_POLL, STT_NOT_DOWNLOADED,
 	};
 	use crate::models::EngineStatus;
+	use crate::prompts::{ChatType, PromptRequest};
 	use std::sync::atomic::{AtomicBool, Ordering};
 	use std::sync::{Arc, Mutex};
 	use std::time::Duration;
@@ -2915,15 +2916,25 @@ mod engine_wait_tests {
 		}
 		// an 8k window caps a long idea well below the old fixed ~40 KB,
 		// and a 64k window no longer cuts a 100 KB one
-		let idea = "word ".repeat(20_000);
+		let mut request = PromptRequest {
+			chat_type: ChatType::Feedback,
+			messages: Vec::new(),
+			summarize: false,
+			react_to: Some("word ".repeat(20_000)),
+			react_to_author: None,
+			react_to_is_current_user: false,
+			structured_feedback: false,
+			built_ctx: 0,
+			model_is_large: false,
+		};
 		settings.llm_ctx_tokens = 8192;
-		let (capped, cut) =
-			crate::prompts::cap_idea_document(&idea, context_budget_tokens(&state, &settings));
-		assert!(cut && capped.len() < 16_000, "{}", capped.len());
+		request.built_ctx = context_budget_tokens(&state, &settings);
+		let kept = request.system_prompt().matches("word ").count() * "word ".len();
+		assert!(request.idea_capped_for_ctx());
+		assert!(kept > 8_000 && kept < 16_000, "{kept}");
 		settings.llm_ctx_tokens = 65536;
-		let (_, cut) =
-			crate::prompts::cap_idea_document(&idea, context_budget_tokens(&state, &settings));
-		assert!(!cut);
+		request.built_ctx = context_budget_tokens(&state, &settings);
+		assert!(!request.idea_capped_for_ctx());
 	}
 }
 

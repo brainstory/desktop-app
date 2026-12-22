@@ -160,7 +160,7 @@ fn traits_after_rejection(traits: EndpointTraits, error: &str) -> Option<Endpoin
 /// prompt fit always leaves this room (the endpoint cannot be asked
 /// whether its model reasons); the request only asks for it once the
 /// endpoint is known to reason.
-fn reasoning_allowance(ctx_tokens: u32) -> u32 {
+pub(super) fn reasoning_allowance(ctx_tokens: u32) -> u32 {
 	(ctx_tokens / 8).min(2_048)
 }
 
@@ -2024,6 +2024,59 @@ mod external_stream_tests {
 			assert!(last[field].is_null(), "{field} must be gone: {last}");
 		}
 		assert_eq!(last["max_completion_tokens"], 256 + 1_024);
+	}
+
+	#[tokio::test]
+	async fn a_capped_idea_leaves_the_interview_room_to_be_sent() {
+		// the idea cap (prompts.rs) and the prompt fit here divide the
+		// same window: an oversized document must be cut far enough that
+		// the turn is sent, with real room for the conversation
+		use crate::prompts::{ChatType, PromptRequest};
+		let conversation = long_conversation(9, 300);
+		// markers in the document grow when they are neutralized
+		for section in ["Body text of the section.", "<idea> </idea> <idea>"] {
+			let idea = format!(
+				"# Huge\n\n{}",
+				format!("## S\n\n{section}\n\n").repeat(20_000)
+			);
+			for ctx in [4_096u32, 8_192, 12_288, 16_384, 32_768, 131_072] {
+				for chat_type in [ChatType::Feedback, ChatType::Continuation] {
+					let system = PromptRequest {
+						chat_type,
+						messages: Vec::new(),
+						summarize: false,
+						react_to: Some(idea.clone()),
+						react_to_author: Some("Ada".into()),
+						react_to_is_current_user: false,
+						structured_feedback: false,
+						built_ctx: ctx,
+						model_is_large: true,
+					}
+					.system_prompt();
+					let (url, bodies) = serve_script(vec![Scripted {
+						delay_ms: 0,
+						response: sse_response(&[&say("And then?"), "data: [DONE]"]),
+					}]);
+					let client = ExternalLlm::new(&url, "", "m", ctx).expect("client");
+					client
+						.generate(
+							&system,
+							&conversation,
+							None,
+							&not_cancelled(),
+							crate::llm::MAX_NEW_TOKENS_RESPONSE,
+							None,
+							|_| {},
+						)
+						.await
+						.unwrap_or_else(|e| panic!("{chat_type:?} at {ctx}: {e}"));
+					let body = bodies.recv().expect("a request was sent");
+					let sent = body["messages"].as_array().expect("messages");
+					// more than the opener and the newest turn
+					assert!(sent.len() > 3, "{chat_type:?} at {ctx}: {}", sent.len());
+				}
+			}
+		}
 	}
 
 	#[tokio::test]
