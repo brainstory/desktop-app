@@ -71,6 +71,9 @@ impl EngineStatus {
 		}
 	}
 
+	/// Usable. For the local LLM that includes one unloaded for being
+	/// idle: it loads again by itself on the next message, so nobody
+	/// has to do anything about it (see `idle.rs`).
 	pub fn ready(model_id: Option<&str>) -> Self {
 		Self::new(EngineState::Ready, model_id, None)
 	}
@@ -153,6 +156,9 @@ pub struct AppState {
 	/// when the tray icon is hidden, closing the window quits the app
 	/// (otherwise it would keep running with no way to reach it)
 	pub quit_on_close: AtomicBool,
+	/// when the local LLM was last loaded or used, for the idle unload
+	/// (see `idle.rs`)
+	pub llm_last_used: std::sync::Mutex<std::time::Instant>,
 	/// shutdown began: new database writes refuse to start so the exit
 	/// path can wait out the in-flight ones instead of cutting them off
 	pub shutting_down: AtomicBool,
@@ -273,6 +279,7 @@ impl EngineSlot<LocalLlm> for LlmSlot<'_> {
 		drop(previous);
 	}
 	fn install(&self, engine: Arc<LocalLlm>) {
+		self.0.touch_llm();
 		let previous = lock(&self.0.runtime).llm.replace(engine);
 		drop(previous);
 	}
@@ -285,10 +292,12 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 mod cache;
+mod idle;
 mod loading;
 
 pub use cache::MutateFailure;
-pub(crate) use loading::GENERATION_BUSY;
+pub(crate) use idle::unload_after;
+pub(crate) use loading::{GENERATION_BUSY, LOAD_CANCELLED};
 
 impl AppState {
 	pub fn new(db: Db, data_dir: PathBuf) -> Self {
@@ -320,6 +329,7 @@ impl AppState {
 			active_generations: std::sync::atomic::AtomicUsize::new(0),
 			stt_loading: AtomicBool::new(false),
 			quit_on_close: AtomicBool::new(false),
+			llm_last_used: std::sync::Mutex::new(std::time::Instant::now()),
 			shutting_down: AtomicBool::new(false),
 		}
 	}

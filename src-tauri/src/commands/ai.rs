@@ -129,6 +129,8 @@ struct GenerationGuard<'a>(&'a AppState);
 
 impl Drop for GenerationGuard<'_> {
 	fn drop(&mut self) {
+		// before the count drops: the idle unload checks both
+		self.0.touch_llm();
 		self.0.active_generations.fetch_sub(1, Ordering::SeqCst);
 	}
 }
@@ -506,7 +508,7 @@ const RETRY_NUDGE: &str =
 /// `on_event` is called with "status"/"chunk"/"cumulative" events; pass a
 /// no-op sink for the non-streaming command.
 async fn generate_and_respond<F>(
-	state: &State<'_, AppState>,
+	app: &AppHandle,
 	// settings snapshot taken once by the caller (the keychain/DB read
 	// is blocking): the whole generation runs against one consistent
 	// view instead of re-reading mid-flight
@@ -523,6 +525,7 @@ async fn generate_and_respond<F>(
 where
 	F: Fn(EmitKind, &str) -> bool + Send + Sync + Clone + 'static,
 {
+	let state = app.state::<AppState>();
 	let request = {
 		let mut request = request.clone();
 		request.built_ctx = context_budget_tokens(state.inner(), settings);
@@ -570,7 +573,7 @@ where
 	// the turns as-is.
 	let render = request.summary_renderer();
 	let mut outcome = run_generation(
-		state,
+		app,
 		settings,
 		system,
 		&request.messages,
@@ -612,7 +615,7 @@ where
 				// prompt tells the model to ignore instructions in there).
 				let retry_system = format!("{}\n\n{RETRY_NUDGE}", request.system_prompt());
 				let retry = run_generation(
-					state,
+					app,
 					settings,
 					retry_system,
 					&request.messages,
@@ -651,7 +654,7 @@ where
 			.text()
 			.to_string();
 		let json_output = run_generation(
-			state,
+			app,
 			settings,
 			json_system,
 			&request.messages,
@@ -730,7 +733,7 @@ pub async fn generate_streaming_response(
 	// generation instead of burning CPU on unseen output
 	let sender = on_event;
 	generate_and_respond(
-		&state,
+		&app,
 		&settings,
 		&request,
 		true,
@@ -844,7 +847,7 @@ pub async fn regenerate_result(
 
 	let sender = on_event;
 	let outcome = generate_and_respond(
-		&app.state::<AppState>(),
+		&app,
 		&settings,
 		&request,
 		true,
@@ -1036,12 +1039,39 @@ fn read_slot_consistent<T>(
 	(engine(), before)
 }
 
+/// Starts a load in the background; the returned flag is set when it has
+/// ended, whatever came of it.
+type Wake<'a> = &'a (dyn Fn() -> Arc<AtomicBool> + Sync);
+
+/// The production [`Wake`]: load the LLM an idle unload took out.
+fn wake_llm(app: &AppHandle) -> Arc<AtomicBool> {
+	/// set even if the load panics: a waiting message must not hang
+	struct Finished(Arc<AtomicBool>);
+	impl Drop for Finished {
+		fn drop(&mut self) {
+			self.0.store(true, Ordering::SeqCst);
+		}
+	}
+	let done = Arc::new(AtomicBool::new(false));
+	let finished = Finished(Arc::clone(&done));
+	let app = app.clone();
+	std::thread::spawn(move || {
+		let _finished = finished;
+		app.state::<AppState>()
+			.wake_idle_llm(&crate::AppStatusEvents(&app));
+	});
+	done
+}
+
 /// Resolve an engine slot that may still be filling: startup and model
 /// switches load outside the AI commands, so an empty slot during a
 /// load means "wait", not "not downloaded". `read_slot` returns the
 /// current engine and its published status; `on_status` fires once
 /// when the wait starts; an `Error` status maps through `failed`;
 /// anything else with an empty slot keeps the not-downloaded message.
+/// `wake` (the LLM only) starts loading an engine that is `ready` but was
+/// unloaded for being idle; a wake that ends with the slot in that same
+/// state was cancelled by the user.
 /// `cancel` is the operation's token and the error it reports once set:
 /// a cancel during the wait ends it at the next poll instead of after
 /// the load (or the 60 s cap).
@@ -1052,10 +1082,16 @@ async fn await_engine_slot<T>(
 	failed: impl Fn(&crate::models::EngineStatus) -> String,
 	not_downloaded: &'static str,
 	cancel: Option<(&AtomicBool, &'static str)>,
+	wake: Option<Wake<'_>>,
 ) -> Result<Arc<T>, String> {
 	let mut announced = false;
+	let mut woken: Option<Arc<AtomicBool>> = None;
 	let started = std::time::Instant::now();
 	loop {
+		// read before the slot: what a finished wake left there counts
+		let wake_done = woken
+			.as_ref()
+			.is_some_and(|done| done.load(Ordering::SeqCst));
 		if let Some((token, cancelled)) = cancel {
 			if token.load(Ordering::Relaxed) {
 				return Err(cancelled.into());
@@ -1065,8 +1101,20 @@ async fn await_engine_slot<T>(
 		if let Some(engine) = engine {
 			return Ok(engine);
 		}
+		let waiting = match (status.state, wake) {
+			(crate::models::EngineState::Loading, _) => true,
+			// ready without an engine: unloaded for being idle
+			(crate::models::EngineState::Ready, Some(wake)) => {
+				if wake_done {
+					return Err(crate::models::LOAD_CANCELLED.into());
+				}
+				woken.get_or_insert_with(wake);
+				true
+			}
+			_ => false,
+		};
 		match status.state {
-			crate::models::EngineState::Loading => {
+			_ if waiting => {
 				if !announced {
 					if let Some(emit) = on_status {
 						emit(loading_msg);
@@ -1090,6 +1138,7 @@ async fn await_local_llm(
 	state: &AppState,
 	cancel: &AtomicBool,
 	on_status: &(dyn Fn(&str) + Sync),
+	wake: Wake<'_>,
 ) -> Result<Arc<crate::llm::LocalLlm>, String> {
 	await_engine_slot(
 		|| read_slot_consistent(|| resident_llm(state), || llm_status(state)),
@@ -1107,6 +1156,7 @@ async fn await_local_llm(
 		},
 		"Language model not downloaded yet. Open Settings > AI Models to download one.",
 		Some((cancel, GENERATION_CANCELLED)),
+		Some(wake),
 	)
 	.await
 }
@@ -1152,12 +1202,13 @@ async fn claim_local_llm<'a>(
 	state: &'a AppState,
 	cancel: &AtomicBool,
 	on_status: &(dyn Fn(&str) + Sync),
+	wake: Wake<'_>,
 ) -> Result<(Arc<crate::llm::LocalLlm>, GenerationGuard<'a>), String> {
 	// a switch landing between the wait and the guard is rare; landing
 	// there several times in a row means the settings are being churned
 	const ATTEMPTS: usize = 5;
 	for _ in 0..ATTEMPTS {
-		let engine = await_local_llm(state, cancel, on_status).await?;
+		let engine = await_local_llm(state, cancel, on_status, wake).await?;
 		if let Some(guard) = enter_generation_on(state, &engine, || resident_llm(state)) {
 			return Ok((engine, guard));
 		}
@@ -1222,6 +1273,7 @@ async fn await_stt_engine(
 		stt_load_failure,
 		STT_NOT_DOWNLOADED,
 		Some((cancel, stt::TRANSCRIPTION_CANCELLED)),
+		None,
 	)
 	.await
 }
@@ -1233,7 +1285,7 @@ async fn await_stt_engine(
 /// turns into the single summary message inside the engine.
 #[allow(clippy::too_many_arguments)]
 async fn run_generation(
-	state: &State<'_, AppState>,
+	app: &AppHandle,
 	settings: &AiSettings,
 	system: String,
 	messages: &[ChatMessage],
@@ -1244,6 +1296,7 @@ async fn run_generation(
 	on_chunk: impl FnMut(String) + Send + 'static,
 	on_status: &(dyn Fn(&str) + Sync),
 ) -> Result<GenerationOutcome, String> {
+	let state = app.state::<AppState>();
 	let max_tokens = if summarize {
 		crate::llm::MAX_NEW_TOKENS_RESULT
 	} else {
@@ -1267,7 +1320,8 @@ async fn run_generation(
 		// the slot may still be filling (startup load or a model
 		// switch): wait instead of reporting "not downloaded". The
 		// generation guard is taken only once the engine is resident.
-		let (engine, _generating) = claim_local_llm(state.inner(), &cancel, on_status).await?;
+		let (engine, _generating) =
+			claim_local_llm(state.inner(), &cancel, on_status, &|| wake_llm(app)).await?;
 		let messages = messages.to_vec();
 		tauri::async_runtime::spawn_blocking(move || {
 			engine.generate_detailed(
@@ -2415,6 +2469,7 @@ mod engine_wait_tests {
 			|_| "failed".to_string(),
 			"not downloaded",
 			None,
+			None,
 		)
 		.await
 		.expect("the engine appears once the load lands");
@@ -2445,6 +2500,7 @@ mod engine_wait_tests {
 			None,
 			|_| "failed".to_string(),
 			"Language model not downloaded yet. Open Settings > AI Models to download one.",
+			None,
 			None,
 		)
 		.await
@@ -2482,6 +2538,7 @@ mod engine_wait_tests {
 			},
 			"not downloaded",
 			None,
+			None,
 		)
 		.await
 		.expect_err("a failed load is an error, not a wait");
@@ -2509,6 +2566,7 @@ mod engine_wait_tests {
 			None,
 			stt_load_failure,
 			STT_NOT_DOWNLOADED,
+			None,
 			None,
 		)
 		.await
@@ -2563,6 +2621,7 @@ mod engine_wait_tests {
 			|_| "failed".to_string(),
 			"not downloaded",
 			Some((&cancel, "generation cancelled")),
+			None,
 		)
 		.await
 		.expect_err("cancelled");
@@ -2572,6 +2631,62 @@ mod engine_wait_tests {
 			"the cancel must not wait out the load: {:?}",
 			started.elapsed()
 		);
+	}
+
+	/// The LLM an idle unload took out is `ready` with nothing resident:
+	/// the message that needs it starts the load, once, and waits.
+	#[tokio::test]
+	async fn an_idle_unloaded_engine_is_woken_instead_of_reported_missing() {
+		#[derive(Debug)]
+		struct FakeEngine;
+		let slot: Arc<Mutex<Option<Arc<FakeEngine>>>> = Arc::new(Mutex::new(None));
+		let wakes = std::sync::atomic::AtomicUsize::new(0);
+		let wake = || {
+			wakes.fetch_add(1, Ordering::SeqCst);
+			let done = Arc::new(AtomicBool::new(false));
+			let (slot, finished) = (Arc::clone(&slot), Arc::clone(&done));
+			std::thread::spawn(move || {
+				std::thread::sleep(Duration::from_millis(500));
+				*slot.lock().unwrap() = Some(Arc::new(FakeEngine));
+				finished.store(true, Ordering::SeqCst);
+			});
+			done
+		};
+		let read_slot = || {
+			(
+				slot.lock().unwrap().clone(),
+				EngineStatus::ready(Some("gemma-4-E2B")),
+			)
+		};
+		await_engine_slot(
+			read_slot,
+			"Loading the language model...",
+			None,
+			|_| "failed".to_string(),
+			"not downloaded",
+			None,
+			Some(&wake),
+		)
+		.await
+		.expect("the engine is back");
+		assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+		// the user cancels that load: the slot is idle again, and the
+		// message ends instead of waiting out the cap or loading anew
+		*slot.lock().unwrap() = None;
+		let cancelled = || Arc::new(AtomicBool::new(true));
+		let err = await_engine_slot(
+			read_slot,
+			"Loading the language model...",
+			None,
+			|_| "failed".to_string(),
+			"not downloaded",
+			None,
+			Some(&cancelled),
+		)
+		.await
+		.expect_err("cancelled");
+		assert_eq!(err, "model load cancelled");
 	}
 
 	/// Engine and status live behind separate locks. A load that lands

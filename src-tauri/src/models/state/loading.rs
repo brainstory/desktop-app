@@ -32,7 +32,7 @@ pub(crate) const GENERATION_BUSY: &str =
 
 /// The error of a load the user cancelled: an outcome of its own, not a
 /// failure of the model.
-pub(super) const LOAD_CANCELLED: &str = "model load cancelled";
+pub(crate) const LOAD_CANCELLED: &str = "model load cancelled";
 
 /// The error of a load retired by newer settings for its engine kind.
 const STALE_LOAD: &str = "settings changed while the model was loading - it was not activated";
@@ -191,7 +191,7 @@ impl AppState {
 	/// The newer decision usually brings its own loader, but not every
 	/// writer does - so the load that made the mess reconciles the slot
 	/// to the current settings before reporting back.
-	fn settle_abandoned_load(
+	pub(super) fn settle_abandoned_load(
 		&self,
 		events: &dyn crate::StatusEvents,
 		kind: ModelKind,
@@ -210,7 +210,7 @@ impl AppState {
 
 	/// True when `kind`'s slot reports `loading` while nothing is
 	/// resident and no load holds the slot.
-	fn slot_abandoned(&self, kind: ModelKind) -> bool {
+	pub(super) fn slot_abandoned(&self, kind: ModelKind) -> bool {
 		match kind {
 			ModelKind::Llm => {
 				!self.llm_loading.load(Ordering::SeqCst)
@@ -376,11 +376,20 @@ impl AppState {
 		if generation_drain_wait > std::time::Duration::ZERO && resident.is_some() {
 			self.wait_for_generations(generation_drain_wait)?;
 		}
+		let was_resident = resident.is_some();
 		drop(resident);
-		{
+		// The model an idle unload took out of the slot: `ready`, but not
+		// resident. It is still the one to fall back to, without loading
+		// it now - the next message does that.
+		let idle_model: Option<&'static ModelSpec> = {
 			let mut s = lock(status);
+			let idle = (!was_resident && s.state == EngineState::Ready)
+				.then(|| s.model_id.as_deref())
+				.flatten()
+				.and_then(|id| find_model(id, spec.kind));
 			*s = EngineStatus::loading(spec.id);
-		}
+			idle
+		};
 		notify(&lock(status).clone(), events);
 
 		// App-managed copy first; fall back to a file already present in
@@ -463,6 +472,26 @@ impl AppState {
 					log::warn!("{} was deleted while loading; not activating it", spec.id);
 				}
 				let cancelled = load_error.as_deref() == Some(LOAD_CANCELLED);
+				let reason = load_error
+					.as_deref()
+					.map(|e| format!(" ({e})"))
+					.unwrap_or_default();
+				if let Some(idle) = idle_model {
+					if cancelled {
+						*lock(status) = EngineStatus::ready(Some(idle.id));
+						return Err(LOAD_CANCELLED.into());
+					}
+					// a model that failed to load again is not ready
+					if idle.id != spec.id {
+						let message = format!(
+							"could not load {0} - {1} is still active{reason}",
+							spec.id, idle.id
+						);
+						*lock(status) =
+							EngineStatus::new(EngineState::Ready, Some(idle.id), Some(&message));
+						return Err(message);
+					}
+				}
 				if let Some(prev) = rollback_candidate(prev_spec, spec, rollback_on_same) {
 					match rollback(&prev) {
 						Ok(()) => {
@@ -477,10 +506,6 @@ impl AppState {
 								*lock(status) = EngineStatus::ready(Some(prev.id));
 								return Err(LOAD_CANCELLED.into());
 							}
-							let reason = load_error
-								.as_deref()
-								.map(|e| format!(" ({e})"))
-								.unwrap_or_default();
 							let message = if prev.id == spec.id {
 								format!(
 									"could not reload {0} with the new settings - it keeps running as before{reason}",
@@ -740,11 +765,17 @@ impl AppState {
 		// just unloaded: in Auto mode Apple Speech transcribes and the
 		// local model is only its resident fallback. Deleting the
 		// fallback does not take that engine away, so its status stays.
-		let names_another_engine = lock(status)
-			.model_id
-			.as_deref()
-			.is_some_and(|id| id != spec.id);
-		if was_resident && !names_another_engine {
+		// A `ready` for this very model ends either way: the LLM is also
+		// ready while an idle unload has it out of the slot.
+		let (names_another_engine, reported_ready) = {
+			let s = lock(status);
+			let names_this = s.model_id.as_deref() == Some(spec.id);
+			(
+				s.model_id.is_some() && !names_this,
+				names_this && s.state == EngineState::Ready,
+			)
+		};
+		if (was_resident && !names_another_engine) || reported_ready {
 			// The slot is empty now: publish BEFORE any Err return, and
 			// never leave a ready status behind for an engine this
 			// operation just unloaded.

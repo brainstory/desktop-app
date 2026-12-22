@@ -66,6 +66,25 @@ pub(crate) fn spawn_model_loader(app: AppHandle, settings: AiSettings, generatio
 	std::thread::spawn(move || run_model_loader(app, settings, generation));
 }
 
+/// Watch for the local LLM sitting unused and unload it (see
+/// `state/idle.rs`); the next message loads it again.
+pub(crate) fn spawn_idle_unloader(app: AppHandle) {
+	const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+	std::thread::spawn(move || loop {
+		std::thread::sleep(CHECK_EVERY);
+		let Some(state) = app.try_state::<AppState>() else {
+			return;
+		};
+		// a window that cannot be asked counts as open: the longer wait
+		let visible = app
+			.get_webview_window("main")
+			.is_none_or(|window| window.is_visible().unwrap_or(true));
+		if state.unload_idle_llm(models::unload_after(visible)) {
+			log::info!("unloaded the idle language model; the next message loads it again");
+		}
+	});
+}
+
 /// Startup path: migrate legacy app-dir downloads into the hub cache
 /// first (hash-verified, so a corrupt file never poisons a
 /// content-addressed store), then load. Ordered so the loader never
@@ -243,7 +262,7 @@ fn run_model_loader(app: AppHandle, settings: AiSettings, generation: u64) {
 
 /// Wait this long for an in-flight engine load before giving up on
 /// reconciling that slot in this run.
-const SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+pub(super) const SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// How often the loader retries an LLM switch that was refused because
 /// a generation was still running. Each refusal has already waited out
@@ -338,6 +357,12 @@ pub(crate) fn reconcile_slot_to_current(
 				};
 			reconcile_whisper_slot(state, events, &plan, generation, SLOT_WAIT, &load);
 		}
+	}
+	// the single load attempts used here leave announcing their outcome
+	// to the caller (an unannounced one reads as "loading" forever)
+	match kind {
+		ModelKind::Llm => state.emit_llm_status_events(events),
+		ModelKind::Stt => state.emit_stt_status_events(events),
 	}
 }
 

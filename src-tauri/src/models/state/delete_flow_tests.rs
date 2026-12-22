@@ -489,7 +489,8 @@ fn a_partial_cache_removal_reports_the_retained_blob_truthfully() {
 	let events = RecordingEvents::new();
 
 	// a hub cache entry: our pinned snapshot link plus a foreign
-	// revision holding a same-named file with different content
+	// revision holding a same-named file with different content and,
+	// under another name, a link to the very same blob
 	let cache = tempfile::tempdir().expect("temp cache dir");
 	let blob = crate::models::hf_blob_path(cache.path(), &spec);
 	std::fs::create_dir_all(blob.parent().unwrap()).expect("blobs dir");
@@ -499,6 +500,11 @@ fn a_partial_cache_removal_reports_the_retained_blob_truthfully() {
 	let foreign = snapshots.join("foreign-rev");
 	std::fs::create_dir_all(&foreign).expect("foreign rev");
 	std::fs::write(foreign.join(spec.filename), b"someone else's revision").expect("foreign file");
+	std::os::unix::fs::symlink(
+		std::path::Path::new("../../blobs").join(spec.sha256),
+		foreign.join("other-name.bin"),
+	)
+	.expect("foreign link");
 
 	let cache_path = cache.path().to_path_buf();
 	let delete_files = || {
@@ -532,7 +538,7 @@ fn a_partial_cache_removal_reports_the_retained_blob_truthfully() {
 	);
 	assert!(
 		blob.is_file(),
-		"the blob stays while a foreign revision might use it"
+		"the blob stays while a foreign revision links to it"
 	);
 	assert!(slot.installed().is_none(), "the engine was unloaded");
 	assert_eq!(*status.lock().unwrap(), EngineStatus::missing());
@@ -648,4 +654,28 @@ fn the_download_guard_blocks_a_running_download_and_its_setup() {
 		state.delete_blocked_by_download(&spec),
 		Some("model is currently downloading")
 	);
+}
+
+/// The LLM reports ready while an idle unload has it out of the slot;
+/// deleting its files ends that claim although no engine is unloaded.
+#[test]
+fn deleting_an_idle_model_ends_its_ready_status() {
+	let (state, _dir) = temp_state("del-idle");
+	let spec = stt_spec();
+	std::fs::write(state.model_path(&spec), b"stub").expect("model file");
+	let slot = FakeSlot(Mutex::new(None));
+	let status = Mutex::new(EngineStatus::ready(Some(spec.id)));
+	let events = RecordingEvents::new();
+	delete_stt(
+		&state,
+		&spec,
+		&slot,
+		&status,
+		&events,
+		&remove_app_copy(&state, &spec),
+		Duration::from_secs(5),
+	)
+	.expect("deleted");
+	assert_eq!(*status.lock().unwrap(), EngineStatus::missing());
+	assert_eq!(events.snapshot(), vec!["stt:Missing:None".to_string()]);
 }

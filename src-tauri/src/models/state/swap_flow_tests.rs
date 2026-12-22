@@ -988,3 +988,72 @@ fn load_progress_is_recorded_in_the_status_with_its_model_id() {
 	cancel.store(true, Ordering::SeqCst);
 	assert!(!on_progress(0.95));
 }
+
+#[test]
+fn an_unused_llm_is_unloaded_but_stays_ready() {
+	let (state, _dir) = temp_state("idle-unload");
+	let spec = llm_spec("gemma-4-E4B");
+	let slot = FakeSlot::with(FakeEngine {
+		id: spec.id.to_string(),
+		built_ctx: 0,
+	});
+	let status = Mutex::new(EngineStatus::ready(Some(spec.id)));
+	let idle = |after: Duration| state.vacate_when_idle(&slot, &status, after);
+
+	// used a moment ago
+	assert!(!idle(Duration::from_secs(3600)));
+	// a generation is running, however long ago it started
+	state.active_generations.store(1, Ordering::SeqCst);
+	assert!(!idle(Duration::ZERO));
+	state.active_generations.store(0, Ordering::SeqCst);
+	// a load or delete owns the slot
+	state.llm_loading.store(true, Ordering::SeqCst);
+	assert!(!idle(Duration::ZERO));
+	state.llm_loading.store(false, Ordering::SeqCst);
+	assert!(slot.installed().is_some(), "nothing touched it so far");
+
+	assert!(idle(Duration::ZERO));
+	assert!(slot.installed().is_none(), "the memory is free");
+	assert_eq!(*status.lock().unwrap(), EngineStatus::ready(Some(spec.id)));
+	assert!(!state.llm_loading.load(Ordering::SeqCst), "claim released");
+	assert!(!idle(Duration::ZERO), "nothing left to unload");
+}
+
+#[test]
+fn cancelling_or_failing_a_load_keeps_the_idle_model_available() {
+	let (state, _dir) = temp_state("idle-rollback");
+	let idle = llm_spec("gemma-4-E2B-qat");
+	let other = llm_spec("gemma-4-E4B");
+	let slot = FakeSlot::empty();
+	let status = Mutex::new(EngineStatus::ready(Some(idle.id)));
+	let restored = Mutex::new(Vec::new());
+
+	// the wake itself is cancelled: idle again, loadable again
+	let err = failing_llm_swap(
+		&state,
+		&idle,
+		&slot,
+		&status,
+		super::loading::LOAD_CANCELLED,
+		&restored,
+	)
+	.expect_err("cancelled");
+	assert_eq!(err, "model load cancelled");
+	assert_eq!(*status.lock().unwrap(), EngineStatus::ready(Some(idle.id)));
+
+	// a failed switch names the model that still answers
+	let err = failing_llm_swap(&state, &other, &slot, &status, "bad header", &restored)
+		.expect_err("failed");
+	assert!(err.contains("gemma-4-E2B-qat is still active"), "{err}");
+	assert!(err.contains("bad header"), "{err}");
+	{
+		let status = status.lock().unwrap();
+		assert_eq!(status.state, EngineState::Ready);
+		assert_eq!(status.model_id.as_deref(), Some(idle.id));
+	}
+
+	// but a model that does not load again is not ready
+	failing_llm_swap(&state, &idle, &slot, &status, "bad header", &restored).expect_err("failed");
+	assert_eq!(status.lock().unwrap().state, EngineState::Error);
+	assert!(restored.lock().unwrap().is_empty(), "nothing was reloaded");
+}

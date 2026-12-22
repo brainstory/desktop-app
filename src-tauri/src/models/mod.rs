@@ -25,7 +25,7 @@ pub use download::{
 	sweep_stale_part_files, verified_snapshot_files, DownloadEvent, VerifiedSnapshotFiles,
 	DOWNLOAD_CANCELLED, DOWNLOAD_PAUSED,
 };
-pub(crate) use state::GENERATION_BUSY;
+pub(crate) use state::{unload_after, GENERATION_BUSY, LOAD_CANCELLED};
 pub use state::{
 	AppState, EngineSlotClaim, EngineState, EngineStatus, MutateFailure, PauseEntry, Runtime,
 };

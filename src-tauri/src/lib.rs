@@ -22,8 +22,8 @@ use jiff::Timestamp;
 use tauri::{Emitter, Listener, Manager, WindowEvent, Wry};
 
 use models::loader::{
-	notify_llm, notify_stt, plan_model_load, spawn_migration_and_model_loader, spawn_model_loader,
-	AppStatusEvents, LlmPlan, StatusEvents, WhisperPlan,
+	notify_llm, notify_stt, plan_model_load, spawn_idle_unloader, spawn_migration_and_model_loader,
+	spawn_model_loader, AppStatusEvents, LlmPlan, StatusEvents, WhisperPlan,
 };
 use models::{AiSettings, AppState};
 
@@ -208,6 +208,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 	}
 
 	reminders::spawn(app.handle().clone());
+	spawn_idle_unloader(app.handle().clone());
 
 	// Dev-only startup diagnostic: after the onboarding redirect
 	// settles, a JS error would have renamed the window title (see
