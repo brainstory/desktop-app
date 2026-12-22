@@ -41,7 +41,7 @@ pub async fn list_models(app: tauri::AppHandle) -> Result<serde_json::Value, Str
 			.map(|(id, entry)| (id.clone(), entry.pct))
 			.collect();
 		let total_memory = physical_memory_bytes();
-		let build = |kind: ModelKind| -> Vec<serde_json::Value> {
+		let build = |kind: ModelKind| -> Vec<ModelStatus> {
 			let list: &[crate::models::ModelSpec] = match kind {
 				ModelKind::Llm => &crate::models::LLM_MODELS,
 				ModelKind::Stt => &crate::models::STT_MODELS,
@@ -57,12 +57,7 @@ pub async fn list_models(app: tauri::AppHandle) -> Result<serde_json::Value, Str
 					// the marker a pause left behind
 					let active_pct = progress.get(spec.id).copied();
 					let paused_pct = paused.get(spec.id).copied();
-					let memory_warning = total_memory.and_then(|total| {
-						memory_warning(spec, &settings, total, |other| {
-							state.is_model_downloaded(other)
-						})
-					});
-					let mut row = serde_json::to_value(ModelStatus {
+					ModelStatus {
 						id: spec.id.to_string(),
 						label: spec.label.to_string(),
 						description: spec.description.to_string(),
@@ -104,15 +99,12 @@ pub async fn list_models(app: tauri::AppHandle) -> Result<serde_json::Value, Str
 							ModelKind::Llm => Some(kv_bytes_per_token(spec) as f64),
 							ModelKind::Stt => None,
 						},
-					})
-					.expect("serializing a ModelStatus row cannot fail");
-					// Advisory only, so it rides along as an optional key:
-					// present when this model is likely too large for the
-					// machine's memory (see `memory_warning`).
-					if let (Some(warning), Some(fields)) = (memory_warning, row.as_object_mut()) {
-						fields.insert("memoryWarning".into(), json!(warning));
+						memory_warning: total_memory.and_then(|total| {
+							memory_warning(spec, &settings, total, |other| {
+								state.is_model_downloaded(other)
+							})
+						}),
 					}
-					row
 				})
 				.collect()
 		};
@@ -157,9 +149,8 @@ pub async fn get_apple_stt_status() -> Result<serde_json::Value, String> {
 	.map_err(|e| format!("apple stt status task failed: {e}"))?
 }
 
-/// Physical memory of this machine in bytes, where the platform reports
-/// it through sysconf (Linux, macOS); None elsewhere - the advisory
-/// built on it is then simply absent.
+/// Physical memory of this machine in bytes; None when the system does
+/// not say - the advisory built on it is then simply absent.
 fn physical_memory_bytes() -> Option<u64> {
 	#[cfg(unix)]
 	{
@@ -173,9 +164,34 @@ fn physical_memory_bytes() -> Option<u64> {
 		};
 		(pages > 0 && page_size > 0).then(|| (pages as u64).saturating_mul(page_size as u64))
 	}
-	#[cfg(not(unix))]
+	#[cfg(windows)]
 	{
-		None
+		/// MEMORYSTATUSEX (sysinfoapi.h)
+		#[repr(C)]
+		#[derive(Default)]
+		struct MemoryStatusEx {
+			length: u32,
+			memory_load: u32,
+			total_phys: u64,
+			avail_phys: u64,
+			total_page_file: u64,
+			avail_page_file: u64,
+			total_virtual: u64,
+			avail_virtual: u64,
+			avail_extended_virtual: u64,
+		}
+		#[link(name = "kernel32")]
+		extern "system" {
+			fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+		}
+		let mut status = MemoryStatusEx {
+			length: std::mem::size_of::<MemoryStatusEx>() as u32,
+			..Default::default()
+		};
+		// SAFETY: the buffer is a live, correctly laid out MEMORYSTATUSEX
+		// whose length field is set, as the call requires.
+		let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+		(ok && status.total_phys > 0).then_some(status.total_phys)
 	}
 }
 

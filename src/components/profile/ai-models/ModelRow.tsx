@@ -111,6 +111,9 @@ export const ModelRow = memo(function ModelRow({
 						)}
 					</p>
 					<p className="text-sm text-stone-500">{model.description}</p>
+					{model.memoryWarning && (
+						<p className="text-sm text-amber-700 mt-1">{model.memoryWarning}.</p>
+					)}
 					{shownError && (
 						<p role="alert" className="text-sm text-red-600 mt-1">
 							{shownError}
@@ -119,13 +122,13 @@ export const ModelRow = memo(function ModelRow({
 				</div>
 				<div className="flex gap-2 items-center shrink-0">
 					{model.downloaded && !model.active && !isStandby && (
-						<Button
+						<StartModelButton
 							variant="bordered"
 							disabled={isPending}
-							onClick={() => onActivate(model.id)}
-						>
-							{pending === "activate" ? "Activating…" : "Use"}
-						</Button>
+							label={pending === "activate" ? "Activating…" : "Use"}
+							confirmLabel={model.memoryWarning ? "Use anyway?" : undefined}
+							onStart={() => onActivate(model.id)}
+						/>
 					)}
 					{model.downloaded && !isDownloading && (
 						<DeleteModelButton
@@ -136,11 +139,12 @@ export const ModelRow = memo(function ModelRow({
 						/>
 					)}
 					{!model.downloaded && !isDownloading && !isPaused && (
-						<>
-							<Button variant="pink" onClick={() => onDownload(model.id)}>
-								{error ? "Retry" : `Download (${formatSize(model.sizeBytes)})`}
-							</Button>
-						</>
+						<StartModelButton
+							variant="pink"
+							label={error ? "Retry" : `Download (${formatSize(model.sizeBytes)})`}
+							confirmLabel={model.memoryWarning ? "Download anyway?" : undefined}
+							onStart={() => onDownload(model.id)}
+						/>
 					)}
 					{isDownloading && (
 						<>
@@ -244,6 +248,43 @@ export function ModelList({
 			{...actions}
 		/>
 	));
+}
+
+/**
+ * Download or activate a model. One the computer likely has too little
+ * memory for (`confirmLabel` given) asks first, with the shared two-click
+ * confirm: the row's warning says why.
+ */
+function StartModelButton({
+	variant,
+	label,
+	confirmLabel,
+	disabled = false,
+	onStart
+}: {
+	variant: "pink" | "bordered";
+	label: string;
+	confirmLabel: string | undefined;
+	disabled?: boolean;
+	onStart: () => void;
+}) {
+	const { isConfirming, secondsLeft, confirm } = useConfirmClick();
+	return (
+		<Button
+			variant={variant}
+			disabled={disabled}
+			onClick={() => {
+				if (confirmLabel === undefined || confirm()) onStart();
+			}}
+			classes={isConfirming ? "whitespace-nowrap" : ""}
+		>
+			{isConfirming && confirmLabel !== undefined ? (
+				<span aria-live="polite">{`${confirmLabel} (${secondsLeft ?? 0}s)`}</span>
+			) : (
+				label
+			)}
+		</Button>
+	);
 }
 
 /**

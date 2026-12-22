@@ -73,6 +73,26 @@ describe("ModelRow", () => {
 		expect(actions.onActivate).toHaveBeenCalledWith("m1");
 	});
 
+	it("says when a model is too large for this computer and asks before using it", async () => {
+		const user = userEvent.setup();
+		const memoryWarning = "Needs about 7.1 GB of memory; this computer has 8 GB";
+		const actions = renderRow({ model: { memoryWarning } });
+		expect(screen.getByText(`${memoryWarning}.`)).toBeInTheDocument();
+		await user.click(screen.getByRole("button", { name: /^Download \(/ }));
+		expect(actions.onDownload).not.toHaveBeenCalled();
+		await user.click(screen.getByRole("button", { name: /Download anyway\?/ }));
+		expect(actions.onDownload).toHaveBeenCalledWith("m1");
+	});
+
+	it("asks before activating a model that is too large", async () => {
+		const user = userEvent.setup();
+		const actions = renderRow({ model: { downloaded: true, memoryWarning: "Too large" } });
+		await user.click(screen.getByRole("button", { name: "Use" }));
+		expect(actions.onActivate).not.toHaveBeenCalled();
+		await user.click(screen.getByRole("button", { name: /Use anyway\?/ }));
+		expect(actions.onActivate).toHaveBeenCalledWith("m1");
+	});
+
 	it("marks the active model and drops the Use button", () => {
 		renderRow({ model: { downloaded: true, active: true } });
 		expect(screen.getByText("Active")).toBeInTheDocument();

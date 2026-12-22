@@ -20,4 +20,10 @@ progress?: number, filename?: string,
  * for STT): window tokens x this = the extra memory a context
  * window needs.
  */
-kvBytesPerToken?: number, };
+kvBytesPerToken?: number, 
+/**
+ * Set when running this model likely needs more memory than this
+ * computer can spare: a ready-to-show sentence. Advisory only -
+ * nothing refuses the model.
+ */
+memoryWarning?: string, };

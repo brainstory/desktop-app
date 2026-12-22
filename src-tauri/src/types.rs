@@ -272,6 +272,12 @@ pub struct ModelStatus {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	#[ts(optional, type = "number")]
 	pub kv_bytes_per_token: Option<f64>,
+	/// Set when running this model likely needs more memory than this
+	/// computer can spare: a ready-to-show sentence. Advisory only -
+	/// nothing refuses the model.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	#[ts(optional)]
+	pub memory_warning: Option<String>,
 }
 
 #[cfg(test)]
