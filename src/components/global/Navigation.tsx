@@ -21,13 +21,31 @@ function Navigation() {
 	);
 }
 
-const noopSubscribe = (): (() => void) => () => {};
+/** Everything that changes the path under a sidebar that is persisted
+ * across client-side navigation (it does not re-render between pages on
+ * its own): the router finishing a page, and history traversal. */
+const PATH_CHANGE_EVENTS: [target: "document" | "window", type: string][] = [
+	["document", "astro:after-swap"],
+	["document", "astro:page-load"],
+	["window", "popstate"]
+];
+
+function subscribeToPathname(onChange: () => void): () => void {
+	for (const [target, type] of PATH_CHANGE_EVENTS) {
+		(target === "document" ? document : window).addEventListener(type, onChange);
+	}
+	return () => {
+		for (const [target, type] of PATH_CHANGE_EVENTS) {
+			(target === "document" ? document : window).removeEventListener(type, onChange);
+		}
+	};
+}
 
 /** The current path, but only after hydration: the server render (and
  * the first client pass) see null, so aria-current never mismatches. */
 function useClientPathname(): string | null {
 	return useSyncExternalStore(
-		noopSubscribe,
+		subscribeToPathname,
 		() => window.location.pathname,
 		() => null
 	);

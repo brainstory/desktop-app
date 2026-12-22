@@ -73,6 +73,36 @@ describe("Navigation", () => {
 		}
 	});
 
+	it("follows client-side navigation although the sidebar itself is persisted", () => {
+		window.history.pushState({}, "", "/dashboard");
+		try {
+			render(<Navigation />);
+			const dashboard = screen.getByRole("link", { name: "Dashboard" });
+			const settings = screen.getByRole("link", { name: "Settings" });
+			expect(dashboard).toHaveAttribute("aria-current", "page");
+
+			// the client router swaps the page under the persisted
+			// island: nothing re-renders it, only the router's event
+			// says the path changed
+			window.history.pushState({}, "", "/profile");
+			act(() => {
+				document.dispatchEvent(new Event("astro:page-load"));
+			});
+			expect(settings).toHaveAttribute("aria-current", "page");
+			expect(dashboard).not.toHaveAttribute("aria-current");
+
+			// Back / Forward
+			window.history.replaceState({}, "", "/dashboard");
+			act(() => {
+				window.dispatchEvent(new PopStateEvent("popstate"));
+			});
+			expect(dashboard).toHaveAttribute("aria-current", "page");
+			expect(settings).not.toHaveAttribute("aria-current");
+		} finally {
+			window.history.pushState({}, "", "/");
+		}
+	});
+
 	it("SSR renders the sidebar interactive so desktop works before hydration", () => {
 		expect(renderToString(<Navigation />)).not.toContain("inert");
 	});
