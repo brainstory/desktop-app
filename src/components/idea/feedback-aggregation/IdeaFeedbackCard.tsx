@@ -5,7 +5,7 @@ import { cn } from "@helpers/cn";
 
 import Avatar from "@ds/Avatar";
 import ReactionBar from "@components/idea/reactions/ReactionBar";
-import { formatISO8601ToHumanReadable } from "@helpers/helpers";
+import { formatISO8601ToHumanReadable, initialOf } from "@helpers/helpers";
 import { $userState } from "@components/global/userStore";
 
 interface IdeaFeedbackCardProps {
@@ -83,7 +83,7 @@ export default function IdeaFeedbackCard({
 					<Avatar
 						style="mr-1"
 						id={creatorEmail ?? undefined}
-						charToShow={(authorName ?? "?").charAt(0)}
+						charToShow={initialOf(authorName)}
 						size={"6"}
 					/>
 					{authorName && (

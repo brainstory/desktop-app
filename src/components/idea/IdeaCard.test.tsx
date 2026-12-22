@@ -76,4 +76,9 @@ describe("IdeaCard", () => {
 		expect(badge).toHaveClass("bg-accent-700", "text-white");
 		expect(badge).not.toHaveClass("bg-pink-500");
 	});
+
+	it("shows a whole emoji as the author's initial", () => {
+		render(<IdeaCard id="i1" title="My idea" creatorName="🦊 Fox" />);
+		expect(screen.getByText("🦊")).toBeInTheDocument();
+	});
 });

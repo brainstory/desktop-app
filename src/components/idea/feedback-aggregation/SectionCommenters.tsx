@@ -2,6 +2,7 @@ import type { FeedbackComment } from "@src/types";
 import Avatar from "@ds/Avatar";
 import Tooltip from "@ds/Tooltip";
 import { cn } from "@helpers/cn";
+import { initialOf } from "@helpers/helpers";
 
 /**
  * The people who commented on one document section, as avatar buttons.
@@ -19,7 +20,7 @@ function commenterName(comment: FeedbackComment): string {
 }
 
 function avatarLetter(comment: FeedbackComment): string {
-	return (comment.creatorName ?? comment.creatorEmail ?? "?").charAt(0);
+	return initialOf(comment.creatorName ?? comment.creatorEmail);
 }
 
 export default function SectionCommenters({

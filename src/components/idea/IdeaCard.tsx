@@ -1,7 +1,7 @@
 import { memo } from "react";
 import { useStore } from "@nanostores/react";
-import { formatISO8601ToHumanReadable } from "@helpers/helpers";
-import { cardSummaryPreview, finishedFeedback } from "@helpers/ideas";
+import { formatISO8601ToHumanReadable, initialOf } from "@helpers/helpers";
+import { finishedFeedback } from "@helpers/ideas";
 import { $userState } from "@components/global/userStore";
 import type { IdeaListItem } from "@src/types";
 import Icon from "@ds/Icon";
@@ -33,7 +33,7 @@ export default memo(function IdeaCard({
 	feedback,
 	isFeedback = false
 }: IdeaCardProps) {
-	const preview = cardSummaryPreview(summaryPreview);
+	const preview = summaryPreview ?? "";
 	// an unfinished feedback draft is not feedback yet: it is resumed from
 	// its own draft card, never counted or stacked here
 	const feedbackList = finishedFeedback(feedback);
@@ -104,7 +104,7 @@ export default memo(function IdeaCard({
 
 					<div className="group mb-4 flex items-center">
 						<div className="flex items-center justify-center h-8 w-8 rounded-full ring-2 ring-white mr-2 bg-pink-100 text-pink-600 text-sm font-semibold">
-							{(creatorName || "You").trim().charAt(0).toUpperCase()}
+							{initialOf(creatorName, "You")}
 						</div>
 						<div className="w-full truncate">
 							<p className="text-xs font-medium text-stone-800">Created by</p>

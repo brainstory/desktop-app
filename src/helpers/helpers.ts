@@ -21,6 +21,27 @@ export function parseBackendUtc(iso8601Date?: string | null): Date | null {
 	return Number.isNaN(date.getTime()) ? null : date;
 }
 
+/** one formatter per zone and option set: building an
+ * Intl.DateTimeFormat costs far more than using it, and a library page
+ * formats a date per card */
+const dateFormats = new Map<string, Intl.DateTimeFormat>();
+
+function dateFormatFor(options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+	// always a date, as toLocaleDateString has it: options that name no
+	// part of one (only a time) get the numeric date in front
+	const { weekday, year, month, day, dateStyle } = options;
+	if (!(weekday || year || month || day || dateStyle)) {
+		options = { year: "numeric", month: "numeric", day: "numeric", ...options };
+	}
+	const key = JSON.stringify(options);
+	let format = dateFormats.get(key);
+	if (!format) {
+		format = new Intl.DateTimeFormat("en-US", options);
+		dateFormats.set(key, format);
+	}
+	return format;
+}
+
 export function formatISO8601ToHumanReadable(
 	iso8601Date: string,
 	options: Intl.DateTimeFormatOptions = {
@@ -40,7 +61,7 @@ export function formatISO8601ToHumanReadable(
 		// a placeholder, not "Invalid Date"
 		return "—";
 	}
-	return date.toLocaleDateString("en-US", timeZone ? { ...options, timeZone } : options);
+	return dateFormatFor(timeZone ? { ...options, timeZone } : options).format(date);
 }
 
 /**

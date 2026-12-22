@@ -2,7 +2,7 @@ import { useMemo, useState, type ChangeEvent } from "react";
 import { useStore } from "@nanostores/react";
 
 import Button from "@ds/Button";
-import { formatISO8601ToHumanReadable } from "@helpers/helpers";
+import { formatISO8601ToHumanReadable, initialOf } from "@helpers/helpers";
 import { useDirtySave } from "@src/hooks/useDirtySave";
 import { $userState } from "@components/global/userStore";
 
@@ -49,7 +49,7 @@ export function PhotoNameCard({ userName, createdAt }: PhotoNameCardProps) {
 	return (
 		<Card columns={1}>
 			<div className="bg-stone-200 flex items-center justify-center rounded-md text-4xl text-pink-600 relative w-32 h-32">
-				{userName ? userName.trim().charAt(0).toUpperCase() : "?"}
+				{initialOf(userName)}
 			</div>
 			<p className="text-2xl font-semibold mt-4 mb-1 truncate">{userName}</p>
 			<p className="text-stone-600 mb-1 truncate">Local account</p>
