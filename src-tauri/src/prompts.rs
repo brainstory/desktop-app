@@ -1630,7 +1630,7 @@ mod contract_tests {
 	fn the_feedback_prose_prompt_translates_its_own_heading() {
 		// the story and daily-intent prompts say headings follow the
 		// user's language; this one named a literal English heading
-		let prompt = FEEDBACK_RESULT_SYSTEM;
+		let prompt = FEEDBACK_RESULT_SYSTEM.replace("\r\n", "\n");
 		assert!(
 			prompt.contains("translate that\n  heading into H's language"),
 			"{prompt}"

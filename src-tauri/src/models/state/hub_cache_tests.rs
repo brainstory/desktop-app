@@ -36,9 +36,26 @@ fn snapshot_dir(cache: &Path, name: &str) -> PathBuf {
 /// does not depend on how fast the test ran.
 fn set_age(dir: &Path, seconds_ago: u64) {
 	let when = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds_ago);
-	std::fs::File::open(dir)
-		.and_then(|f| f.set_modified(when))
-		.expect("set snapshot mtime");
+	set_dir_modified(dir, when).expect("set snapshot mtime");
+}
+
+#[cfg(target_family = "unix")]
+fn set_dir_modified(dir: &Path, when: std::time::SystemTime) -> std::io::Result<()> {
+	std::fs::File::open(dir)?.set_modified(when)
+}
+
+#[cfg(target_os = "windows")]
+fn set_dir_modified(dir: &Path, when: std::time::SystemTime) -> std::io::Result<()> {
+	use std::os::windows::fs::OpenOptionsExt;
+	// A directory needs FILE_FLAG_BACKUP_SEMANTICS to be opened as a
+	// handle; FILE_WRITE_ATTRIBUTES is what set_modified needs.
+	const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+	const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+	std::fs::OpenOptions::new()
+		.access_mode(FILE_WRITE_ATTRIBUTES)
+		.custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+		.open(dir)?
+		.set_modified(when)
 }
 
 #[test]
