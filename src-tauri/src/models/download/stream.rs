@@ -30,17 +30,40 @@ fn shared_client() -> Result<reqwest::Client, String> {
 	Ok(CLIENT.get_or_init(|| client).clone())
 }
 
+/// The suffix of this app's staging files. App-specific on purpose: the
+/// hub cache is shared, and a bare `<sha>.part` (or `<sha>.sync.part`)
+/// in a repo's `blobs/` is exactly what the hf-hub crate stages its own
+/// downloads to - sharing that name meant two writers on one file, and
+/// a cleanup that could not tell its junk from another tool's transfer.
+const PART_SUFFIX: &str = ".brainstory.part";
+
+/// What builds before [`PART_SUFFIX`] staged to: `<sha>.part`.
+const LEGACY_PART_SUFFIX: &str = ".part";
+
+/// A legacy-named `<pinned sha>.part` is adopted (renamed to this
+/// app's staging name, so the next download resumes it) only once
+/// nothing has written to it for this long: a file still growing is
+/// another tool's transfer in flight, not a leftover of an older build.
+const LEGACY_PART_IDLE: std::time::Duration = std::time::Duration::from_secs(2 * 60);
+
 /// Startup cleanup of `.part` staging files. Downloads resume from a
-/// `.part` across restarts, so only files that can never be resumed go:
+/// staging file across restarts, so only files that can never be
+/// resumed go:
 /// - in the legacy app models dir, every `.part` (downloads no longer
 ///   stage there; leftovers are interrupted migration copies, which
 ///   restart from scratch anyway);
-/// - in the blobs dir of a catalog repo, a `.part` that is not
-///   `<pinned sha>.part` of a catalog model, is not shorter than that
-///   model, or has not been touched for [`PART_MAX_AGE`].
+/// - in the blobs dir of a catalog repo, one of THIS APP'S staging
+///   files (`<sha>.brainstory.part`) that is not for a pinned catalog
+///   file, is longer than that file, or has not been touched for
+///   [`PART_MAX_AGE`]. A staging file as long as the model is a
+///   finished transfer that was never renamed (a pause or a quit at
+///   the last byte): the next download verifies and publishes it.
 ///
-/// Repos that are not in the catalog belong to other HuggingFace tools
-/// and are never touched.
+/// A `<pinned sha>.part` is what older builds staged to and is carried
+/// over (see [`LEGACY_PART_IDLE`]) or, once abandoned for
+/// [`PART_MAX_AGE`], reclaimed. Every other `.part` in a catalog repo,
+/// and every repo that is not in the catalog, belongs to other
+/// HuggingFace tools sharing the cache and is never touched.
 pub fn sweep_stale_part_files(models_dir: &Path, cache_dir: &Path) {
 	let is_part = |path: &Path| path.extension().map(|e| e == "part").unwrap_or(false);
 	let remove = |path: &Path| {
@@ -75,35 +98,65 @@ pub fn sweep_stale_part_files(models_dir: &Path, cache_dir: &Path) {
 			.join("blobs");
 		for entry in std::fs::read_dir(&blobs).into_iter().flatten().flatten() {
 			let path = entry.path();
-			if !is_part(&path) {
-				continue;
-			}
-			let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-			let Some(spec) = specs.iter().find(|s| s.repo == repo && s.sha256 == stem) else {
-				remove(&path);
+			let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
 				continue;
 			};
+			let pinned = |stem: &str| specs.iter().find(|s| s.repo == repo && s.sha256 == stem);
 			let meta = entry.metadata().ok();
-			let resumable = meta.as_ref().is_some_and(|m| m.len() < spec.size_bytes);
-			let fresh = meta
+			let len = meta.as_ref().map(|m| m.len());
+			let age = meta
 				.and_then(|m| m.modified().ok())
-				.and_then(|t| t.elapsed().ok())
-				.is_some_and(|age| age < PART_MAX_AGE);
-			if resumable && fresh {
-				log::info!("keeping partial download of {} for a resume", spec.id);
-			} else {
-				remove(&path);
+				.and_then(|t| t.elapsed().ok());
+			if let Some(stem) = name.strip_suffix(PART_SUFFIX) {
+				let Some(spec) = pinned(stem) else {
+					// ours, under a hash no catalog entry pins any more
+					remove(&path);
+					continue;
+				};
+				let resumable = len.is_some_and(|len| len <= spec.size_bytes);
+				let fresh = age.is_some_and(|age| age < PART_MAX_AGE);
+				if resumable && fresh {
+					log::info!("keeping partial download of {} for a resume", spec.id);
+				} else {
+					remove(&path);
+				}
+			} else if let Some(stem) = name.strip_suffix(LEGACY_PART_SUFFIX) {
+				// not a pinned file: never this app's, at any age
+				let Some(spec) = pinned(stem) else {
+					continue;
+				};
+				let Some(age) = age else {
+					continue;
+				};
+				let current = part_path(&blobs.join(spec.sha256));
+				if age >= PART_MAX_AGE {
+					remove(&path);
+				} else if age >= LEGACY_PART_IDLE
+					&& len.is_some_and(|len| len <= spec.size_bytes)
+					&& !current.exists()
+				{
+					match std::fs::rename(&path, &current) {
+						Ok(()) => log::info!(
+							"carried the partial download of {} over to its new staging name",
+							spec.id
+						),
+						Err(e) => log::warn!("could not adopt {}: {e}", path.display()),
+					}
+				}
+				// else: written to moments ago - possibly another tool's
+				// transfer in flight; leave it alone
 			}
 		}
 	}
 }
 
-/// The `.part` staging path for a download destination: `<file>.part`
+/// The staging path for a download destination: `<file>.brainstory.part`
 /// appended to the full name (with_extension would collapse `x.bin` and
-/// `x.gguf` to the same `x.part`).
+/// `x.gguf` to the same staging file). See [`PART_SUFFIX`] for why the
+/// name is app-specific.
 pub fn part_path(dest: &Path) -> PathBuf {
 	let mut name = dest.as_os_str().to_os_string();
-	name.push(".part");
+	name.push(PART_SUFFIX);
 	PathBuf::from(name)
 }
 
@@ -223,6 +276,105 @@ impl Timeouts {
 	};
 }
 
+/// How often progress is reported while bytes arrive. Time-based: a
+/// slow link still moves the percentage, speed and ETA a few times a
+/// second instead of once per couple of megabytes (20 s apart at
+/// 100 KB/s), and a fast one cannot flood the UI with dozens of events
+/// a second.
+const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A transport error for the user and the log: reqwest's own text is
+/// only a generic phrase ("error sending request") plus the URL, with
+/// the actual reason - DNS failure, refused connection, TLS, or this
+/// app's own "refused a redirect to a plaintext http:// address" -
+/// left in the source chain. Append the innermost cause and drop the
+/// URL (it can be a long signed redirect target).
+fn describe_transport_error(error: reqwest::Error) -> String {
+	let error = error.without_url();
+	let mut message = error.to_string();
+	let mut cause: Option<String> = None;
+	let mut source = std::error::Error::source(&error);
+	while let Some(inner) = source {
+		cause = Some(inner.to_string());
+		source = inner.source();
+	}
+	if let Some(cause) = cause.filter(|cause| !cause.is_empty() && !message.contains(cause)) {
+		message = format!("{message}: {cause}");
+	}
+	message
+}
+
+/// How hashing the staged bytes from disk ended.
+#[derive(Debug, PartialEq, Eq)]
+enum StagedHash {
+	/// every staged byte went through the hasher
+	Complete,
+	/// the cancel token was set between two blocks
+	Cancelled,
+	/// the pause token was set between two blocks
+	Paused,
+}
+
+/// Feed the staged file through `hasher`, checking the cancel and pause
+/// tokens between 1 MiB buffered reads - one read of a local staging
+/// file completes in far under a second, so a cancel lands promptly
+/// without racing the read future itself (dropping an in-flight
+/// tokio::fs read can discard the bytes it read while the file offset
+/// still advances, corrupting the hash). `on_block` runs after each
+/// block is hashed (the test seam for "a cancel stops the hashing").
+async fn hash_staged_file(
+	path: &Path,
+	hasher: &mut sha2::Sha256,
+	cancel: &AtomicBool,
+	pause: &AtomicBool,
+	mut on_block: impl FnMut(),
+) -> Result<StagedHash, String> {
+	use sha2::Digest;
+	use tokio::io::AsyncReadExt;
+	let mut file = tokio::fs::File::open(path)
+		.await
+		.map_err(|e| e.to_string())?;
+	let mut buf = vec![0u8; 1024 * 1024];
+	loop {
+		if cancel.load(Ordering::Relaxed) {
+			return Ok(StagedHash::Cancelled);
+		}
+		if pause.load(Ordering::Relaxed) {
+			return Ok(StagedHash::Paused);
+		}
+		let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
+		if n == 0 {
+			return Ok(StagedHash::Complete);
+		}
+		hasher.update(&buf[..n]);
+		on_block();
+	}
+}
+
+fn hex_digest(hasher: sha2::Sha256) -> String {
+	use sha2::Digest;
+	hasher
+		.finalize()
+		.iter()
+		.map(|b| format!("{b:02x}"))
+		.collect()
+}
+
+/// Move a fully staged, verified file to its final name - after its
+/// bytes are flushed to disk: a rename can become durable before the
+/// data it names, and a power loss in that window would leave a short
+/// or zero-filled blob under the pinned, content-addressed name that
+/// nothing re-verifies afterwards.
+async fn publish_staged(
+	file: tokio::fs::File,
+	tmp: &Path,
+	dest: &Path,
+) -> Result<(), std::io::Error> {
+	file.sync_all().await?;
+	drop(file);
+	tokio::fs::rename(tmp, dest).await
+}
+
 /// Stream a model file to disk, reporting progress through `on_progress`
 /// (percentage 0-100). Verifies the download completed fully and matches
 /// the pinned sha256 before moving it into place. A transient failure
@@ -302,6 +454,36 @@ async fn download_with_timeouts(
 
 	let client = shared_client()?;
 
+	// The destination already holds the pinned bytes - an earlier run
+	// downloaded and verified this blob but failed afterwards (its
+	// snapshot entry could not be published): nothing to transfer.
+	// Without this, every retry downloaded all of it again only to
+	// fail at the same later step.
+	if expected_size > 0 && !expected_sha256.is_empty() {
+		let already = std::fs::symlink_metadata(dest)
+			.is_ok_and(|meta| meta.is_file() && meta.len() == expected_size);
+		if already {
+			let mut dest_hasher = Sha256::new();
+			match hash_staged_file(dest, &mut dest_hasher, cancel, pause, || {}).await {
+				Ok(StagedHash::Cancelled) => {
+					let _ = tokio::fs::remove_file(&tmp).await;
+					return Err(DOWNLOAD_CANCELLED.into());
+				}
+				Ok(StagedHash::Paused) => return Err(DOWNLOAD_PAUSED.into()),
+				Ok(StagedHash::Complete)
+					if hex_digest(dest_hasher).eq_ignore_ascii_case(expected_sha256) =>
+				{
+					let _ = tokio::fs::remove_file(&tmp).await;
+					on_progress(100.0);
+					return Ok(());
+				}
+				// not the pinned bytes (or unreadable): download it; the
+				// final rename replaces whatever sits there
+				Ok(StagedHash::Complete) | Err(_) => {}
+			}
+		}
+	}
+
 	// Resume support: a leftover .part from a quit mid-download can be
 	// continued with a Range request instead of restarting multi-GB from
 	// zero. The existing bytes are hashed while streaming them from disk,
@@ -311,8 +493,53 @@ async fn download_with_timeouts(
 	let mut resume_from: u64 = 0;
 	if let Ok(meta) = std::fs::metadata(&tmp) {
 		resume_from = meta.len();
+		// A staging file exactly as long as the model is a transfer
+		// that finished but was never renamed: a pause or a dropped
+		// connection after the last byte, or a quit before the rename.
+		// Verify it and publish it instead of downloading every byte
+		// again; only a file that fails its hash is junk.
+		if expected_size > 0 && resume_from == expected_size {
+			let mut staged_hasher = Sha256::new();
+			let verified = if expected_sha256.is_empty() {
+				true
+			} else {
+				match hash_staged_file(&tmp, &mut staged_hasher, cancel, pause, || {}).await? {
+					StagedHash::Cancelled => {
+						let _ = tokio::fs::remove_file(&tmp).await;
+						return Err(DOWNLOAD_CANCELLED.into());
+					}
+					StagedHash::Paused => return Err(DOWNLOAD_PAUSED.into()),
+					StagedHash::Complete => {
+						hex_digest(staged_hasher).eq_ignore_ascii_case(expected_sha256)
+					}
+				}
+			};
+			if verified {
+				// opened for writing: flushing a read-only handle is
+				// refused on Windows
+				let file = tokio::fs::OpenOptions::new()
+					.write(true)
+					.open(&tmp)
+					.await
+					.map_err(|e| e.to_string())?;
+				publish_staged(file, &tmp, dest)
+					.await
+					.map_err(|e| e.to_string())?;
+				log::info!(
+					"published the already complete staged download of {}",
+					dest.display()
+				);
+				on_progress(100.0);
+				return Ok(());
+			}
+			log::warn!(
+				"the complete staged download of {} failed its integrity check; starting over",
+				dest.display()
+			);
+		}
 		// Only resume when the prefix can still matter: a .part larger
-		// than the expected file is junk from a different state.
+		// than the expected file (or a full-length one that just failed
+		// its hash) is junk.
 		if expected_size > 0 && resume_from >= expected_size {
 			tokio::fs::remove_file(&tmp)
 				.await
@@ -363,7 +590,12 @@ async fn download_with_timeouts(
 		let wait = timeouts.cancel_poll.min(header_deadline - now);
 		match tokio::time::timeout(wait, send.as_mut()).await {
 			Ok(Ok(response)) => break response,
-			Ok(Err(e)) => return Err(format!("download request failed: {e}")),
+			Ok(Err(e)) => {
+				return Err(format!(
+					"download request failed: {}",
+					describe_transport_error(e)
+				))
+			}
 			Err(_) => continue, // tick elapsed: re-check cancel and deadline
 		}
 	};
@@ -383,6 +615,30 @@ async fn download_with_timeouts(
 	// stale .part cannot be stitched onto it, so restart from zero.
 	let resumed = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
 	if resume_from > 0 && !resumed {
+		// ...but only for a 200 that can BE the model. A maintenance
+		// page, a proxy's block page or a mirror's HTML error served
+		// with status 200 is as transient as a 5xx, and must not cost
+		// the staged gigabytes: check what the headers say before the
+		// prefix is touched, and fail keeping it.
+		if let Some(length) = response.content_length() {
+			if expected_size > 0 && length != expected_size {
+				return Err(format!(
+					"download size mismatch (server says {length} bytes, expected {expected_size}) - please retry"
+				));
+			}
+		}
+		let content_type = response
+			.headers()
+			.get(reqwest::header::CONTENT_TYPE)
+			.and_then(|value| value.to_str().ok())
+			.unwrap_or("")
+			.trim()
+			.to_ascii_lowercase();
+		if content_type.starts_with("text/") {
+			return Err(format!(
+				"the server answered with a web page ({content_type}) instead of the model file - check the connection or the download mirror and retry"
+			));
+		}
 		tokio::fs::remove_file(&tmp)
 			.await
 			.map_err(|e| e.to_string())?;
@@ -425,34 +681,25 @@ async fn download_with_timeouts(
 	}
 
 	// Hash the resumed prefix from disk so the integrity check still
-	// covers the complete file, and pre-seed the byte counter.
-	// Cancellation is checked between 1 MiB buffered reads - one read
-	// of a local staging file completes in far under a second, so a
-	// cancel lands promptly without racing the read future itself
-	// (dropping an in-flight tokio::fs read can discard the bytes it
-	// read while the file offset still advances, corrupting the hash).
+	// covers the complete file, and pre-seed the byte counter (see
+	// [`hash_staged_file`] for how cancellation is honoured).
 	if resumed {
+		// Say where the transfer stands BEFORE the hashing and the
+		// first new bytes: re-hashing a multi-GB prefix takes a while,
+		// and without this the UI shows an indeterminate "downloading"
+		// for a download that is in fact most of the way there.
+		let whole = range_total.unwrap_or(expected_size);
+		if whole > 0 {
+			on_progress((resume_from as f64 / whole as f64 * 100.0).min(100.0));
+		}
 		if let Some(h) = hasher.as_mut() {
-			let mut file = tokio::fs::File::open(&tmp)
-				.await
-				.map_err(|e| e.to_string())?;
-			use tokio::io::AsyncReadExt;
-			let mut buf = vec![0u8; 1024 * 1024];
-			loop {
-				if cancel.load(Ordering::Relaxed) {
-					drop(file);
+			match hash_staged_file(&tmp, h, cancel, pause, || {}).await? {
+				StagedHash::Cancelled => {
 					let _ = tokio::fs::remove_file(&tmp).await;
 					return Err(DOWNLOAD_CANCELLED.into());
 				}
-				if pause.load(Ordering::Relaxed) {
-					drop(file);
-					return Err(DOWNLOAD_PAUSED.into());
-				}
-				let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
-				if n == 0 {
-					break;
-				}
-				h.update(&buf[..n]);
+				StagedHash::Paused => return Err(DOWNLOAD_PAUSED.into()),
+				StagedHash::Complete => {}
 			}
 		}
 		downloaded = resume_from;
@@ -512,7 +759,10 @@ async fn download_with_timeouts(
 		use StreamFailure::{Discard, Resumable};
 		// `downloaded` comes from the outer scope: it is pre-seeded with
 		// the resumed prefix so totals and progress include it.
-		let mut last_report: u64 = downloaded;
+		// None until the first chunk: that one always reports, so a
+		// transfer of unknown length shows its indeterminate state at
+		// once.
+		let mut last_report: Option<tokio::time::Instant> = None;
 		// A read is stalled when no byte arrives for the stall timeout.
 		// The timer only resets on data, so the short cancel ticks never
 		// extend it; cancellation is raced with the same tick so a
@@ -525,7 +775,12 @@ async fn download_with_timeouts(
 			if cancel.load(Ordering::Relaxed) {
 				return Err(Discard(DOWNLOAD_CANCELLED.into()));
 			}
-			if pause.load(Ordering::Relaxed) {
+			// A pause that lands after the last byte was staged is not
+			// honoured: only the end of the stream is outstanding, and
+			// stopping here would report "paused at 100%" for a
+			// transfer that has nothing left to resume.
+			let all_staged = expected_size > 0 && downloaded == expected_size;
+			if pause.load(Ordering::Relaxed) && !all_staged {
 				// a pause keeps the staged prefix, exactly like a
 				// transient failure: the next attempt resumes from it
 				return Err(Resumable(DOWNLOAD_PAUSED.into()));
@@ -544,7 +799,12 @@ async fn download_with_timeouts(
 				.reset(tokio::time::Instant::now() + timeouts.stall);
 			let chunk = match chunk {
 				Some(Ok(c)) => c,
-				Some(Err(e)) => return Err(Resumable(format!("download interrupted: {e}"))),
+				Some(Err(e)) => {
+					return Err(Resumable(format!(
+						"download interrupted: {}",
+						describe_transport_error(e)
+					)))
+				}
 				None => break,
 			};
 			// The catalog size caps the staging file before each write:
@@ -586,8 +846,10 @@ async fn download_with_timeouts(
 				}
 			})?;
 			downloaded = next;
-			if downloaded - last_report > 2_000_000 || downloaded == total {
-				last_report = downloaded;
+			let now = tokio::time::Instant::now();
+			let due = last_report.is_none_or(|at| now.duration_since(at) >= PROGRESS_INTERVAL);
+			if due || downloaded == total {
+				last_report = Some(now);
 				let pct = if total > 0 {
 					(downloaded as f64 / total as f64) * 100.0
 				} else {
@@ -630,11 +892,7 @@ async fn download_with_timeouts(
 			));
 		}
 		if let Some(hasher) = hasher.take() {
-			let actual: String = hasher
-				.finalize()
-				.iter()
-				.map(|b| format!("{b:02x}"))
-				.collect();
+			let actual = hex_digest(hasher);
 			if !actual.eq_ignore_ascii_case(expected_sha256) {
 				return Err(Discard(format!(
 					"download failed its integrity check (sha256 {actual}) - the file was corrupted in transit or changed upstream; please retry"
@@ -647,8 +905,9 @@ async fn download_with_timeouts(
 
 	match outcome {
 		Ok(()) => {
-			drop(file);
-			tokio::fs::rename(&tmp, dest)
+			// A failure here keeps the verified staging file: the next
+			// attempt finds it complete, re-verifies and publishes it.
+			publish_staged(file, &tmp, dest)
 				.await
 				.map_err(|e| e.to_string())?;
 			Ok(())
@@ -793,8 +1052,8 @@ mod download_tests {
 
 	#[tokio::test]
 	async fn download_reports_indeterminate_progress_without_content_length() {
-		// progress is only reported past ~2 MB, so exceed it; the digest
-		// is computed before the body moves into the server closure
+		// the digest is computed before the body moves into the server
+		// closure
 		let body = vec![3u8; 3_000_000];
 		let digest = sha256_hex(&body);
 		// chunked transfer, no Content-Length
@@ -1464,6 +1723,184 @@ mod resume_tests {
 		);
 		assert!(!dest.exists());
 	}
+
+	#[tokio::test]
+	async fn a_200_that_cannot_be_the_model_keeps_the_staged_prefix() {
+		// A maintenance page or a proxy's block page served with status
+		// 200 in answer to a Range request: it is not the model, and it
+		// must not cost the resumable prefix - the same policy as a
+		// dropped connection or a 5xx.
+		let body: Vec<u8> = (0..3000u32).map(|i| (i % 13) as u8).collect();
+		let digest = sha256_hex(&body);
+		let page = b"<html><body>Down for maintenance</body></html>".to_vec();
+		let dir = tempfile::tempdir().expect("tempdir");
+		let dest = dir.path().join("model.bin");
+		let tmp = part_path(&dest);
+		let cancel = Arc::new(AtomicBool::new(false));
+
+		// with a Content-Length that contradicts the catalog size...
+		let mut with_length =
+			format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", page.len()).into_bytes();
+		with_length.extend_from_slice(&page);
+		// ...and chunked, where only the Content-Type gives it away
+		let mut as_html =
+			b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n"
+				.to_vec();
+		as_html.extend_from_slice(&chunked(&page));
+
+		for (response, expected) in [(with_length, "size mismatch"), (as_html, "web page")] {
+			std::fs::write(&tmp, &body[..1000]).expect("stage prefix");
+			let err = download_model_file(
+				&serve_raw(response),
+				&dest,
+				body.len() as u64,
+				&digest,
+				"",
+				&cancel,
+				&mut |_| {},
+			)
+			.await
+			.expect_err("a web page is not the model");
+			assert!(err.contains(expected), "unexpected error: {err}");
+			assert_eq!(
+				std::fs::read(&tmp).expect("the staged prefix is kept"),
+				body[..1000],
+				"the prefix survives a 200 that cannot be the model"
+			);
+			assert!(!dest.exists());
+		}
+
+		// the kept prefix still resumes once the real server answers
+		let saw_range = std::sync::Arc::new(std::sync::Mutex::new(None));
+		let url = serve_ranged(body.clone(), saw_range.clone());
+		download_model_file(
+			&url,
+			&dest,
+			body.len() as u64,
+			&digest,
+			"",
+			&cancel,
+			&mut |_| {},
+		)
+		.await
+		.expect("resumed download");
+		assert_eq!(saw_range.lock().unwrap().as_deref(), Some("bytes=1000-"));
+		assert_eq!(std::fs::read(&dest).unwrap(), body);
+	}
+
+	#[tokio::test]
+	async fn a_fully_staged_file_is_verified_and_published_without_a_request() {
+		// every byte was staged but the rename never happened (a pause
+		// or a dropped connection after the last byte, a quit before
+		// the rename): the next attempt publishes it instead of
+		// throwing it away and downloading everything again
+		let body: Vec<u8> = (0..5000u32).map(|i| (i % 17) as u8).collect();
+		let digest = sha256_hex(&body);
+		let dir = tempfile::tempdir().expect("tempdir");
+		let dest = dir.path().join("model.bin");
+		std::fs::write(part_path(&dest), &body).expect("stage the whole file");
+		let cancel = Arc::new(AtomicBool::new(false));
+		let mut reports = Vec::new();
+		// nothing listens on this port: any request would fail the call
+		let port = {
+			let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+			listener.local_addr().expect("addr").port()
+		};
+		download_model_file(
+			&format!("http://127.0.0.1:{port}/model.bin"),
+			&dest,
+			body.len() as u64,
+			&digest,
+			"",
+			&cancel,
+			&mut |pct| reports.push(pct),
+		)
+		.await
+		.expect("the staged file is published as it is");
+		assert_eq!(std::fs::read(&dest).unwrap(), body);
+		assert!(!part_path(&dest).exists(), "the staging file was renamed");
+		assert_eq!(reports, vec![100.0]);
+	}
+
+	#[tokio::test]
+	async fn a_fully_staged_file_that_fails_its_hash_restarts_from_zero() {
+		let body: Vec<u8> = (0..1500u32).map(|i| (i % 19) as u8).collect();
+		let digest = sha256_hex(&body);
+		let saw_range = std::sync::Arc::new(std::sync::Mutex::new(None));
+		let url = serve_ranged(body.clone(), saw_range.clone());
+		let dir = tempfile::tempdir().expect("tempdir");
+		let dest = dir.path().join("model.bin");
+		// the right length, the wrong bytes
+		std::fs::write(part_path(&dest), vec![0u8; body.len()]).expect("stage junk");
+		let cancel = Arc::new(AtomicBool::new(false));
+		download_model_file(
+			&url,
+			&dest,
+			body.len() as u64,
+			&digest,
+			"",
+			&cancel,
+			&mut |_| {},
+		)
+		.await
+		.expect("clean restart");
+		assert_eq!(
+			saw_range.lock().unwrap().as_deref(),
+			None,
+			"junk is not resumed from"
+		);
+		assert_eq!(std::fs::read(&dest).unwrap(), body);
+	}
+
+	#[tokio::test]
+	async fn a_destination_that_already_holds_the_pinned_bytes_is_not_downloaded_again() {
+		// the blob was downloaded and verified by an earlier run that
+		// failed afterwards (its snapshot entry could not be
+		// published): a retry must not transfer every byte again
+		let body: Vec<u8> = (0..4000u32).map(|i| (i % 23) as u8).collect();
+		let digest = sha256_hex(&body);
+		let dir = tempfile::tempdir().expect("tempdir");
+		let dest = dir.path().join("model.bin");
+		std::fs::write(&dest, &body).expect("verified blob");
+		let cancel = Arc::new(AtomicBool::new(false));
+		// nothing listens on this port: any request would fail the call
+		let port = {
+			let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+			listener.local_addr().expect("addr").port()
+		};
+		let mut reports = Vec::new();
+		download_model_file(
+			&format!("http://127.0.0.1:{port}/model.bin"),
+			&dest,
+			body.len() as u64,
+			&digest,
+			"",
+			&cancel,
+			&mut |pct| reports.push(pct),
+		)
+		.await
+		.expect("nothing to transfer");
+		assert_eq!(reports, vec![100.0]);
+		assert_eq!(std::fs::read(&dest).unwrap(), body);
+
+		// the right length but the wrong bytes is NOT trusted by name:
+		// it is downloaded and replaced
+		std::fs::write(&dest, vec![0u8; body.len()]).expect("corrupt blob");
+		let saw_range = std::sync::Arc::new(std::sync::Mutex::new(None));
+		let url = serve_ranged(body.clone(), saw_range);
+		download_model_file(
+			&url,
+			&dest,
+			body.len() as u64,
+			&digest,
+			"",
+			&cancel,
+			&mut |_| {},
+		)
+		.await
+		.expect("downloaded over the corrupt blob");
+		assert_eq!(std::fs::read(&dest).unwrap(), body);
+	}
 }
 
 #[cfg(test)]
@@ -1984,30 +2421,76 @@ mod transport_timeout_tests {
 	}
 
 	#[tokio::test]
-	async fn cancelling_during_prefix_hashing_returns_promptly() {
-		// a 3 GiB sparse staged prefix takes seconds to hash: a cancel
-		// landing mid-hash must abort within the short bound instead
-		// of hashing the whole prefix first (sparse: no disk usage)
-		let prefix_len: u64 = 3 << 30;
+	async fn a_cancel_or_pause_stops_prefix_hashing_at_the_next_block() {
+		// The staged prefix of a multi-GB download takes seconds to
+		// hash: a cancel (or pause) landing mid-hash must stop it at
+		// the next 1 MiB block instead of hashing everything first.
+		// Counted in blocks through the hashing hook, so the test needs
+		// neither a huge file nor a wall-clock bound.
+		use super::{hash_staged_file, StagedHash};
+		let (dest, _dir) = dest("cancelhash");
+		let tmp = part_path(&dest);
+		let staged = vec![7u8; 4 * 1024 * 1024 + 123];
+		std::fs::write(&tmp, &staged).expect("stage prefix");
+
+		for stop_with_cancel in [true, false] {
+			let cancel = AtomicBool::new(false);
+			let pause = AtomicBool::new(false);
+			let mut blocks = 0usize;
+			let mut hasher = Sha256::new();
+			let outcome = hash_staged_file(&tmp, &mut hasher, &cancel, &pause, || {
+				blocks += 1;
+				let token = if stop_with_cancel { &cancel } else { &pause };
+				token.store(true, std::sync::atomic::Ordering::Relaxed);
+			})
+			.await
+			.expect("hashing reads the staged file");
+			let expected = if stop_with_cancel {
+				StagedHash::Cancelled
+			} else {
+				StagedHash::Paused
+			};
+			assert_eq!(outcome, expected);
+			assert_eq!(blocks, 1, "hashing stopped right after the block in flight");
+		}
+
+		// undisturbed, the same routine hashes every staged byte
+		let cancel = AtomicBool::new(false);
+		let pause = AtomicBool::new(false);
+		let mut blocks = 0usize;
+		let mut hasher = Sha256::new();
+		let outcome = hash_staged_file(&tmp, &mut hasher, &cancel, &pause, || blocks += 1)
+			.await
+			.expect("hashing reads the staged file");
+		assert_eq!(outcome, StagedHash::Complete);
+		assert!(blocks >= 5, "every block was hashed: {blocks}");
+		assert_eq!(super::hex_digest(hasher), sha256_hex(&staged));
+	}
+
+	#[tokio::test]
+	async fn a_cancel_during_prefix_hashing_discards_the_staged_prefix() {
+		// the download-level outcome of the above: the cancel token is
+		// set while the 206 is being awaited, so the first check that
+		// can see it is the hashing loop or the header wait - either
+		// way the cancel wins and the staged prefix is removed
+		let prefix = vec![1u8; 2 * 1024 * 1024];
 		let suffix = b"tail".to_vec();
-		let total = prefix_len + suffix.len() as u64;
+		let total = (prefix.len() + suffix.len()) as u64;
 		let mut response = format!(
-			"HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\nContent-Range: bytes {prefix_len}-{}/{}\r\n\r\n",
+			"HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
+			prefix.len(),
 			total - 1,
 			total
 		)
 		.into_bytes();
 		response.extend_from_slice(&chunked(&suffix));
 		let url = serve_then_hold(response);
-		let (dest, _dir) = dest("cancelhash");
+		let (dest, _dir) = dest("cancelresume");
 		let tmp = part_path(&dest);
-		std::fs::File::create(&tmp)
-			.expect("create prefix")
-			.set_len(prefix_len)
-			.expect("sparse prefix");
+		std::fs::write(&tmp, &prefix).expect("stage prefix");
 		let cancel = Arc::new(AtomicBool::new(false));
-		let canceller = canceller_after(Duration::from_millis(100), &cancel);
-		let start = Instant::now();
+		let cancel_in_progress = cancel.clone();
+		let mut reports = Vec::new();
 		let err = tokio::time::timeout(
 			Duration::from_secs(30),
 			download_with_timeouts(
@@ -2018,7 +2501,12 @@ mod transport_timeout_tests {
 				"",
 				&cancel,
 				&super::NEVER_PAUSED,
-				&mut |_| {},
+				// the resume position is reported before the prefix is
+				// hashed: cancel from there, i.e. exactly mid-resume
+				&mut |pct| {
+					reports.push(pct);
+					cancel_in_progress.store(true, std::sync::atomic::Ordering::Relaxed);
+				},
 				test_timeouts(5_000, Duration::from_secs(5)),
 			),
 		)
@@ -2026,14 +2514,105 @@ mod transport_timeout_tests {
 		.expect("prefix hashing is bounded by cancellation")
 		.expect_err("cancelled download must fail");
 		assert!(err.contains("cancelled"), "unexpected error: {err}");
+		assert_eq!(reports.len(), 1, "only the resume position was reported");
 		assert!(
-			start.elapsed() < Duration::from_secs(1),
-			"cancel answered in {:?}, not after hashing 3 GiB",
-			start.elapsed()
+			(reports[0] - 100.0 * prefix.len() as f64 / total as f64).abs() < 0.001,
+			"the resume position is reported before any hashing: {reports:?}"
 		);
 		assert!(!tmp.exists(), "a user cancel discards the staged prefix");
 		assert!(!dest.exists());
-		canceller.join().unwrap();
+	}
+
+	#[tokio::test]
+	async fn progress_is_reported_by_time_not_by_megabytes() {
+		// 3 KB trickling in over ~1.5 s: far below the old 2 MB step,
+		// which reported such a transfer exactly once (at the end)
+		let body = vec![5u8; 3000];
+		let digest = sha256_hex(&body);
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+		let addr = listener.local_addr().expect("addr");
+		let served = body.clone();
+		std::thread::spawn(move || {
+			if let Ok((mut sock, _)) = listener.accept() {
+				let mut request = Vec::new();
+				let mut byte = [0u8; 1];
+				while !request.ends_with(b"\r\n\r\n") {
+					if sock.read(&mut byte).unwrap_or(0) == 0 {
+						break;
+					}
+					request.push(byte[0]);
+				}
+				let head = format!(
+					"HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+					served.len()
+				);
+				let _ = sock.write_all(head.as_bytes());
+				for part in served.chunks(1000) {
+					let _ = sock.write_all(part);
+					let _ = sock.flush();
+					std::thread::sleep(Duration::from_millis(500));
+				}
+			}
+		});
+		let (dest, _dir) = dest("slow");
+		let cancel = Arc::new(AtomicBool::new(false));
+		let mut reports = Vec::new();
+		download_with_timeouts(
+			&format!("http://{addr}/model.bin"),
+			&dest,
+			body.len() as u64,
+			&digest,
+			"",
+			&cancel,
+			&super::NEVER_PAUSED,
+			&mut |pct| reports.push(pct),
+			test_timeouts(5_000, Duration::from_secs(5)),
+		)
+		.await
+		.expect("download ok");
+		assert_eq!(
+			reports.len(),
+			3,
+			"each 1000-byte part, 500 ms apart, is reported: {reports:?}"
+		);
+		assert!(reports.windows(2).all(|pair| pair[0] < pair[1]));
+		assert_eq!(reports.last().copied(), Some(100.0));
+	}
+
+	#[tokio::test]
+	async fn a_refused_connection_names_its_cause_and_hides_the_url() {
+		// a port nothing listens on: bind, note the port, close it
+		let port = {
+			let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+			listener.local_addr().expect("addr").port()
+		};
+		let (dest, _dir) = dest("refused");
+		let cancel = Arc::new(AtomicBool::new(false));
+		let err = download_with_timeouts(
+			&format!("http://127.0.0.1:{port}/secret-path/model.bin"),
+			&dest,
+			6,
+			&sha256_hex(b"abcdef"),
+			"",
+			&cancel,
+			&super::NEVER_PAUSED,
+			&mut |_| {},
+			test_timeouts(5_000, Duration::from_secs(5)),
+		)
+		.await
+		.expect_err("nothing listens there");
+		assert!(
+			err.starts_with("download request failed: "),
+			"unexpected error: {err}"
+		);
+		assert!(
+			err.to_lowercase().contains("refused"),
+			"the innermost cause is part of the message: {err}"
+		);
+		assert!(
+			!err.contains("secret-path") && !err.contains("for url"),
+			"the URL is not echoed: {err}"
+		);
 	}
 }
 #[test]
@@ -2041,19 +2620,28 @@ fn part_paths_do_not_collide_across_extensions() {
 	use std::path::Path;
 	let bin = part_path(Path::new("/m/x.bin"));
 	let gguf = part_path(Path::new("/m/x.gguf"));
-	assert_eq!(bin, Path::new("/m/x.bin.part"));
-	assert_eq!(gguf, Path::new("/m/x.gguf.part"));
+	assert_eq!(bin, Path::new("/m/x.bin.brainstory.part"));
+	assert_eq!(gguf, Path::new("/m/x.gguf.brainstory.part"));
 	assert_ne!(bin, gguf, "staging names must be distinct");
 }
 
 #[cfg(test)]
 mod sweep_tests {
 	use super::LLM_MODELS;
-	use super::{sweep_stale_part_files, PART_MAX_AGE};
+	use super::{part_path, sweep_stale_part_files, LEGACY_PART_IDLE, PART_MAX_AGE};
 
 	fn touch(path: &std::path::Path, bytes: usize) {
 		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 		std::fs::write(path, vec![0u8; bytes]).unwrap();
+	}
+
+	fn set_age(path: &std::path::Path, age: std::time::Duration) {
+		std::fs::File::options()
+			.write(true)
+			.open(path)
+			.unwrap()
+			.set_modified(std::time::SystemTime::now() - age)
+			.unwrap();
 	}
 
 	#[test]
@@ -2067,10 +2655,11 @@ mod sweep_tests {
 			.join("blobs");
 
 		// a quit mid-download: this is what the next launch resumes
-		let resumable = blobs.join(format!("{}.part", spec.sha256));
+		let resumable = part_path(&blobs.join(spec.sha256));
 		touch(&resumable, 1000);
-		// a .part under a hash no catalog entry pins (an old pin)
-		let stale_pin = blobs.join("deadbeef.part");
+		// one of OUR staging files under a hash no catalog entry pins
+		// (an old pin)
+		let stale_pin = part_path(&blobs.join("deadbeef"));
 		touch(&stale_pin, 10);
 		// legacy app-dir staging file (interrupted migration copy)
 		let legacy = models.join("whatever.gguf.part");
@@ -2100,14 +2689,131 @@ mod sweep_tests {
 		assert!(blob.exists());
 
 		// once it has sat untouched for too long it is reclaimed
-		let old = std::time::SystemTime::now() - PART_MAX_AGE - std::time::Duration::from_secs(60);
-		std::fs::File::options()
-			.write(true)
-			.open(&resumable)
-			.unwrap()
-			.set_modified(old)
-			.unwrap();
+		set_age(
+			&resumable,
+			PART_MAX_AGE + std::time::Duration::from_secs(60),
+		);
 		sweep_stale_part_files(&models, &cache);
 		assert!(!resumable.exists(), "an abandoned .part is reclaimed");
+	}
+
+	#[test]
+	fn the_sweep_never_touches_another_tools_staging_files_in_a_catalog_repo() {
+		// The catalog repos are public ones in the SHARED hub cache: the
+		// hf-hub crate stages its own downloads there as `<etag>.part`
+		// (sync API) and `<etag>.sync.part` (tokio API). A file this
+		// app does not pin - another quantization, ggml-medium.bin - is
+		// not its junk, however old.
+		let dir = tempfile::tempdir().expect("tempdir");
+		let models = dir.path().join("models");
+		let cache = dir.path().join("hub");
+		let spec = &LLM_MODELS[0];
+		let blobs = cache
+			.join(format!("models--{}", spec.repo.replace('/', "--")))
+			.join("blobs");
+
+		let other_file = blobs.join(format!("{}.part", "ab".repeat(32)));
+		touch(&other_file, 10);
+		let other_file_old = blobs.join(format!("{}.part", "cd".repeat(32)));
+		touch(&other_file_old, 10);
+		set_age(
+			&other_file_old,
+			PART_MAX_AGE + std::time::Duration::from_secs(60),
+		);
+		// hf-hub's tokio staging name, even for a file this app pins
+		let tokio_api = blobs.join(format!("{}.sync.part", spec.sha256));
+		touch(&tokio_api, 10);
+		// `<pinned sha>.part` written to moments ago: a transfer of the
+		// same file by another tool, in flight right now
+		let in_flight = blobs.join(format!("{}.part", spec.sha256));
+		touch(&in_flight, 1000);
+
+		sweep_stale_part_files(&models, &cache);
+
+		assert!(other_file.exists(), "an unpinned file's .part is not ours");
+		assert!(other_file_old.exists(), "...at any age");
+		assert!(tokio_api.exists(), "hf-hub's tokio staging file survives");
+		assert!(in_flight.exists(), "a .part still being written is left");
+		assert!(
+			!part_path(&blobs.join(spec.sha256)).exists(),
+			"and it is not adopted while it may be in use"
+		);
+	}
+
+	#[test]
+	fn a_staging_file_of_an_older_build_is_carried_over_or_reclaimed() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let models = dir.path().join("models");
+		let cache = dir.path().join("hub");
+		let spec = &LLM_MODELS[0];
+		let blobs = cache
+			.join(format!("models--{}", spec.repo.replace('/', "--")))
+			.join("blobs");
+		let legacy = blobs.join(format!("{}.part", spec.sha256));
+		let current = part_path(&blobs.join(spec.sha256));
+
+		// idle for a while, well within the resume window: the paused
+		// download of a build that staged to `<sha>.part` is resumed
+		// under the new name
+		touch(&legacy, 1000);
+		set_age(
+			&legacy,
+			LEGACY_PART_IDLE + std::time::Duration::from_secs(60),
+		);
+		sweep_stale_part_files(&models, &cache);
+		assert!(!legacy.exists(), "the legacy name is gone");
+		assert_eq!(
+			std::fs::metadata(&current).expect("carried over").len(),
+			1000,
+			"its bytes are what the next download resumes from"
+		);
+
+		// abandoned past the resume window: reclaimed, as before
+		touch(&legacy, 1000);
+		set_age(&legacy, PART_MAX_AGE + std::time::Duration::from_secs(60));
+		sweep_stale_part_files(&models, &cache);
+		assert!(!legacy.exists(), "an abandoned legacy .part is reclaimed");
+		assert!(current.exists(), "the current staging file is untouched");
+	}
+
+	#[test]
+	fn a_fully_staged_file_survives_the_sweep() {
+		// every byte staged but never renamed (a pause or quit at the
+		// last byte): the next download verifies and publishes it, so
+		// the sweep must not throw the finished transfer away; a longer
+		// file is junk
+		let dir = tempfile::tempdir().expect("tempdir");
+		let models = dir.path().join("models");
+		let cache = dir.path().join("hub");
+		// the smallest pinned file of the catalog keeps the fixture small
+		let owned: Vec<super::ModelSpec> = LLM_MODELS
+			.iter()
+			.chain(super::STT_MODELS.iter())
+			.flat_map(super::ModelSpec::all_file_specs)
+			.collect();
+		let spec = owned
+			.iter()
+			.min_by_key(|spec| spec.size_bytes)
+			.expect("catalog");
+		let blobs = cache
+			.join(format!("models--{}", spec.repo.replace('/', "--")))
+			.join("blobs");
+		let complete = part_path(&blobs.join(spec.sha256));
+		std::fs::create_dir_all(&blobs).unwrap();
+		let file = std::fs::File::create(&complete).unwrap();
+		file.set_len(spec.size_bytes).unwrap();
+		drop(file);
+
+		sweep_stale_part_files(&models, &cache);
+		assert!(complete.exists(), "a complete staging file is kept");
+
+		let file = std::fs::File::options()
+			.write(true)
+			.open(&complete)
+			.unwrap();
+		file.set_len(spec.size_bytes + 1).unwrap();
+		drop(file);
+		sweep_stale_part_files(&models, &cache);
+		assert!(!complete.exists(), "an oversized staging file is junk");
 	}
 }
