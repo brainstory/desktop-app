@@ -1033,6 +1033,56 @@ mod tests {
 		});
 	}
 
+	/// End to end through the settings: a key the keychain refuses to
+	/// hand out at launch is neither "not set" nor silently dropped.
+	#[cfg(debug_assertions)]
+	#[test]
+	fn settings_keep_an_unreadable_key_apart_from_a_missing_one() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = Db::open(&dir.path().join("t.db")).expect("db");
+		let state = crate::models::AppState::new(db, dir.path().to_path_buf());
+		let fake = Rc::new(Fake::default());
+		fake.seed("ext_llm_api_key", "sk-locked-away-1234");
+		fake.fail_get("ext_llm_api_key");
+		with_fake_backend(fake.backend(), || {
+			let settings = state.ai_settings();
+			assert_eq!(settings.secrets_unreadable, [false, true, false]);
+			assert!(settings.ipc_response().secrets_unreadable);
+			assert!(
+				crate::models::secret_host_change(
+					&settings,
+					&serde_json::json!({ "extLlmBaseUrl": "https://other.example/v1" })
+				)
+				.is_some(),
+				"re-pointing its server is still confirmed"
+			);
+
+			// the keychain is unlocked: a plain read keeps the cached
+			// answer, the explicit retry picks the key up
+			fake.heal_get("ext_llm_api_key");
+			assert_eq!(state.ai_settings().ext_llm_api_key, "");
+			let retried = state.ai_settings_retrying_keychain();
+			assert_eq!(retried.ext_llm_api_key, "sk-locked-away-1234");
+			assert!(!state.ai_settings().ipc_response().secrets_unreadable);
+		});
+
+		// clearing a key that could not be read really removes it
+		let locked = Rc::new(Fake::default());
+		locked.seed("hf_token", "hf_old");
+		locked.fail_get("hf_token");
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = Db::open(&dir.path().join("t.db")).expect("db");
+		let state = crate::models::AppState::new(db, dir.path().to_path_buf());
+		with_fake_backend(locked.backend(), || {
+			assert!(state.ai_settings().secrets_unreadable[0]);
+			state
+				.mutate_ai_settings(|s| s.apply_updates(&serde_json::json!({ "hfToken": "" })))
+				.expect("clear");
+			assert_eq!(locked.value("hf_token"), None);
+			assert_eq!(state.ai_settings().secrets_unreadable, [false; 3]);
+		});
+	}
+
 	#[cfg(debug_assertions)]
 	#[test]
 	fn clear_fails_only_when_a_keychain_delete_really_fails() {

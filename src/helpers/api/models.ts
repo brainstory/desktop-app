@@ -76,8 +76,10 @@ export async function activateModelApi(modelId: string): Promise<void> {
 	await invokeCommand("activateModel", { modelId });
 }
 
-export function getAiSettingsApi(): Promise<AiSettingsResponse> {
-	return invokeCommand("getAiSettings");
+/** `retryKeychain` reads secrets the keychain refused before again (the
+ * system may ask for its password); everything else is served as cached. */
+export function getAiSettingsApi(retryKeychain = false): Promise<AiSettingsResponse> {
+	return invokeCommand("getAiSettings", retryKeychain ? { retryKeychain } : undefined);
 }
 
 export async function saveAiSettingsApi(ai: object): Promise<void> {

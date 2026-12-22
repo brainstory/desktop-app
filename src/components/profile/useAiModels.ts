@@ -56,7 +56,8 @@ const SECRET_PRESENCE_KEYS = [
 	"extLlmApiKeyHint",
 	"extSttApiKeySet",
 	"extSttApiKeyHint",
-	"secretsPlaintext"
+	"secretsPlaintext",
+	"secretsUnreadable"
 ] as const;
 
 /**
@@ -216,6 +217,20 @@ export function useAiModels() {
 		setSettingsError(null);
 		loadSettings();
 	}, [loadSettings]);
+
+	/** Read the stored keys again after unlocking the keychain; only the
+	 * secret controls follow, unsaved edits stay. */
+	const retryKeychain = useCallback(() => {
+		getAiSettingsApi(true)
+			.then((fresh) => {
+				setSettings((prev) => (prev ? mergeSecretPresence(prev, fresh) : prev));
+				setSavedSettings((prev) => (prev ? mergeSecretPresence(prev, fresh) : prev));
+				if (fresh.secretsUnreadable) {
+					openSnackbar(false, "The system keychain still can't be read");
+				}
+			})
+			.catch((e) => openSnackbar(false, normalizeApiError(e)));
+	}, [openSnackbar]);
 
 	/**
 	 * Activation moved the selection in the backend (see SELECTION_KEYS):
@@ -516,6 +531,7 @@ export function useAiModels() {
 		// actions
 		refreshModels,
 		retrySettings,
+		retryKeychain,
 		download,
 		save,
 		saveSecret,

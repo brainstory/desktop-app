@@ -20,6 +20,7 @@ const settings: AiSettingsResponse = {
 	hfTokenSet: false,
 	hfTokenHint: null,
 	secretsPlaintext: false,
+	secretsUnreadable: false,
 	hfEndpoint: "",
 	extLlmBaseUrl: "",
 	extLlmApiKeySet: false,

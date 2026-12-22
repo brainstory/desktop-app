@@ -32,6 +32,7 @@ const aiSettings = {
 	hfTokenSet: false,
 	hfTokenHint: null as string | null,
 	secretsPlaintext: false,
+	secretsUnreadable: false,
 	hfEndpoint: "",
 	extLlmBaseUrl: "",
 	extLlmApiKeySet: false,

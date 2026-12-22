@@ -33,6 +33,7 @@ const emptyAiSettings = {
 	hfTokenSet: false,
 	hfTokenHint: null,
 	secretsPlaintext: false,
+	secretsUnreadable: false,
 	extLlmBaseUrl: "",
 	extLlmApiKeySet: false,
 	extLlmApiKeyHint: null,

@@ -346,13 +346,22 @@ pub async fn save_user_settings(
 }
 
 #[tauri::command]
-pub async fn get_ai_settings(app: tauri::AppHandle) -> Result<AiSettingsResponse, String> {
+pub async fn get_ai_settings(
+	app: tauri::AppHandle,
+	retry_keychain: Option<bool>,
+) -> Result<AiSettingsResponse, String> {
 	// AiSettings::load does keychain reads; keep them off the main thread
 	tauri::async_runtime::spawn_blocking(move || {
 		let state = app.state::<AppState>();
 		// Secrets are never echoed to the webview: the response carries
 		// "is one stored" flags plus masked hints (see ipc_response).
-		Ok(state.ai_settings().ipc_response())
+		// `retry_keychain` is the "Try again" beside the keychain warning.
+		let settings = if retry_keychain.unwrap_or(false) {
+			state.ai_settings_retrying_keychain()
+		} else {
+			state.ai_settings()
+		};
+		Ok(settings.ipc_response())
 	})
 	.await
 	.map_err(|e| format!("ai settings task failed: {e}"))?

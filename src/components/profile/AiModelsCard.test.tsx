@@ -26,6 +26,7 @@ const aiSettings = {
 	hfTokenSet: false,
 	hfTokenHint: null as string | null,
 	secretsPlaintext: false,
+	secretsUnreadable: false,
 	hfEndpoint: "",
 	extLlmBaseUrl: "",
 	extLlmApiKeySet: false,
@@ -483,6 +484,46 @@ describe("AiModelsCard", () => {
 		mockCard({ get_ai_settings: () => ({ ...aiSettings, secretsPlaintext: true }) });
 		renderCard();
 		expect(await screen.findByText("Stored keys are not encrypted")).toBeInTheDocument();
+	});
+
+	it("says when the keychain can't be read and reads it again on request", async () => {
+		const user = userEvent.setup();
+		mockCard({
+			get_ai_settings: (args) => ({
+				...aiSettings,
+				secretsUnreadable: !(args as { retryKeychain?: boolean } | undefined)?.retryKeychain
+			})
+		});
+		renderCard();
+		const title = await screen.findByText(/Stored keys can.t be read/);
+		await user.click(screen.getByRole("button", { name: "Try again" }));
+		await waitFor(() => expect(title).not.toBeInTheDocument());
+	});
+
+	it("shows a cancelled model load as not loaded and offers to load it", async () => {
+		const user = userEvent.setup();
+		cleanStores($aiStatus);
+		mockCard({
+			get_runtime_status: () => ({
+				llm: {
+					state: "error",
+					model_id: "gemma-4-E2B-qat",
+					error: "model load cancelled"
+				},
+				stt: { state: "ready", model_id: "whisper-tiny-en" }
+			}),
+			activate_model: () => null
+		});
+		renderCard();
+		const llm = await screen.findByRole("region", { name: /Language model/ });
+		expect(await within(llm).findByText("Not loaded")).toBeInTheDocument();
+		expect(within(llm).queryByText("Error")).not.toBeInTheDocument();
+		await user.click(within(llm).getByRole("button", { name: "Load model" }));
+		await waitFor(() =>
+			expect(vi.mocked(invoke)).toHaveBeenCalledWith("activate_model", {
+				modelId: "gemma-4-E2B-qat"
+			})
+		);
 	});
 
 	it("tests the LLM endpoint with a typed, unsaved key", async () => {

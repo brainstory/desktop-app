@@ -40,6 +40,23 @@ impl AppState {
 		loaded
 	}
 
+	/// [`Self::ai_settings`], reading the keychain again when a secret
+	/// could not be read before (it was locked, or its prompt was
+	/// dismissed): without this the key stayed unusable until a restart.
+	/// Only on request - each attempt may raise the system's prompt.
+	pub fn ai_settings_retrying_keychain(&self) -> AiSettings {
+		let mut cache = lock(&self.ai_settings_cache);
+		if cache
+			.as_ref()
+			.is_some_and(|cached| cached.secrets_unreadable.contains(&true))
+		{
+			*cache = None;
+		}
+		cache
+			.get_or_insert_with(|| AiSettings::load(&self.db))
+			.clone()
+	}
+
 	/// The one mutation boundary for AI settings: load the latest state
 	/// (cache, or database when cold - inside the lock), apply `patch`
 	/// to a working copy, persist it, and publish it to the cache, all

@@ -25,6 +25,7 @@ export function AiModelsCard() {
 		modelsError,
 		refreshModels,
 		retrySettings,
+		retryKeychain,
 		download,
 		save,
 		saveSecret,
@@ -167,6 +168,21 @@ export function AiModelsCard() {
 					<span className="font-medium">Speech-to-text:</span> {activeSttLabel}
 				</p>
 			</div>
+			{settings.secretsUnreadable && (
+				<div className="mb-4 flex items-center justify-between gap-4 border border-amber-300 bg-amber-50 text-amber-900 rounded-lg p-4 text-sm">
+					<div>
+						<p className="font-semibold mb-1">Stored keys can&rsquo;t be read</p>
+						<p>
+							The system keychain is locked or refused access, so a saved key may show
+							as not set below and is not being used. Unlock the keychain and try
+							again.
+						</p>
+					</div>
+					<Button variant="bordered" onClick={retryKeychain}>
+						Try again
+					</Button>
+				</div>
+			)}
 			{settings.secretsPlaintext && (
 				<div className="mb-4 border border-amber-300 bg-amber-50 text-amber-900 rounded-lg p-4 text-sm">
 					<p className="font-semibold mb-1">Stored keys are not encrypted</p>

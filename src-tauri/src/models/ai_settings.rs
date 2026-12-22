@@ -150,6 +150,10 @@ pub struct AiSettingsResponse {
 	/// true when at least one stored secret lives in the plaintext DB
 	/// fallback instead of the OS keychain
 	pub secrets_plaintext: bool,
+	/// true when at least one secret could not be read from the OS
+	/// keychain (locked, prompt denied): its "is one stored" flag then
+	/// says nothing, and calls to its server go out without it
+	pub secrets_unreadable: bool,
 	/// Download endpoint override (mirror); empty = env/default
 	pub hf_endpoint: String,
 	pub ext_llm_base_url: String,
@@ -199,6 +203,7 @@ impl AiSettings {
 			// fallback: computed once at load and cached with the settings
 			// (no extra keychain probes on every settings open).
 			secrets_plaintext: self.secrets_plaintext.iter().any(|p| *p),
+			secrets_unreadable: self.secrets_unreadable.iter().any(|u| *u),
 			hf_endpoint: self.hf_endpoint.clone(),
 			ext_llm_base_url: self.ext_llm_base_url.clone(),
 			ext_llm_api_key_set,
@@ -455,7 +460,13 @@ impl AiSettings {
 
 	pub fn load(db: &Db) -> Self {
 		let get = |k: &str| db.get_setting(k).unwrap_or_default();
-		let secret = |s: crate::secrets::Secret| crate::secrets::load(s, db).unwrap_or_default();
+		// Read once each, in the order of [`Self::SECRETS`]: a value the
+		// keychain refused to hand out is remembered as unreadable, not as
+		// "no key set" (see `secrets_unreadable`).
+		let secrets = Self::SECRETS.map(|secret| crate::secrets::load_checked(secret, db));
+		let secrets_unreadable = [0, 1, 2].map(|i: usize| secrets[i].unreadable);
+		let [hf_token, ext_llm_api_key, ext_stt_api_key] =
+			secrets.map(|loaded| loaded.value.unwrap_or_default());
 		Self {
 			llm_mode: {
 				// Only two modes exist; an unknown stored value (legacy or
@@ -522,22 +533,19 @@ impl AiSettings {
 				}
 			},
 			noise_reduction: get(setting::AI_NOISE_REDUCTION) == "true",
-			hf_token: secret(crate::secrets::Secret::HfToken),
+			hf_token,
 			hf_endpoint: get(setting::HF_ENDPOINT),
 			ext_llm_base_url: get(setting::EXT_LLM_BASE_URL),
-			ext_llm_api_key: secret(crate::secrets::Secret::ExtLlmApiKey),
+			ext_llm_api_key,
 			ext_llm_model: get(setting::EXT_LLM_MODEL),
 			ext_stt_base_url: get(setting::EXT_STT_BASE_URL),
-			ext_stt_api_key: secret(crate::secrets::Secret::ExtSttApiKey),
+			ext_stt_api_key,
 			ext_stt_model: get(setting::EXT_STT_MODEL),
 			// one keychain probe per secret, here - the settings page reads
 			// this cached array instead of re-probing three more times
 			secrets_plaintext: Self::SECRETS
 				.map(|secret| crate::secrets::served_from_plaintext_fallback(secret, db)),
-			// `secrets::load` reports an unreadable keychain the same as
-			// an absent secret (it logs and falls back to the DB row), so
-			// nothing can be flagged here until it tells the two apart.
-			secrets_unreadable: [false; 3],
+			secrets_unreadable,
 			secrets_force_write: [false; 3],
 		}
 	}

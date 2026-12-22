@@ -198,7 +198,7 @@ interface CommandSignatures {
 	setQuickCaptureEnabled: { args: { enabled: boolean }; result: void };
 	getUpdatesEnabled: { args: undefined; result: boolean };
 	setUpdatesEnabled: { args: { enabled: boolean }; result: void };
-	getAiSettings: { args: undefined; result: AiSettingsResponse };
+	getAiSettings: { args: { retryKeychain?: boolean } | undefined; result: AiSettingsResponse };
 	saveAiSettings: { args: { ai: object }; result: void };
 	testLlmEndpoint: { args: { apiKey?: string } | undefined; result: string };
 	testSttEndpoint: { args: { apiKey?: string } | undefined; result: string };

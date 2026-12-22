@@ -25,6 +25,12 @@ noiseReduction: boolean, hfTokenSet: boolean, hfTokenHint: string | null,
  */
 secretsPlaintext: boolean, 
 /**
+ * true when at least one secret could not be read from the OS
+ * keychain (locked, prompt denied): its "is one stored" flag then
+ * says nothing, and calls to its server go out without it
+ */
+secretsUnreadable: boolean, 
+/**
  * Download endpoint override (mirror); empty = env/default
  */
 hfEndpoint: string, extLlmBaseUrl: string, extLlmApiKeySet: boolean, extLlmApiKeyHint: string | null, extLlmModel: string, extSttBaseUrl: string, extSttApiKeySet: boolean, extSttApiKeyHint: string | null, extSttModel: string, };
