@@ -3,6 +3,9 @@ import { listenEvent } from "@src/tauri/events";
 import ErrorBoundary from "@components/global/ErrorBoundary";
 import { SnackbarProvider, useSnackbar } from "@ds/Snackbar";
 
+export const QUICK_CAPTURE_BLOCKED_MESSAGE =
+	"Finish or stop the current recording or AI response first.";
+
 export type SludgemanState = "idle" | "jump" | "wave";
 
 interface AppContextValue {
@@ -34,15 +37,28 @@ function AppWrapperInner({ children }: { children: ReactNode }) {
 
 	// The quick-capture shortcut refused to navigate because a recording
 	// or generation is in progress: the window came up, so explain why
-	// no new chat opened.
+	// no new chat opened. (The event carries no reason, so the copy
+	// names both.)
 	useEffect(() => {
+		// the registration is asynchronous: when the cleanup runs first,
+		// the listener is removed as soon as it exists (the client router
+		// keeps the document, and with it a leaked listener, alive)
+		let disposed = false;
 		let unlisten: (() => void) | undefined;
-		void listenEvent("quickCaptureBlocked", () => {
-			openSnackbar(false, "Finish or stop the current recording first.");
-		}).then((fn) => {
-			unlisten = fn;
-		});
-		return () => unlisten?.();
+		listenEvent("quickCaptureBlocked", () => {
+			openSnackbar(false, QUICK_CAPTURE_BLOCKED_MESSAGE);
+		})
+			.then((fn) => {
+				if (disposed) fn();
+				else unlisten = fn;
+			})
+			.catch((err: unknown) =>
+				console.error("could not listen for blocked quick capture", err)
+			);
+		return () => {
+			disposed = true;
+			unlisten?.();
+		};
 	}, [openSnackbar]);
 
 	const sharedState: AppContextValue = {
