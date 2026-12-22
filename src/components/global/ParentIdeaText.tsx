@@ -1,4 +1,4 @@
-import ReactMarkdown from "react-markdown";
+import SafeMarkdown from "@components/idea/SafeMarkdown";
 
 export default function ParentIdeaText({ content }: { content?: string | null }) {
 	return (
@@ -8,7 +8,7 @@ export default function ParentIdeaText({ content }: { content?: string | null })
 				"prose-p:leading-normal md:prose-p:leading-loose"
 			}
 		>
-			<ReactMarkdown>{content}</ReactMarkdown>
+			<SafeMarkdown>{content}</SafeMarkdown>
 		</div>
 	);
 }

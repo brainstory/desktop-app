@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
+import { mockInvoke } from "@src/test/mock-tauri";
 
 import GeneratingResult from "./GeneratingResult";
 
@@ -20,5 +22,15 @@ describe("GeneratingResult", () => {
 
 		rerender(<GeneratingResult summary={"# Title\n\nfirst"} isComplete />);
 		expect(screen.getByRole("heading", { name: "Title" })).toBeInTheDocument();
+	});
+
+	it("never lets a link in the summary navigate the app window", () => {
+		mockInvoke({ "plugin:opener|open_url": () => null });
+		render(<GeneratingResult summary="See [this](https://example.com/a)." isComplete />);
+		// fireEvent returns false when the default action was cancelled
+		expect(fireEvent.click(screen.getByRole("link", { name: "this" }))).toBe(false);
+		expect(vi.mocked(invoke)).toHaveBeenCalledWith("plugin:opener|open_url", {
+			url: "https://example.com/a"
+		});
 	});
 });

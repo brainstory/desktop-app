@@ -1,4 +1,4 @@
-import ReactMarkdown from "react-markdown";
+import SafeMarkdown from "@components/idea/SafeMarkdown";
 
 /**
  * Markdown view for the streaming summary. Re-parsing the full markdown
@@ -22,10 +22,10 @@ export default function GeneratingResult({
 				{isComplete ? (
 					<div className="prose prose-stone max-w-none">
 						{/* We *need* to keep the "prose" class to process the markdown properly */}
-						<ReactMarkdown>{summary}</ReactMarkdown>
+						<SafeMarkdown>{summary}</SafeMarkdown>
 					</div>
 				) : (
-					<p className="text-stone-700 whitespace-pre-wrap font-mono text-sm">
+					<p dir="auto" className="text-stone-700 whitespace-pre-wrap font-mono text-sm">
 						{summary}
 					</p>
 				)}
