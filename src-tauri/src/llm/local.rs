@@ -22,8 +22,10 @@
 //! only the `Receiver`, and the last [`LocalLlm`] dropping (vacate /
 //! swap_engine) closes it - the thread then finishes any in-flight
 //! request (whose caller still holds an `Arc`, keeping the engine alive
-//! and the sender open) and exits. Nothing joins the thread, so vacate
-//! can never hang on it.
+//! and the sender open) and exits. That last drop waits for the thread
+//! (bounded, see [`Worker`]): the thread holds the model and the context,
+//! so only then is the memory free for the next model and the file
+//! unmapped for a delete.
 
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -280,6 +282,48 @@ impl WorkerFailure {
 	}
 }
 
+/// How long dropping an engine waits for its inference thread to end.
+/// An idle thread ends at once; the bound covers one stuck in a decode
+/// that a stalled or cancelled call no longer waits for.
+const WORKER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A worker thread and the channel that keeps it alive. Dropping it
+/// closes the channel, which ends the thread after the request it is on,
+/// and waits for that - for `exit_wait` at most, so a hung thread cannot
+/// hang whoever drops the engine.
+struct Worker<T> {
+	/// None only while dropping
+	requests: Option<mpsc::Sender<T>>,
+	thread: std::thread::JoinHandle<()>,
+	exit_wait: std::time::Duration,
+}
+
+impl<T> Worker<T> {
+	fn send(&self, request: T) -> Result<(), String> {
+		self.requests
+			.as_ref()
+			.and_then(|requests| requests.send(request).ok())
+			.ok_or_else(|| "the inference worker is not running".to_string())
+	}
+}
+
+impl<T> Drop for Worker<T> {
+	fn drop(&mut self) {
+		drop(self.requests.take());
+		let deadline = std::time::Instant::now() + self.exit_wait;
+		while !self.thread.is_finished() {
+			if std::time::Instant::now() >= deadline {
+				log::warn!(
+					"the inference thread is still busy after {:?}; its memory is freed when it ends",
+					self.exit_wait
+				);
+				return;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(5));
+		}
+	}
+}
+
 pub struct LocalLlm {
 	/// The model, shared with the worker thread for prompt assembly on
 	/// the calling thread (tokenize / chat template).
@@ -299,10 +343,12 @@ pub struct LocalLlm {
 	built_ctx: u32,
 	/// Requests for the inference worker. `send` takes `&self` and is
 	/// internally synchronized, so concurrent `generate()` calls queue
-	/// through the channel without a mutex; the worker's `Receiver`
-	/// closes when the last `LocalLlm` drops, which is the thread's
-	/// shutdown signal (see the module doc).
-	tx: mpsc::Sender<GenRequest>,
+	/// through the channel without a mutex; the channel closes when the
+	/// last `LocalLlm` drops, which is the thread's shutdown signal (see
+	/// the module doc). Declared after `model`: this struct's own
+	/// reference to it must be gone when the drop here has waited for
+	/// the thread's.
+	worker: Worker<GenRequest>,
 }
 
 impl LocalLlm {
@@ -377,7 +423,7 @@ impl LocalLlm {
 		// LlamaModel - see the module doc).
 		let (tx, rx) = mpsc::channel();
 		let (ready_tx, ready_rx) = mpsc::channel();
-		std::thread::Builder::new()
+		let thread = std::thread::Builder::new()
 			.name("llm-inference".to_string())
 			.spawn({
 				let model = Arc::clone(&model);
@@ -385,6 +431,13 @@ impl LocalLlm {
 				move || inference_worker(&model, &backend, built_ctx, rx, &ready_tx)
 			})
 			.map_err(|e| format!("failed to spawn the inference thread: {e}"))?;
+		// from here on every way out waits for the thread, so a load that
+		// fails below has freed its model before the caller rolls back
+		let worker = Worker {
+			requests: Some(tx),
+			thread,
+			exit_wait: WORKER_EXIT_WAIT,
+		};
 		// The context (KV cache and compute buffers for the whole window)
 		// is allocated by the worker before it serves anything. Wait for
 		// it: a window this machine cannot hold must fail the load - where
@@ -407,7 +460,7 @@ impl LocalLlm {
 			architecture,
 			trained_ctx,
 			built_ctx,
-			tx,
+			worker,
 		})
 	}
 
@@ -750,16 +803,14 @@ impl LocalLlm {
 		// cross threads, so pump_reply bridges the two while waiting.
 		let abort = Arc::new(AtomicBool::new(false));
 		let (reply_tx, reply_rx) = mpsc::channel();
-		self.tx
-			.send(GenRequest {
-				tokens,
-				max_new,
-				summarize,
-				temperature_override,
-				abort: Arc::clone(&abort),
-				reply: reply_tx,
-			})
-			.map_err(|_| "the inference worker is not running".to_string())?;
+		self.worker.send(GenRequest {
+			tokens,
+			max_new,
+			summarize,
+			temperature_override,
+			abort: Arc::clone(&abort),
+			reply: reply_tx,
+		})?;
 		let done = pump_reply(
 			reply_rx,
 			cancel,
@@ -1360,6 +1411,45 @@ mod pump_tests {
 			std::thread::sleep(Duration::from_millis(2));
 		}
 		flag.load(Ordering::Relaxed)
+	}
+
+	/// Deleting or switching a model frees its memory and its file
+	/// mapping only once the inference thread let go of them.
+	#[test]
+	fn dropping_the_engine_waits_until_its_thread_released_the_model() {
+		let model = Arc::new(());
+		let held = Arc::clone(&model);
+		let (requests, rx) = mpsc::channel::<()>();
+		let worker = super::Worker {
+			requests: Some(requests),
+			thread: std::thread::spawn(move || {
+				for () in rx {}
+				// freeing a context takes a moment
+				std::thread::sleep(Duration::from_millis(100));
+				drop(held);
+			}),
+			exit_wait: Duration::from_secs(30),
+		};
+		worker.send(()).expect("running");
+		drop(worker);
+		assert_eq!(Arc::strong_count(&model), 1, "the thread's hold is gone");
+	}
+
+	#[test]
+	fn a_hung_inference_thread_does_not_hang_the_drop() {
+		let (release, hang) = mpsc::channel::<()>();
+		let (requests, _rx) = mpsc::channel::<()>();
+		let worker = super::Worker {
+			requests: Some(requests),
+			thread: std::thread::spawn(move || {
+				let _ = hang.recv();
+			}),
+			exit_wait: Duration::from_millis(50),
+		};
+		let started = Instant::now();
+		drop(worker);
+		assert!(started.elapsed() < Duration::from_secs(10));
+		drop(release);
 	}
 
 	#[test]
