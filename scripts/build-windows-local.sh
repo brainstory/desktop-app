@@ -21,12 +21,20 @@ LLVM="$(brew --prefix llvm)"
 LLD="$(brew --prefix lld)"
 export PATH="$HOME/.cargo/bin:$LLVM/bin:$LLD/bin:$PATH"
 
-# cargo-xwin replaces RUSTFLAGS, which overrides .cargo/config.toml
-# rustflags - so the Windows-target flags are passed here instead. Keep in
-# sync with src-tauri/.cargo/config.toml [target.x86_64-pc-windows-msvc].
-# (No path may be embedded here: cargo splits RUSTFLAGS on spaces with no
-# quoting, so a checkout under a directory with a space would break it.)
-export RUSTFLAGS="-C link-arg=/FORCE:MULTIPLE"
+# No RUSTFLAGS here: a second ggml in the program must fail the link (see
+# src-tauri/.cargo/config.toml), so there is no /FORCE:MULTIPLE to pass.
+
+# The installer normally carries Microsoft's C++ runtime DLLs
+# (bundle.windows.bundleVCRuntime), which the bundler copies out of a Visual
+# Studio install. A Mac has none, and the bundler then fails after the whole
+# build. Point VCTOOLS_REDIST_DIR at a copy of VC/Redist/MSVC to include
+# them; without it this local installer needs the VC++ Redistributable on
+# the PC it is tried on.
+CONFIG=()
+if [ -z "${VCTOOLS_REDIST_DIR:-}" ]; then
+  echo "VCTOOLS_REDIST_DIR is not set: the installer will not include the VC++ runtime" >&2
+  CONFIG=(--config '{"bundle":{"windows":{"bundleVCRuntime":false}}}')
+fi
 
 # --no-sign: a local iteration build needs no updater signature, and without
 # it the bundler fails after the whole build demanding
@@ -38,4 +46,5 @@ export RUSTFLAGS="-C link-arg=/FORCE:MULTIPLE"
 #   TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/brainstory.key)" \
 #   TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" \
 #     node_modules/.bin/tauri signer sign <installer.exe>
-pnpm tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis --no-sign
+pnpm tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis --no-sign \
+  ${CONFIG[@]+"${CONFIG[@]}"}

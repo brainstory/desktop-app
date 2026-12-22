@@ -256,7 +256,7 @@ jobs:
           if [ -z "$latest" ]; then
             echo "::warning::could not read the latest llama-cpp-2 version from crates.io"
           elif [ "$latest" != "$pinned" ]; then
-            echo "::warning::llama-cpp-2 is pinned to $pinned but $latest is published - bump src-tauri/Cargo.toml (both llama-cpp pins) and src-tauri/vendor/whisper-rs-sys/Cargo.toml together"
+            echo "::warning::llama-cpp-2 is pinned to $pinned but $latest is published - bump src-tauri/Cargo.toml (every llama-cpp pin) and src-tauri/vendor/whisper-rs-sys/Cargo.toml together"
           else
             echo "llama-cpp-2 $pinned is the latest release"
           fi

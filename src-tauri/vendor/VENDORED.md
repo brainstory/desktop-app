@@ -83,7 +83,8 @@ still apply.
 
 ## Updating
 
-- llama-cpp-2 / llama-cpp-sys-2: bump the app's pins and the version in
+- llama-cpp-2 / llama-cpp-sys-2: bump the app's pins (`llama-cpp-2` is
+  declared twice: Windows builds it without OpenMP) and the version in
   `whisper-rs-sys/Cargo.toml` together, then pick the whisper.cpp commit whose
   `ggml/CMakeLists.txt` has the same `GGML_VERSION_*` as llama.cpp's.
 - Run the env-gated engine tests against real models (README, "Manual model

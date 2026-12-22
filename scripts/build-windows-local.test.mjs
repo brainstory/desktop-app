@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 
 const script = resolve(dirname(fileURLToPath(import.meta.url)), "build-windows-local.sh");
 
-function run(t, { pnpmExit = 0, cwd } = {}) {
+function run(t, { pnpmExit = 0, cwd, redistDir } = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "build-windows-local-test-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const bin = join(dir, "bin");
@@ -43,6 +43,9 @@ exit "$PNPM_EXIT"
 	};
 	const env = { ...process.env };
 	for (const name of Object.keys(env)) if (name.startsWith("TAURI_SIGNING")) delete env[name];
+	delete env.RUSTFLAGS;
+	delete env.VCTOOLS_REDIST_DIR;
+	if (redistDir) env.VCTOOLS_REDIST_DIR = redistDir;
 	const result = spawnSync("bash", [script], {
 		cwd: cwd ?? dir,
 		encoding: "utf8",
@@ -82,8 +85,16 @@ test("builds once, unsigned, for the Windows target", (t) => {
 		"x86_64-pc-windows-msvc",
 		"--bundles",
 		"nsis",
-		"--no-sign"
+		"--no-sign",
+		"--config",
+		'{"bundle":{"windows":{"bundleVCRuntime":false}}}'
 	]);
+});
+
+test("the VC++ runtime is bundled when the maintainer has a copy of it", (t) => {
+	const { result, args } = run(t, { redistDir: "/opt/msvc redist" });
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(args.at(-1), "--no-sign", "the committed bundleVCRuntime setting applies");
 });
 
 test("a failing build fails the script instead of being called expected", (t) => {
@@ -101,9 +112,15 @@ test("the build never sees the release signing key, even when it is on disk", (t
 	assert.doesNotMatch(env, /RELEASE-KEY-MATERIAL/);
 });
 
-test("RUSTFLAGS carries no path, so a checkout directory with a space cannot split it", (t) => {
+test("duplicate symbols are not tolerated: a second ggml must fail the link", (t) => {
 	const { result, env } = run(t);
 	assert.equal(result.status, 0, result.stderr);
-	const rustflags = /^RUSTFLAGS=(.*)$/m.exec(env)?.[1];
-	assert.equal(rustflags, "-C link-arg=/FORCE:MULTIPLE");
+	assert.doesNotMatch(env, /FORCE:MULTIPLE/i);
+	for (const config of ["../.cargo/config.toml", "../src-tauri/.cargo/config.toml"]) {
+		const flags = readFileSync(resolve(dirname(script), config), "utf8")
+			.split("\n")
+			.filter((line) => !line.trim().startsWith("#"))
+			.join("\n");
+		assert.doesNotMatch(flags, /FORCE:MULTIPLE|allow-multiple-definition/i, config);
+	}
 });

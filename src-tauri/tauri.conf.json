@@ -40,6 +40,9 @@
     "createUpdaterArtifacts": true,
     "macOS": {
       "minimumSystemVersion": "12.0"
+    },
+    "windows": {
+      "bundleVCRuntime": true
     }
   },
   "plugins": {

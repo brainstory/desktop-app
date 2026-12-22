@@ -59,7 +59,8 @@ tokio = { version = "1", features = ["rt", "fs", "io-util", "sync", "time", "mac
 # Pinned exactly on purpose: the crates vendor their own llama.cpp /
 # whisper.cpp / ggml C++, and the binary's force_exit() workaround depends
 # on that C++'s teardown behavior. Let a deliberate upgrade change it.
-llama-cpp-2 = "=0.1.158"
+# llama-cpp-2 itself is declared per target further down (Windows builds it
+# without OpenMP); keep all three entries on the same version.
 # The C++ actually lives in the -sys crate, which llama-cpp-2 only asks
 # for as ^0.1.x - pin it too, or a lockfile-only update can swap the
 # vendored llama.cpp/ggml underneath the pin above. Keep it equal to
@@ -109,6 +110,19 @@ speech = "=0.9.3"
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 whisper-rs = "=0.16.0"
 whisper-rs-sys = "=0.15.0"
+
+# llama-cpp-2's default features, minus `openmp` on Windows. With OpenMP the
+# MSVC build imports VCOMP140.DLL, which is not part of Windows and is not
+# among the runtime DLLs the installer ships (bundle.windows.bundleVCRuntime
+# copies the Microsoft.VC*.CRT set only: msvcp140*, vcruntime140*), so the
+# app could not start on a PC without the Visual C++ Redistributable. ggml
+# falls back to its own thread pool, the same one macOS builds use (Apple
+# clang has no OpenMP).
+[target.'cfg(windows)'.dependencies]
+llama-cpp-2 = { version = "=0.1.158", default-features = false, features = ["common"] }
+
+[target.'cfg(not(windows))'.dependencies]
+llama-cpp-2 = "=0.1.158"
 
 [profile.release]
 opt-level = 3

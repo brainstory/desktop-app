@@ -171,6 +171,13 @@ jobs:
         shell: bash
         run: bash scripts/tauri-build.sh --bundles nsis --no-sign
 
+      # The runner has Visual Studio, so a runtime DLL missing from the
+      # installer (0.11.1: MSVCP140, VCOMP140) never shows here by itself.
+      - name: Check the installer carries the VC++ runtime (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: node scripts/check-windows-runtime.mjs src-tauri/target/release/brainstory.exe src-tauri/target/release/bundle/nsis/*-setup.exe
+
       - name: Build (Linux)
         if: runner.os == 'Linux'
         shell: bash
