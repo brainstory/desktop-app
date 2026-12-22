@@ -34,6 +34,10 @@ describe("AboutCard", () => {
 			</SnackbarProvider>
 		);
 		expect(await screen.findByText(/Brainstory 1\.2\.3/)).toBeInTheDocument();
+		expect(screen.getByRole("link", { name: "Third-party licenses" })).toHaveAttribute(
+			"href",
+			"/licenses"
+		);
 	});
 
 	it("collects diagnostics into the clipboard", async () => {

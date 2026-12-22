@@ -65,6 +65,9 @@ export function AboutCard() {
 					<Button variant="bordered" onClick={handleCopyDiagnostics}>
 						Copy diagnostics
 					</Button>
+					<Button variant="bordered" href="/licenses">
+						Third-party licenses
+					</Button>
 				</div>
 			</div>
 		</Card>

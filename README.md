@@ -307,6 +307,12 @@ The installer it produces carries no updater signature (the script builds with
 The binary is cross-compiled but never executed locally; runtime verification
 happens via the nightly/release Windows CI builds.
 
+Nightly builds (workflow artifacts of `nightly.yml`) are a separate app, "Brainstory
+Nightly", with the identifier `ai.brainstory.desktop.nightly`: they install next to the
+stable app and keep their own library, settings, keyring entries and logs, so a newer
+database schema never locks the stable app out of its data. They do not check for
+updates.
+
 ## Releasing
 
 1. From the repository root (cargo must be on `PATH`), bump every version that must
@@ -314,12 +320,6 @@ happens via the nightly/release Windows CI builds.
    the root `package.json` (`e2e/package.json` carries no version):
 
    ```sh
-Nightly builds (workflow artifacts of `nightly.yml`) are a separate app, "Brainstory
-Nightly", with the identifier `ai.brainstory.desktop.nightly`: they install next to the
-stable app and keep their own library, settings, keyring entries and logs, so a newer
-database schema never locks the stable app out of its data. They do not check for
-updates.
-
    node scripts/bump-version.mjs 0.3.0   # semver; a pre-release like 0.3.0-rc.1 works too
    ```
 
@@ -350,5 +350,8 @@ Rust backend, and the prompts under `prompts/`.
 The bundled Silero VAD model (`src-tauri/resources/vad/ggml-silero-v6.2.0.bin`,
 the ggml conversion from [ggml-org/whisper-vad](https://huggingface.co/ggml-org/whisper-vad)
 of [snakers4/silero-vad](https://github.com/snakers4/silero-vad)) is MIT-licensed.
-Downloadable models keep their own licenses (e.g. Parakeet TDT v3 is CC-BY-4.0,
+The licenses of every bundled dependency (Rust crates, llama.cpp, whisper.cpp,
+ONNX Runtime, npm packages) are collected by `scripts/third-party-notices.mjs` when
+a package is built; the app shows them under Settings → Diagnostics → Third-party
+licenses. Downloadable models keep their own licenses (e.g. Parakeet TDT v3 is CC-BY-4.0,
 Qwen3.5 is Apache-2.0).
