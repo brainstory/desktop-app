@@ -111,3 +111,17 @@ test("CI runs both native engines for engine changes and release tags, and canno
 		);
 	}
 });
+
+test("a failed nightly e2e run uploads the data dir the e2e config keeps", () => {
+	const nightly = workflows.find((w) => w.name === "nightly.yml").text;
+	const wdio = readFileSync(join(workflowDir, "../../e2e/wdio.conf.mjs"), "utf8");
+	const prefix = wdio.match(/mkdtempSync\(join\(tmpdir\(\), "([^"]+)"\)\)/)?.[1];
+	assert.ok(prefix, "the e2e config creates its data dir under the system temp dir");
+	const start = nightly.indexOf("- name: Upload e2e evidence");
+	assert.ok(start > nightly.indexOf("- name: Run e2e smoke test"));
+	const step = nightly.slice(start, nightly.indexOf("- name:", start + 1));
+	assert.match(step, /failure\(\)/);
+	for (const path of [`/tmp/${prefix}*`, "e2e/screenshots/*.png", "astro-dev.log"]) {
+		assert.ok(step.includes(`            ${path}\n`), `${path} is uploaded`);
+	}
+});
