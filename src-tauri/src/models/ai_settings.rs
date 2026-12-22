@@ -170,10 +170,14 @@ impl AiSettings {
 			if value.is_empty() {
 				return (false, None);
 			}
-			let tail: String = value
-				.chars()
-				.skip(value.chars().count().saturating_sub(4))
-				.collect();
+			// The tail identifies which key is stored; on a short secret
+			// it would be most (or all) of the value, so those get the
+			// bullets alone.
+			let count = value.chars().count();
+			if count < MIN_HINTED_SECRET_CHARS {
+				return (true, Some("••••".to_string()));
+			}
+			let tail: String = value.chars().skip(count - 4).collect();
 			(true, Some(format!("••••{tail}")))
 		};
 		let (hf_token_set, hf_token_hint) = masked(&self.hf_token);
@@ -225,6 +229,18 @@ pub struct AiSettings {
 	/// plaintext DB fallback - computed once at load, so the settings
 	/// read does not probe the OS keychain three extra times
 	pub secrets_plaintext: [bool; 3],
+	/// which of the three secrets (same order) could NOT be read at load:
+	/// the keychain refused or failed, as opposed to holding nothing.
+	/// Such a secret is cached as "" but may well exist: an explicit
+	/// clear must still reach the store, and re-pointing its endpoint
+	/// must still be confirmed.
+	pub secrets_unreadable: [bool; 3],
+	/// which unreadable secrets (same order) the pending update names
+	/// explicitly: set by [`Self::apply_updates`], consumed by
+	/// [`Self::save`], which must write those even when the value equals
+	/// the (empty) cached one. Never set for a secret the update did not
+	/// touch, so an unrelated save cannot clear a key it could not read.
+	pub secrets_force_write: [bool; 3],
 	pub stt_model: String,
 	/// Local or external transcription (see [`Self::uses_external_stt`]).
 	pub stt_mode: SttMode,
@@ -291,6 +307,16 @@ pub fn hardened_redirect_policy() -> reqwest::redirect::Policy {
 /// scheme (file:, ftp:, ...) the HTTP clients never intended.
 pub fn validate_endpoint_url(url: &str) -> Result<(), String> {
 	let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL '{url}': {e}"))?;
+	// The URL is an ordinary setting: stored in the database, shown in
+	// the settings page and repeated in messages. A credential embedded
+	// in it would bypass the keychain, so it is refused - without
+	// echoing the URL (and its password) back.
+	if !parsed.username().is_empty() || parsed.password().is_some() {
+		return Err(
+			"the URL must not contain a username or password; put the credential in the API key field"
+				.into(),
+		);
+	}
 	match parsed.scheme() {
 		"https" => Ok(()),
 		"http" => {
@@ -328,13 +354,22 @@ pub fn same_endpoint_host(a: &str, b: &str) -> bool {
 	}
 }
 
-/// Describe the secret-bearing endpoint change in `ai` relative to
+/// Describe every secret-bearing endpoint change in `ai` relative to
 /// `current`, if there is one: the save path makes the person confirm
-/// before a stored API key starts traveling to a different server. Pure,
-/// so the rule is testable without a dialog.
+/// before a stored API key starts traveling to a different server. All
+/// of them are named - one save can repoint several endpoints, and a
+/// change left out of the dialog would be saved unconfirmed. A secret
+/// the keychain could not be read for counts as stored: it may well
+/// exist and come back on the next launch. Pure, so the rule is
+/// testable without a dialog.
 pub fn secret_host_change(current: &AiSettings, ai: &serde_json::Value) -> Option<String> {
-	let change = |field: &str, label: &str, old: &str, secret: &str| -> Option<String> {
-		if secret.is_empty() {
+	let change = |field: &str,
+	              label: &str,
+	              old: &str,
+	              secret: crate::secrets::Secret,
+	              value: &str|
+	 -> Option<String> {
+		if value.is_empty() && !current.secret_unreadable(secret) {
 			return None;
 		}
 		let new = ai.get(field)?.as_str()?.trim();
@@ -343,28 +378,37 @@ pub fn secret_host_change(current: &AiSettings, ai: &serde_json::Value) -> Optio
 		}
 		Some(format!("{label} at {new}"))
 	};
-	change(
-		"extLlmBaseUrl",
-		"the language-model server",
-		&current.ext_llm_base_url,
-		&current.ext_llm_api_key,
-	)
-	.or_else(|| {
+	let changes: Vec<String> = [
+		change(
+			"extLlmBaseUrl",
+			"the language-model server",
+			&current.ext_llm_base_url,
+			crate::secrets::Secret::ExtLlmApiKey,
+			&current.ext_llm_api_key,
+		),
 		change(
 			"extSttBaseUrl",
 			"the transcription server",
 			&current.ext_stt_base_url,
+			crate::secrets::Secret::ExtSttApiKey,
 			&current.ext_stt_api_key,
-		)
-	})
-	.or_else(|| {
+		),
 		change(
 			"hfEndpoint",
 			"the model download mirror",
 			&current.hf_endpoint,
+			crate::secrets::Secret::HfToken,
 			&current.hf_token,
-		)
-	})
+		),
+	]
+	.into_iter()
+	.flatten()
+	.collect();
+	match changes.as_slice() {
+		[] => None,
+		[one] => Some(one.clone()),
+		[head @ .., last] => Some(format!("{} and {last}", head.join(", "))),
+	}
 }
 
 /// Engine default for the first launch after this setting was introduced:
@@ -391,6 +435,10 @@ pub fn default_stt_engine(db: &Db) -> SpeechEngine {
 fn valid_llm_ctx(v: u32) -> bool {
 	v == 0 || (v.is_multiple_of(1024) && (8192..=131072).contains(&v))
 }
+
+/// Shortest secret whose last four characters are shown as the masked
+/// hint: below this the tail would reveal a third or more of the value.
+const MIN_HINTED_SECRET_CHARS: usize = 12;
 
 /// Upper bound on an incoming secret string (HuggingFace token, external
 /// API keys): real credentials are orders of magnitude smaller.
@@ -486,7 +534,46 @@ impl AiSettings {
 			// this cached array instead of re-probing three more times
 			secrets_plaintext: Self::SECRETS
 				.map(|secret| crate::secrets::served_from_plaintext_fallback(secret, db)),
+			// `secrets::load` reports an unreadable keychain the same as
+			// an absent secret (it logs and falls back to the DB row), so
+			// nothing can be flagged here until it tells the two apart.
+			secrets_unreadable: [false; 3],
+			secrets_force_write: [false; 3],
 		}
+	}
+
+	/// The index of `secret` in [`Self::SECRETS`] (and the flag arrays).
+	fn secret_index(secret: crate::secrets::Secret) -> usize {
+		Self::SECRETS
+			.iter()
+			.position(|s| *s == secret)
+			.unwrap_or_default()
+	}
+
+	/// True when `secret` could not be read at load (see
+	/// [`Self::secrets_unreadable`]).
+	pub fn secret_unreadable(&self, secret: crate::secrets::Secret) -> bool {
+		self.secrets_unreadable[Self::secret_index(secret)]
+	}
+
+	/// After a successful [`Self::save`] over `previous`: every secret
+	/// that save wrote is now known (no longer unreadable), and the
+	/// one-shot write requests are spent.
+	pub fn settle_secret_flags(&mut self, previous: &AiSettings) {
+		let values = |s: &AiSettings| {
+			[
+				s.hf_token.clone(),
+				s.ext_llm_api_key.clone(),
+				s.ext_stt_api_key.clone(),
+			]
+		};
+		let (now, before) = (values(self), values(previous));
+		for i in 0..Self::SECRETS.len() {
+			if self.secrets_force_write[i] || now[i] != before[i] {
+				self.secrets_unreadable[i] = false;
+			}
+		}
+		self.secrets_force_write = [false; 3];
 	}
 
 	/// The engine that handles local transcription for the current
@@ -525,8 +612,19 @@ impl AiSettings {
 
 	/// Validate and apply a partial update from the settings form
 	/// (absent/null fields keep their value). Err rejects the whole
-	/// update; nothing is applied on failure.
+	/// update; nothing is applied on failure (the patch is built on a
+	/// working copy and committed to `self` only once every field
+	/// validated).
 	pub fn apply_updates(&mut self, ai: &serde_json::Value) -> Result<(), String> {
+		let mut patched = self.clone();
+		patched.apply_updates_in_place(ai)?;
+		*self = patched;
+		Ok(())
+	}
+
+	/// [`Self::apply_updates`] without the atomicity: fields are assigned
+	/// as they validate, so an Err leaves earlier ones applied.
+	fn apply_updates_in_place(&mut self, ai: &serde_json::Value) -> Result<(), String> {
 		let get_str = |key: &str| ai[key].as_str().map(|s| s.to_string());
 		// Real tokens and API keys are far smaller than this, so an
 		// oversized one is a bug or a compromised webview - reject it
@@ -627,7 +725,13 @@ impl AiSettings {
 				validate_endpoint_url(v).map_err(|e| format!("invalid {field}: {e}"))
 			}
 		};
+		// Stored the way the request code joins a path onto them: no
+		// surrounding whitespace (Url::parse ignores it, so validation
+		// alone would let a pasted trailing space end up mid-URL) and no
+		// trailing slash.
+		let clean_url = |v: &str| v.trim().trim_end_matches('/').to_string();
 		if let Some(v) = get_str("extLlmBaseUrl") {
+			let v = clean_url(&v);
 			base_url("extLlmBaseUrl", &v)?;
 			self.ext_llm_base_url = v;
 		}
@@ -635,6 +739,7 @@ impl AiSettings {
 			self.ext_llm_model = v;
 		}
 		if let Some(v) = get_str("extSttBaseUrl") {
+			let v = clean_url(&v);
 			base_url("extSttBaseUrl", &v)?;
 			self.ext_stt_base_url = v;
 		}
@@ -644,17 +749,28 @@ impl AiSettings {
 		// Secrets: the real value never comes back to the webview, so an
 		// absent/null field keeps the stored value and an explicit "" clears it.
 		if let Some(v) = get_str("hfEndpoint") {
+			let v = clean_url(&v);
 			base_url("hfEndpoint", &v)?;
-			self.hf_endpoint = v.trim().trim_end_matches('/').to_string();
+			self.hf_endpoint = v;
 		}
+		// A secret the keychain could not be read for is cached as "",
+		// so an explicit clear (or re-entering it) would look unchanged:
+		// naming it in the update is what requests the write.
+		let named = |this: &mut Self, which: crate::secrets::Secret| {
+			let i = Self::secret_index(which);
+			this.secrets_force_write[i] = this.secrets_unreadable[i];
+		};
 		if let Some(v) = get_str("hfToken") {
 			self.hf_token = secret("hfToken", v)?;
+			named(self, crate::secrets::Secret::HfToken);
 		}
 		if let Some(v) = get_str("extLlmApiKey") {
 			self.ext_llm_api_key = secret("extLlmApiKey", v)?;
+			named(self, crate::secrets::Secret::ExtLlmApiKey);
 		}
 		if let Some(v) = get_str("extSttApiKey") {
 			self.ext_stt_api_key = secret("extSttApiKey", v)?;
+			named(self, crate::secrets::Secret::ExtSttApiKey);
 		}
 		Ok(())
 	}
@@ -713,7 +829,11 @@ impl AiSettings {
 		                   value: &str,
 		                   stored: &str|
 		 -> Result<(), SaveFailure> {
-			if value == stored {
+			// A secret that could not be read is cached as "" although
+			// the store may hold a value: when the update named it,
+			// "unchanged" proves nothing, so the write (in practice: the
+			// clear) runs anyway.
+			if value == stored && !self.secrets_force_write[Self::secret_index(secret)] {
 				return Ok(());
 			}
 			let clearing = value.is_empty();
@@ -1349,5 +1469,156 @@ mod tests {
 				"{field} with no stored secret needs no confirmation"
 			);
 		}
+	}
+	#[test]
+	fn a_rejected_multi_field_update_applies_none_of_its_fields() {
+		let (db, _dir) = temp_db("apply-atomic");
+		let mut s = AiSettings::load(&db);
+		let before_model = s.llm_model.clone();
+		// valid fields first, an invalid one later in validation order
+		s.apply_updates(&serde_json::json!({
+			"llmMode": "external",
+			"llmModel": "gemma-4-E4B",
+			"llmCtxTokens": 32768,
+			"sttModel": "bogus",
+		}))
+		.expect_err("the unknown sttModel rejects the whole update");
+		assert_eq!(s.llm_mode, super::LlmMode::Local);
+		assert_eq!(s.llm_model, before_model);
+		assert_eq!(s.llm_ctx_tokens, 0);
+	}
+
+	#[test]
+	fn base_urls_are_stored_without_whitespace_or_trailing_slashes() {
+		let (db, _dir) = temp_db("url-trim");
+		let mut s = AiSettings::load(&db);
+		s.apply_updates(&serde_json::json!({
+			"extLlmBaseUrl": "  https://api.example.com/v1 ",
+			"extSttBaseUrl": "https://stt.example.com/v1/\n",
+			"hfEndpoint": " https://hf-mirror.com/ ",
+		}))
+		.expect("pasted URLs are accepted");
+		assert_eq!(s.ext_llm_base_url, "https://api.example.com/v1");
+		assert_eq!(s.ext_stt_base_url, "https://stt.example.com/v1");
+		assert_eq!(s.hf_endpoint, "https://hf-mirror.com");
+		// whitespace alone is an empty (unused) endpoint
+		s.apply_updates(&serde_json::json!({ "extLlmBaseUrl": "   " }))
+			.expect("blank clears");
+		assert_eq!(s.ext_llm_base_url, "");
+	}
+
+	#[test]
+	fn endpoint_urls_with_embedded_credentials_are_rejected() {
+		for bad in [
+			"https://me:secret@llm.example.com",
+			"https://me@llm.example.com/v1",
+			"http://user:pw@localhost:8080",
+		] {
+			let err = super::validate_endpoint_url(bad).expect_err(bad);
+			assert!(err.contains("API key field"), "{err}");
+			assert!(!err.contains("secret") && !err.contains("pw@"), "{err}");
+		}
+		let (db, _dir) = temp_db("url-credentials");
+		let mut s = AiSettings::load(&db);
+		s.apply_updates(
+			&serde_json::json!({ "extLlmBaseUrl": "https://me:secret@llm.example.com" }),
+		)
+		.expect_err("credentials in the URL are refused");
+		assert_eq!(s.ext_llm_base_url, "");
+	}
+
+	#[test]
+	fn the_secret_hint_never_reveals_a_short_secret() {
+		let (db, _dir) = temp_db("hint");
+		let mut s = AiSettings::load(&db);
+		s.ext_llm_api_key = "abcd".into();
+		s.ext_stt_api_key = "0123456789a".into(); // 11 chars: still short
+		s.hf_token = "hf_0123456789wxyz".into();
+		let response = s.ipc_response();
+		assert!(response.ext_llm_api_key_set && response.ext_stt_api_key_set);
+		assert_eq!(response.ext_llm_api_key_hint.as_deref(), Some("••••"));
+		assert_eq!(response.ext_stt_api_key_hint.as_deref(), Some("••••"));
+		assert_eq!(response.hf_token_hint.as_deref(), Some("••••wxyz"));
+	}
+
+	#[test]
+	fn secret_host_change_names_every_changed_endpoint() {
+		let (db, _dir) = temp_db("rehost-all");
+		let mut current = AiSettings::load(&db);
+		current.ext_llm_base_url = "https://old.example/v1".into();
+		current.ext_llm_api_key = "sk-llm".into();
+		current.ext_stt_base_url = "https://old.example/v1".into();
+		current.ext_stt_api_key = "sk-stt".into();
+		current.hf_token = "hf_123".into();
+
+		let two = super::secret_host_change(
+			&current,
+			&serde_json::json!({
+				"extLlmBaseUrl": "https://plausible.example/v1",
+				"extSttBaseUrl": "https://evil.example/stt",
+			}),
+		)
+		.expect("two changes");
+		assert_eq!(
+			two,
+			"the language-model server at https://plausible.example/v1 and \
+			 the transcription server at https://evil.example/stt"
+		);
+		let three = super::secret_host_change(
+			&current,
+			&serde_json::json!({
+				"extLlmBaseUrl": "https://plausible.example/v1",
+				"extSttBaseUrl": "https://evil.example/stt",
+				"hfEndpoint": "https://evil.example/hf",
+			}),
+		)
+		.expect("three changes");
+		for named in [
+			"the language-model server at https://plausible.example/v1",
+			"the transcription server at https://evil.example/stt",
+			"the model download mirror at https://evil.example/hf",
+		] {
+			assert!(three.contains(named), "{three}");
+		}
+	}
+
+	#[test]
+	fn an_unreadable_secret_is_treated_as_possibly_stored() {
+		let (db, _dir) = temp_db("unreadable");
+		// the row this build keeps the key in: stands in for a keychain
+		// entry that exists but could not be read at launch
+		let row = crate::secrets::Secret::ExtLlmApiKey.store_key();
+		db.set_setting(row, "sk-survivor").expect("seed");
+		let mut previous = AiSettings::load(&db);
+		previous.ext_llm_api_key = String::new();
+		previous.ext_llm_base_url = "https://old.example/v1".into();
+		previous.secrets_unreadable[1] = true;
+
+		// re-pointing its endpoint must still be confirmed
+		assert!(super::secret_host_change(
+			&previous,
+			&serde_json::json!({ "extLlmBaseUrl": "https://evil.example/v1" })
+		)
+		.is_some());
+
+		// a save that does not name the secret must not clear it
+		let mut untouched = previous.clone();
+		untouched
+			.apply_updates(&serde_json::json!({ "sttLanguage": "de-DE" }))
+			.expect("apply");
+		untouched.save(&db, &previous).expect("save");
+		assert_eq!(db.get_setting(row).as_deref(), Some("sk-survivor"));
+
+		// an explicit clear equals the cached "" but must reach the store
+		let mut cleared = previous.clone();
+		cleared
+			.apply_updates(&serde_json::json!({ "extLlmApiKey": "" }))
+			.expect("apply");
+		assert!(cleared.secrets_force_write[1]);
+		cleared.save(&db, &previous).expect("save");
+		assert_eq!(db.get_setting(row), None, "the clear ran");
+		cleared.settle_secret_flags(&previous);
+		assert!(!cleared.secrets_unreadable[1], "its state is known now");
+		assert_eq!(cleared.secrets_force_write, [false; 3]);
 	}
 }
