@@ -249,6 +249,18 @@ pub(crate) fn initial_last_fired_for_enable(
 	decide_initial_last_fired(wall_clock(db.active_zone(), &now), hour, minute)
 }
 
+/// Record a reminder switched on outside a settings save (the tray
+/// toggle), by the rule a save follows: a time already past today is
+/// marked handled so nothing fires at once, and a time still ahead clears
+/// a mark left from before, so the reminder does fire today.
+pub(crate) fn record_enabled(db: &crate::db::Db) -> Result<(), String> {
+	let handled_today = initial_last_fired_for_enable(db, None);
+	match crate::commands::settings::reminder_last_fired_after(true, false, false, handled_today) {
+		Some(last_fired) => db.set_setting(keys::setting::REMINDER_LAST_FIRED, &last_fired),
+		None => Ok(()),
+	}
+}
+
 /// The wall-clock time an instant reads as in the active zone.
 pub(crate) fn wall_clock(zone: Option<Tz>, now: &Timestamp) -> DateTime {
 	now.to_zoned_datetime(zone.unwrap_or_else(Tz::system))

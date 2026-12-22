@@ -209,8 +209,8 @@ fn persist_user_settings(
 /// The reminder time a fresh install uses until one is saved.
 const DEFAULT_REMINDER_TIME: &str = "09:00";
 
-/// What `reminder_last_fired` must become when a save leaves the
-/// reminder enabled, or None to leave the row alone. `handled_today` is
+/// What `reminder_last_fired` must become when a save (or the tray
+/// toggle, see `reminders::record_enabled`) leaves the reminder enabled, or None to leave the row alone. `handled_today` is
 /// today's date when the reminder time in force after the save has
 /// already passed (None while it is still ahead).
 ///
@@ -222,7 +222,7 @@ const DEFAULT_REMINDER_TIME: &str = "09:00";
 ///   handled for the same reason, but an existing mark is kept - today's
 ///   reminder may really have fired, and must not fire a second time
 ///   because the wall clock was moved back.
-fn reminder_last_fired_after(
+pub(crate) fn reminder_last_fired_after(
 	turned_on: bool,
 	time_moved: bool,
 	zone_moved: bool,
@@ -970,6 +970,29 @@ mod tests {
 			db.get_setting(setting::REMINDER_LAST_FIRED).as_deref(),
 			Some(""),
 			"the handled mark is cleared, or the new time would be skipped today"
+		);
+	}
+
+	#[test]
+	fn enabling_from_the_tray_re_decides_a_mark_left_from_before() {
+		let (db, _path, _dir) = temp_db();
+		// time already past: handled, so the toggle fires nothing
+		db.set_setting(setting::REMINDER_TIME, "00:00").unwrap();
+		crate::reminders::record_enabled(&db).expect("enable");
+		assert_eq!(db.get_setting(setting::REMINDER_LAST_FIRED), Some(today()));
+
+		// switched off, moved to a time still ahead in Settings (which
+		// leaves the mark of a disabled reminder alone), switched on again
+		let Some(later) = a_time_still_ahead() else {
+			return;
+		};
+		persist_user_settings(&db, None, None, Some(&time_only(later))).expect("move");
+		assert_eq!(db.get_setting(setting::REMINDER_LAST_FIRED), Some(today()));
+		crate::reminders::record_enabled(&db).expect("enable again");
+		assert_eq!(
+			db.get_setting(setting::REMINDER_LAST_FIRED).as_deref(),
+			Some(""),
+			"the stale mark is cleared, or today's reminder would be skipped"
 		);
 	}
 
