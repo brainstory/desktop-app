@@ -204,6 +204,19 @@ jobs:
             exit 1
           fi
 
+      # On a CPU without AVX2 the app explains itself only if the check in
+      # src-tauri/src/main.rs is still registered to run before every static
+      # constructor. Nothing else notices when the linker drops it.
+      - name: Check the processor check is linked in (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          readelf -SW src-tauri/target/release/brainstory \
+            | grep -E '\.preinit_array +PREINIT_ARRAY +[0-9a-f]+ [0-9a-f]+ 0*[1-9a-f][0-9a-f]* ' || {
+            echo "::error::brainstory has no .preinit_array entry - VERIFY_CPU in src-tauri/src/main.rs was dropped"
+            exit 1
+          }
+
       - name: Upload updater artifacts (macOS)
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

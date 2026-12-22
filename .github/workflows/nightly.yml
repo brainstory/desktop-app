@@ -9,386 +9,416 @@ name: Nightly build
 # (this workflow in parallel with ci.yml, and with release.yml on
 # version-bump pushes).
 on:
-  schedule:
-    - cron: "0 3 * * *"
-  workflow_dispatch:
+    schedule:
+        - cron: "0 3 * * *"
+    workflow_dispatch:
 
 # One nightly build at a time per ref; a manual run cancels the
 # scheduled one it supersedes (scheduled runs share the default-branch
 # ref, so they serialize with manual default-branch runs too).
 concurrency:
-  group: nightly-${{ github.ref }}
-  cancel-in-progress: true
+    group: nightly-${{ github.ref }}
+    cancel-in-progress: true
 
 permissions:
-  contents: read
+    contents: read
 
 jobs:
-  build:
-    name: Nightly (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macos
-            # macos-26: needs the Xcode 26 SDK so the Apple Speech engine's
-            # Swift bridge is real, not stubbed (enforced by build.rs)
-            os: macos-26
-            bundles: app
-          - name: windows
-            os: windows-latest
-            bundles: nsis
-          - name: linux
-            # Keep WebKitGTK/WebDriver and the oldest shipped glibc stable.
-            os: ubuntu-24.04
-            bundles: deb rpm appimage
-    runs-on: ${{ matrix.os }}
-    # release build + bundling + the engine smoke test (a debug build of
-    # the test crate) on a cold cache; still well below the 6h default
-    timeout-minutes: 120
-    env:
-      REQUIRE_MACOS26_SDK: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # pnpm version: the packageManager field in package.json (a
-      # `version:` input here too makes the action fail on mismatch)
-      - id: pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-
-      # pnpm 12 on Windows: pnpm/action-setup installs pnpm with a local
-      # (non-global) npm install, so npm's pnpm.ps1/pnpm.cmd shims still
-      # call the native binary by its extensionless name. PowerShell and
-      # cmd hand an extensionless file to the shell to "open" instead of
-      # running it - exit 0, no output - so `pnpm tauri build` silently
-      # built nothing. A folder holding only pnpm.exe, first on PATH, makes
-      # every shell (including cmd for Tauri's beforeBuildCommand) run it.
-      - name: Put pnpm.exe first on PATH (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $bin = Join-Path $env:RUNNER_TEMP "pnpm-exe"
-          New-Item -ItemType Directory -Force -Path $bin | Out-Null
-          Copy-Item (Join-Path "${{ steps.pnpm.outputs.dest }}" "node_modules/pnpm/pnpm.exe") $bin
-          Add-Content -Path $env:GITHUB_PATH -Value $bin
-
-      - name: Check pnpm really runs (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $want = (Get-Content package.json -Raw | ConvertFrom-Json).packageManager -replace '^pnpm@', ''
-          $ps = "$(pnpm --version)".Trim()
-          $cmd = "$(cmd /c pnpm --version)".Trim()
-          Write-Output "pnpm --version: pwsh '$ps', cmd '$cmd' (want '$want')"
-          if ($ps -ne $want -or $cmd -ne $want) { throw "pnpm does not run as $want" }
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 26
-          cache: pnpm
-
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch (this action publishes no version tags)
-        with:
-          # same exact version as rust-toolchain.toml (which rustup honours
-          # for every cargo call below); keep the two in sync
-          toolchain: "1.98.1"
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: src-tauri
-
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          # GitHub-hosted Ubuntu runners have transient DNS outages that can
-          # leave apt-get retrying "Temporary failure resolving" for 45+
-          # minutes. Fail fast (short acquire timeouts, outer timeout) and
-          # retry with backoff: bounded, and it recovers as soon as DNS
-          # comes back instead of hanging the job. timeout runs INSIDE
-          # sudo: the unprivileged runner user cannot signal root's
-          # apt-get (EPERM), so an outer `timeout ... sudo` never fires
-          # and can leave an orphan holding the dpkg lock.
-          for attempt in 1 2 3 4 5 6; do
-            if sudo timeout -k 10 240 bash -c 'apt-get -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1 update
-          apt-get -o DPkg::Lock::Timeout=60 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2 install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev cmake'; then
-              break
-            fi
-            if [ "$attempt" = 6 ]; then
-              echo "::error::apt-get failed after 6 attempts (runner DNS/network outage)"
-              exit 1
-            fi
-            echo "apt-get attempt $attempt failed; retrying in $((attempt * 20))s" >&2
-            sleep $((attempt * 20))
-          done
-
-      - name: Stamp nightly version
-        shell: bash
-        run: |
-          BASE="$(node -e "console.log(JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json','utf8')).version)")"
-          # '+' not '-': must stay valid semver (tauri parses it; a purely
-          # numeric short SHA with a leading zero once broke the build, hence
-          # the 'sha' prefix) and the AppImage bundler rejects versions with
-          # '-' (allowed: alphanumeric, '.', '_', '+', '%', '{', '}', '~', '^')
-          NIGHTLY="${BASE}+nightly.sha${GITHUB_SHA::7}"
-          echo "stamping nightly version $NIGHTLY"
-          VERSION="$NIGHTLY" node -e "
-            const fs = require('fs');
-            const p = 'src-tauri/tauri.conf.json';
-            const j = JSON.parse(fs.readFileSync(p, 'utf8'));
-            j.version = process.env.VERSION;
-            fs.writeFileSync(p, JSON.stringify(j, null, 2) + '\n');
-          "
-
-      # Nightly artifacts are never published to the update feed, so they
-      # are not signed at all: src-tauri/tauri.nightly.conf.json turns off
-      # updater artifacts. It also gives the nightly its own name, binary
-      # and identifier, so it installs next to the stable app and never
-      # opens (or migrates) its library. A file, not inline JSON, because pwsh (the
-      # Windows default shell) can strip the quotes from a JSON argument.
-      - name: Build (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: bash scripts/tauri-build.sh --bundles app --config src-tauri/tauri.nightly.conf.json
-
-      # nothing else in CI starts the bundled .app: dyld errors (a missing
-      # LC_RPATH) only show there
-      - name: Check and launch the app bundle (macOS)
-        if: runner.os == 'macOS'
-        run: bash scripts/check-macos-app.sh "src-tauri/target/release/bundle/macos/Brainstory Nightly.app" --launch
-
-      - name: Package DMG (macOS)
-        if: runner.os == 'macOS'
-        run: bash scripts/make-dmg.sh "Brainstory Nightly"
-
-      - name: Build (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: bash scripts/tauri-build.sh --bundles nsis --config src-tauri/tauri.nightly.conf.json
-
-      # see the same step in release.yml
-      - name: Check the installer carries the VC++ runtime (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: node scripts/check-windows-runtime.mjs src-tauri/target/release/brainstory-nightly.exe src-tauri/target/release/bundle/nsis/*-setup.exe
-
-      - name: Build (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: bash scripts/tauri-build.sh --bundles ${{ matrix.bundles }} --config src-tauri/tauri.nightly.conf.json
-
-      # End-to-end smoke test (Linux only): tauri-driver drives the real
-      # debug binary through WebKitGTK under xvfb. Text-mode only - no
-      # model download, no LLM call. Green since the first full pass;
-      # a failure fails the nightly (that is what a smoke test is for).
-      - name: Install e2e dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          # same DNS resilience as the dependency install above
-          for attempt in 1 2 3 4 5; do
-            if sudo timeout -k 10 180 apt-get -o DPkg::Lock::Timeout=60 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=1 install -y webkit2gtk-driver xvfb; then
-              break
-            fi
-            if [ "$attempt" = 5 ]; then
-              echo "::error::apt-get failed after 5 attempts (runner DNS/network outage)"
-              exit 1
-            fi
-            echo "apt-get attempt $attempt failed; retrying in $((attempt * 15))s" >&2
-            sleep $((attempt * 15))
-          done
-          # pinned like everything else this job runs: an unversioned
-          # install would run whatever was published last
-          cargo install tauri-driver --locked --version 2.2.0
-
-      - name: Build debug binary (Linux)
-        if: runner.os == 'Linux'
-        working-directory: src-tauri
-        run: cargo build --locked
-
-      - name: Run e2e smoke test (Linux)
-        if: runner.os == 'Linux'
-        working-directory: ${{ github.workspace }}
-        run: |
-          # the debug binary's embedded URL is the DEV server (the other
-          # half of `tauri dev`): serve the frontend before driving it,
-          # or the webview shows only connection-refused
-          pnpm astro dev --port 5173 > astro-dev.log 2>&1 &
-          echo $! > astro-dev.pid
-          for _ in $(seq 1 60); do
-            curl -sf http://localhost:5173/ >/dev/null && break
-            sleep 1
-          done
-          curl -sf http://localhost:5173/ >/dev/null || { cat astro-dev.log; exit 1; }
-          cd e2e
-          pnpm install --frozen-lockfile
-          xvfb-run -a pnpm test
-          status=$?
-          kill "$(cat ../astro-dev.pid)" 2>/dev/null || true
-          exit $status
-
-      - name: Upload e2e screenshots (Linux)
-        if: runner.os == 'Linux' && failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nightly-e2e-screenshots
-          path: e2e/**/*.png
-          retention-days: 7
-          if-no-files-found: ignore
-
-      # The engine smoke test is the only guard that whisper.cpp and
-      # llama.cpp actually RUN together in one process, on the one ggml
-      # they share. It needs real model files, so it runs
-      # here with tiny ones, cached across runs. The key carries the
-      # sha256 prefixes pinned in scripts/fetch-engine-models.sh, so
-      # changing a pin (here, there and in ci.yml) refetches.
-      - name: Restore tiny test models
-        id: engine-models
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/engine-models
-          key: engine-models-tiny-921e4cf8686f-270cba1bd510
-
-      - name: Download tiny test models
-        if: steps.engine-models.outputs.cache-hit != 'true'
-        shell: bash
-        run: bash scripts/fetch-engine-models.sh "${RUNNER_TEMP}/engine-models"
-
-      - name: Engine smoke test (whisper + llama coexist)
-        shell: bash
-        working-directory: src-tauri
+    build:
+        name: Nightly (${{ matrix.name }})
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - name: macos
+                      # macos-26: needs the Xcode 26 SDK so the Apple Speech engine's
+                      # Swift bridge is real, not stubbed (enforced by build.rs)
+                      os: macos-26
+                      bundles: app
+                    - name: windows
+                      os: windows-latest
+                      bundles: nsis
+                    - name: linux
+                      # Keep WebKitGTK/WebDriver and the oldest shipped glibc stable.
+                      os: ubuntu-24.04
+                      bundles: deb rpm appimage
+        runs-on: ${{ matrix.os }}
+        # release build + bundling + the engine smoke test (a debug build of
+        # the test crate) on a cold cache; still well below the 6h default
+        timeout-minutes: 120
         env:
-          WHISPER_MODEL_PATH: ${{ runner.temp }}/engine-models/whisper-tiny.en.bin
-          LLM_MODEL_PATH: ${{ runner.temp }}/engine-models/tiny.gguf
-          # a missing variable fails instead of skipping the test
-          MODEL_GATED_REQUIRE: "1"
-        run: cargo test --test model_gated --locked engine_smoke
+            REQUIRE_MACOS26_SDK: "1"
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # NOTE: special_tokens and model_prompts both stay manual. The
-      # cached stories260K fixture cannot run either: its truncation
-      # probes need a trained context of at least 8192 tokens, and its
-      # vocabulary has no control-token spellings, so special_tokens'
-      # own vacuity guard ("no raw marker tokenized to a special token")
-      # correctly refuses to pass against it. Both need a
-      # gemma/qwen-family model.
+            # pnpm version: the packageManager field in package.json (a
+            # `version:` input here too makes the action fail on mismatch)
+            - id: pnpm
+              uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      # The speech pipeline test runs VAD, RNNoise and Parakeet (ONNX
-      # Runtime, statically linked) on real speech - the only check that
-      # ONNX Runtime links and runs on every platform we ship. The ~670 MB
-      # model is cached; the key carries the pinned encoder sha256 (see
-      # src-tauri/src/models/catalog.rs), so a catalog bump refetches it.
-      - name: Restore Parakeet test model
-        id: parakeet-model
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/parakeet-tdt-0.6b-v3
-          key: parakeet-tdt-0.6b-v3-int8-6139d2fa7e1b
+            # pnpm 12 on Windows: pnpm/action-setup installs pnpm with a local
+            # (non-global) npm install, so npm's pnpm.ps1/pnpm.cmd shims still
+            # call the native binary by its extensionless name. PowerShell and
+            # cmd hand an extensionless file to the shell to "open" instead of
+            # running it - exit 0, no output - so `pnpm tauri build` silently
+            # built nothing. A folder holding only pnpm.exe, first on PATH, makes
+            # every shell (including cmd for Tauri's beforeBuildCommand) run it.
+            - name: Put pnpm.exe first on PATH (Windows)
+              if: runner.os == 'Windows'
+              shell: pwsh
+              run: |
+                  $bin = Join-Path $env:RUNNER_TEMP "pnpm-exe"
+                  New-Item -ItemType Directory -Force -Path $bin | Out-Null
+                  Copy-Item (Join-Path "${{ steps.pnpm.outputs.dest }}" "node_modules/pnpm/pnpm.exe") $bin
+                  Add-Content -Path $env:GITHUB_PATH -Value $bin
 
-      - name: Download Parakeet test model
-        if: steps.parakeet-model.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          dir="${RUNNER_TEMP}/parakeet-tdt-0.6b-v3"
-          mkdir -p "$dir"
-          # Use the immutable revision pinned in the app catalog.
-          base="https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/676e7dfc730a954fba4463b3c03611ab513fa273"
-          # the same pins as the app's catalog: a changed upstream file
-          # fails here instead of being cached
-          while read -r sha file; do
-            curl -fL --retry 3 -o "$dir/$file" "$base/$file"
-            # hash stdin: with a path argument, GNU sha256sum prefixes the
-            # line with "\" when the path has a backslash (RUNNER_TEMP on
-            # Windows), and the comparison below fails on a correct file
-            if command -v sha256sum >/dev/null; then
-              got=$(sha256sum < "$dir/$file" | cut -d' ' -f1)
-            else
-              got=$(shasum -a 256 < "$dir/$file" | cut -d' ' -f1)
-            fi
-            if [ "$got" != "$sha" ]; then
-              echo "::error::$file sha256 $got does not match the pin $sha"
-              rm -rf "$dir"
-              exit 1
-            fi
-          done <<'PINS'
-          6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09 encoder-model.int8.onnx
-          eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70 decoder_joint-model.int8.onnx
-          a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f nemo128.onnx
-          d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d vocab.txt
-          PINS
+            - name: Check pnpm really runs (Windows)
+              if: runner.os == 'Windows'
+              shell: pwsh
+              run: |
+                  $want = (Get-Content package.json -Raw | ConvertFrom-Json).packageManager -replace '^pnpm@', ''
+                  $ps = "$(pnpm --version)".Trim()
+                  $cmd = "$(cmd /c pnpm --version)".Trim()
+                  Write-Output "pnpm --version: pwsh '$ps', cmd '$cmd' (want '$want')"
+                  if ($ps -ne $want -or $cmd -ne $want) { throw "pnpm does not run as $want" }
 
-      # Test speech from each OS's own speech synthesizer (no audio file
-      # in the repo): flite on Linux (whisper
-      # cannot make out espeak-ng), `say` on macOS, SAPI on Windows.
-      - name: Synthesize test speech (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          for attempt in 1 2 3 4 5; do
-            if sudo timeout -k 10 180 apt-get -o DPkg::Lock::Timeout=60 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=1 install -y flite; then
-              break
-            fi
-            if [ "$attempt" = 5 ]; then
-              echo "::error::apt-get failed after 5 attempts (runner DNS/network outage)"
-              exit 1
-            fi
-            echo "apt-get attempt $attempt failed; retrying in $((attempt * 15))s" >&2
-            sleep $((attempt * 15))
-          done
-          flite -voice slt -o "${RUNNER_TEMP}/speech.wav" \
-            -t "The quick brown fox jumps over the lazy dog."
+            - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+              with:
+                  node-version: 26
+                  cache: pnpm
 
-      - name: Synthesize test speech (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          # Do not depend on the runner's changing default voice.
-          say -v Samantha --file-format=WAVE --data-format=LEI16@22050 -o "${RUNNER_TEMP}/speech.wav" \
-            "The quick brown fox jumps over the lazy dog."
+            - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch (this action publishes no version tags)
+              with:
+                  # same exact version as rust-toolchain.toml (which rustup honours
+                  # for every cargo call below); keep the two in sync
+                  toolchain: "1.98.1"
 
-      - name: Synthesize test speech (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Add-Type -AssemblyName System.Speech
-          $voice = New-Object System.Speech.Synthesis.SpeechSynthesizer
-          $voice.SetOutputToWaveFile("$env:RUNNER_TEMP\speech.wav")
-          $voice.Speak("The quick brown fox jumps over the lazy dog.")
-          $voice.Dispose()
+            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+              with:
+                  workspaces: src-tauri
 
-      # Also runs whisper.cpp (ggml) on the same speech in the process
-      # that runs ONNX Runtime: users switch between the two engines.
-      - name: Speech pipeline test (VAD, RNNoise, Parakeet, whisper)
-        shell: bash
-        working-directory: src-tauri
-        env:
-          PARAKEET_MODEL_DIR: ${{ runner.temp }}/parakeet-tdt-0.6b-v3
-          SPEECH_WAV: ${{ runner.temp }}/speech.wav
-          WHISPER_MODEL_PATH: ${{ runner.temp }}/engine-models/whisper-tiny.en.bin
-          MODEL_GATED_REQUIRE: "1"
-        run: cargo test --test model_gated --locked speech_pipeline -- --nocapture
+            - name: Install Linux dependencies
+              if: runner.os == 'Linux'
+              run: |
+                  # GitHub-hosted Ubuntu runners have transient DNS outages that can
+                  # leave apt-get retrying "Temporary failure resolving" for 45+
+                  # minutes. Fail fast (short acquire timeouts, outer timeout) and
+                  # retry with backoff: bounded, and it recovers as soon as DNS
+                  # comes back instead of hanging the job. timeout runs INSIDE
+                  # sudo: the unprivileged runner user cannot signal root's
+                  # apt-get (EPERM), so an outer `timeout ... sudo` never fires
+                  # and can leave an orphan holding the dpkg lock.
+                  for attempt in 1 2 3 4 5 6; do
+                    if sudo timeout -k 10 240 bash -c 'apt-get -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1 update
+                  apt-get -o DPkg::Lock::Timeout=60 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2 install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev cmake'; then
+                      break
+                    fi
+                    if [ "$attempt" = 6 ]; then
+                      echo "::error::apt-get failed after 6 attempts (runner DNS/network outage)"
+                      exit 1
+                    fi
+                    echo "apt-get attempt $attempt failed; retrying in $((attempt * 20))s" >&2
+                    sleep $((attempt * 20))
+                  done
 
-      - name: Upload artifacts (macOS)
-        if: runner.os == 'macOS'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nightly-macos
-          path: src-tauri/target/release/bundle/dmg/*.dmg
-          retention-days: 7
-          if-no-files-found: error
+            - name: Stamp nightly version
+              shell: bash
+              run: |
+                  BASE="$(node -e "console.log(JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json','utf8')).version)")"
+                  # '+' not '-': must stay valid semver (tauri parses it; a purely
+                  # numeric short SHA with a leading zero once broke the build, hence
+                  # the 'sha' prefix) and the AppImage bundler rejects versions with
+                  # '-' (allowed: alphanumeric, '.', '_', '+', '%', '{', '}', '~', '^')
+                  NIGHTLY="${BASE}+nightly.sha${GITHUB_SHA::7}"
+                  echo "stamping nightly version $NIGHTLY"
+                  VERSION="$NIGHTLY" node -e "
+                    const fs = require('fs');
+                    const p = 'src-tauri/tauri.conf.json';
+                    const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+                    j.version = process.env.VERSION;
+                    fs.writeFileSync(p, JSON.stringify(j, null, 2) + '\n');
+                  "
 
-      - name: Upload artifacts (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nightly-windows
-          path: src-tauri/target/release/bundle/nsis/*.exe
-          retention-days: 7
-          if-no-files-found: error
+            # Nightly artifacts are never published to the update feed, so they
+            # are not signed at all: src-tauri/tauri.nightly.conf.json turns off
+            # updater artifacts. It also gives the nightly its own name, binary
+            # and identifier, so it installs next to the stable app and never
+            # opens (or migrates) its library. A file, not inline JSON, because pwsh (the
+            # Windows default shell) can strip the quotes from a JSON argument.
+            - name: Build (macOS)
+              if: runner.os == 'macOS'
+              shell: bash
+              run:
+                  bash scripts/tauri-build.sh --bundles app --config
+                  src-tauri/tauri.nightly.conf.json
 
-      - name: Upload artifacts (Linux)
-        if: runner.os == 'Linux'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nightly-linux
-          path: |
-            src-tauri/target/release/bundle/deb/*.deb
-            src-tauri/target/release/bundle/rpm/*.rpm
-            src-tauri/target/release/bundle/appimage/*.AppImage
-          retention-days: 7
-          if-no-files-found: error
+            # nothing else in CI starts the bundled .app: dyld errors (a missing
+            # LC_RPATH) only show there
+            - name: Check and launch the app bundle (macOS)
+              if: runner.os == 'macOS'
+              run:
+                  bash scripts/check-macos-app.sh "src-tauri/target/release/bundle/macos/Brainstory
+                  Nightly.app" --launch
+
+            - name: Package DMG (macOS)
+              if: runner.os == 'macOS'
+              run: bash scripts/make-dmg.sh "Brainstory Nightly"
+
+            - name: Build (Windows)
+              if: runner.os == 'Windows'
+              shell: bash
+              run:
+                  bash scripts/tauri-build.sh --bundles nsis --config
+                  src-tauri/tauri.nightly.conf.json
+
+            # see the same step in release.yml
+            - name: Check the installer carries the VC++ runtime (Windows)
+              if: runner.os == 'Windows'
+              shell: bash
+              run:
+                  node scripts/check-windows-runtime.mjs
+                  src-tauri/target/release/brainstory-nightly.exe
+                  src-tauri/target/release/bundle/nsis/*-setup.exe
+
+            - name: Build (Linux)
+              if: runner.os == 'Linux'
+              shell: bash
+              run:
+                  bash scripts/tauri-build.sh --bundles ${{ matrix.bundles }} --config
+                  src-tauri/tauri.nightly.conf.json
+
+            # On a CPU without AVX2 the app explains itself only if the check in
+            # src-tauri/src/main.rs is still registered to run before every static
+            # constructor. Nothing else notices when the linker drops it.
+            - name: Check the processor check is linked in (Linux)
+              if: runner.os == 'Linux'
+              shell: bash
+              run: |
+                  readelf -SW src-tauri/target/release/brainstory-nightly \
+                    | grep -E '\.preinit_array +PREINIT_ARRAY +[0-9a-f]+ [0-9a-f]+ 0*[1-9a-f][0-9a-f]* ' || {
+                    echo "::error::brainstory-nightly has no .preinit_array entry - VERIFY_CPU in src-tauri/src/main.rs was dropped"
+                    exit 1
+                  }
+
+            # End-to-end smoke test (Linux only): tauri-driver drives the real
+            # debug binary through WebKitGTK under xvfb. Text-mode only - no
+            # model download, no LLM call. Green since the first full pass;
+            # a failure fails the nightly (that is what a smoke test is for).
+            - name: Install e2e dependencies (Linux)
+              if: runner.os == 'Linux'
+              run: |
+                  # same DNS resilience as the dependency install above
+                  for attempt in 1 2 3 4 5; do
+                    if sudo timeout -k 10 180 apt-get -o DPkg::Lock::Timeout=60 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=1 install -y webkit2gtk-driver xvfb; then
+                      break
+                    fi
+                    if [ "$attempt" = 5 ]; then
+                      echo "::error::apt-get failed after 5 attempts (runner DNS/network outage)"
+                      exit 1
+                    fi
+                    echo "apt-get attempt $attempt failed; retrying in $((attempt * 15))s" >&2
+                    sleep $((attempt * 15))
+                  done
+                  # pinned like everything else this job runs: an unversioned
+                  # install would run whatever was published last
+                  cargo install tauri-driver --locked --version 2.2.0
+
+            - name: Build debug binary (Linux)
+              if: runner.os == 'Linux'
+              working-directory: src-tauri
+              run: cargo build --locked
+
+            - name: Run e2e smoke test (Linux)
+              if: runner.os == 'Linux'
+              working-directory: ${{ github.workspace }}
+              run: |
+                  # the debug binary's embedded URL is the DEV server (the other
+                  # half of `tauri dev`): serve the frontend before driving it,
+                  # or the webview shows only connection-refused
+                  pnpm astro dev --port 5173 > astro-dev.log 2>&1 &
+                  echo $! > astro-dev.pid
+                  for _ in $(seq 1 60); do
+                    curl -sf http://localhost:5173/ >/dev/null && break
+                    sleep 1
+                  done
+                  curl -sf http://localhost:5173/ >/dev/null || { cat astro-dev.log; exit 1; }
+                  cd e2e
+                  pnpm install --frozen-lockfile
+                  xvfb-run -a pnpm test
+                  status=$?
+                  kill "$(cat ../astro-dev.pid)" 2>/dev/null || true
+                  exit $status
+
+            # The runner is gone afterwards: besides the screenshot, take the data
+            # dir (database, app log) that e2e/wdio.conf.mjs keeps in the system
+            # temp dir when a spec fails, and the dev server's log.
+            - name: Upload e2e evidence (Linux)
+              if: runner.os == 'Linux' && failure()
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: nightly-e2e-failure
+                  path: |
+                      e2e/screenshots/*.png
+                      /tmp/brainstory-e2e-*
+                      astro-dev.log
+                  retention-days: 7
+                  if-no-files-found: ignore
+
+            # The engine smoke test is the only guard that whisper.cpp and
+            # llama.cpp actually RUN together in one process, on the one ggml
+            # they share. It needs real model files, so it runs
+            # here with tiny ones, cached across runs. The key carries the
+            # sha256 prefixes pinned in scripts/fetch-engine-models.sh, so
+            # changing a pin (here, there and in ci.yml) refetches.
+            - name: Restore tiny test models
+              id: engine-models
+              uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ${{ runner.temp }}/engine-models
+                  key: engine-models-tiny-921e4cf8686f-270cba1bd510
+
+            - name: Download tiny test models
+              if: steps.engine-models.outputs.cache-hit != 'true'
+              shell: bash
+              run: bash scripts/fetch-engine-models.sh "${RUNNER_TEMP}/engine-models"
+
+            - name: Engine smoke test (whisper + llama coexist)
+              shell: bash
+              working-directory: src-tauri
+              env:
+                  WHISPER_MODEL_PATH: ${{ runner.temp }}/engine-models/whisper-tiny.en.bin
+                  LLM_MODEL_PATH: ${{ runner.temp }}/engine-models/tiny.gguf
+                  # a missing variable fails instead of skipping the test
+                  MODEL_GATED_REQUIRE: "1"
+              run: cargo test --test model_gated --locked engine_smoke
+
+            # NOTE: special_tokens and model_prompts both stay manual. The
+            # cached stories260K fixture cannot run either: its truncation
+            # probes need a trained context of at least 8192 tokens, and its
+            # vocabulary has no control-token spellings, so special_tokens'
+            # own vacuity guard ("no raw marker tokenized to a special token")
+            # correctly refuses to pass against it. Both need a
+            # gemma/qwen-family model.
+
+            # The speech pipeline test runs VAD, RNNoise and Parakeet (ONNX
+            # Runtime, statically linked) on real speech - the only check that
+            # ONNX Runtime links and runs on every platform we ship. The ~670 MB
+            # model is cached; the key carries the pinned encoder sha256 (see
+            # src-tauri/src/models/catalog.rs), so a catalog bump refetches it.
+            - name: Restore Parakeet test model
+              id: parakeet-model
+              uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ${{ runner.temp }}/parakeet-tdt-0.6b-v3
+                  key: parakeet-tdt-0.6b-v3-int8-6139d2fa7e1b
+
+            - name: Download Parakeet test model
+              if: steps.parakeet-model.outputs.cache-hit != 'true'
+              shell: bash
+              run: |
+                  dir="${RUNNER_TEMP}/parakeet-tdt-0.6b-v3"
+                  mkdir -p "$dir"
+                  # Use the immutable revision pinned in the app catalog.
+                  base="https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/676e7dfc730a954fba4463b3c03611ab513fa273"
+                  # the same pins as the app's catalog: a changed upstream file
+                  # fails here instead of being cached
+                  while read -r sha file; do
+                    curl -fL --retry 3 -o "$dir/$file" "$base/$file"
+                    # hash stdin: with a path argument, GNU sha256sum prefixes the
+                    # line with "\" when the path has a backslash (RUNNER_TEMP on
+                    # Windows), and the comparison below fails on a correct file
+                    if command -v sha256sum >/dev/null; then
+                      got=$(sha256sum < "$dir/$file" | cut -d' ' -f1)
+                    else
+                      got=$(shasum -a 256 < "$dir/$file" | cut -d' ' -f1)
+                    fi
+                    if [ "$got" != "$sha" ]; then
+                      echo "::error::$file sha256 $got does not match the pin $sha"
+                      rm -rf "$dir"
+                      exit 1
+                    fi
+                  done <<'PINS'
+                  6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09 encoder-model.int8.onnx
+                  eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70 decoder_joint-model.int8.onnx
+                  a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f nemo128.onnx
+                  d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d vocab.txt
+                  PINS
+
+            # Test speech from each OS's own speech synthesizer (no audio file
+            # in the repo): flite on Linux (whisper
+            # cannot make out espeak-ng), `say` on macOS, SAPI on Windows.
+            - name: Synthesize test speech (Linux)
+              if: runner.os == 'Linux'
+              run: |
+                  for attempt in 1 2 3 4 5; do
+                    if sudo timeout -k 10 180 apt-get -o DPkg::Lock::Timeout=60 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=1 install -y flite; then
+                      break
+                    fi
+                    if [ "$attempt" = 5 ]; then
+                      echo "::error::apt-get failed after 5 attempts (runner DNS/network outage)"
+                      exit 1
+                    fi
+                    echo "apt-get attempt $attempt failed; retrying in $((attempt * 15))s" >&2
+                    sleep $((attempt * 15))
+                  done
+                  flite -voice slt -o "${RUNNER_TEMP}/speech.wav" \
+                    -t "The quick brown fox jumps over the lazy dog."
+
+            - name: Synthesize test speech (macOS)
+              if: runner.os == 'macOS'
+              run: |
+                  # Do not depend on the runner's changing default voice.
+                  say -v Samantha --file-format=WAVE --data-format=LEI16@22050 -o "${RUNNER_TEMP}/speech.wav" \
+                    "The quick brown fox jumps over the lazy dog."
+
+            - name: Synthesize test speech (Windows)
+              if: runner.os == 'Windows'
+              shell: pwsh
+              run: |
+                  Add-Type -AssemblyName System.Speech
+                  $voice = New-Object System.Speech.Synthesis.SpeechSynthesizer
+                  $voice.SetOutputToWaveFile("$env:RUNNER_TEMP\speech.wav")
+                  $voice.Speak("The quick brown fox jumps over the lazy dog.")
+                  $voice.Dispose()
+
+            # Also runs whisper.cpp (ggml) on the same speech in the process
+            # that runs ONNX Runtime: users switch between the two engines.
+            - name: Speech pipeline test (VAD, RNNoise, Parakeet, whisper)
+              shell: bash
+              working-directory: src-tauri
+              env:
+                  PARAKEET_MODEL_DIR: ${{ runner.temp }}/parakeet-tdt-0.6b-v3
+                  SPEECH_WAV: ${{ runner.temp }}/speech.wav
+                  WHISPER_MODEL_PATH: ${{ runner.temp }}/engine-models/whisper-tiny.en.bin
+                  MODEL_GATED_REQUIRE: "1"
+              run: cargo test --test model_gated --locked speech_pipeline -- --nocapture
+
+            - name: Upload artifacts (macOS)
+              if: runner.os == 'macOS'
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: nightly-macos
+                  path: src-tauri/target/release/bundle/dmg/*.dmg
+                  retention-days: 7
+                  if-no-files-found: error
+
+            - name: Upload artifacts (Windows)
+              if: runner.os == 'Windows'
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: nightly-windows
+                  path: src-tauri/target/release/bundle/nsis/*.exe
+                  retention-days: 7
+                  if-no-files-found: error
+
+            - name: Upload artifacts (Linux)
+              if: runner.os == 'Linux'
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: nightly-linux
+                  path: |
+                      src-tauri/target/release/bundle/deb/*.deb
+                      src-tauri/target/release/bundle/rpm/*.rpm
+                      src-tauri/target/release/bundle/appimage/*.AppImage
+                  retention-days: 7
+                  if-no-files-found: error
