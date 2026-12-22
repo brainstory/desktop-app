@@ -54,23 +54,63 @@ impl Drop for TempAudio {
 /// guard cannot cover every exit: quitting ends the process with
 /// `_exit` while an analysis may still be running, and a crash skips
 /// destructors too - the complete recording would then sit on disk
-/// until the OS clears its temp directory. Called before each analysis
-/// (once per process) and safe to call at startup.
+/// until the OS clears its temp directory. Called at startup, whatever
+/// engine is selected.
 ///
-/// Files of this process are in use and left alone; the app is
-/// single-instance, so any other one is a leftover.
+/// Nightly and dev builds are separate apps that share the temp
+/// directory and may be analysing right now, so a recording whose
+/// process is still running is left alone (see `is_stale`).
 pub fn remove_stale_temp_audio() {
-	let removed = remove_stale_temp_audio_in(&std::env::temp_dir(), std::process::id());
+	let removed = remove_stale_temp_audio_in(&std::env::temp_dir(), process_is_running);
 	if removed > 0 {
 		log::info!("removed {removed} leftover speech recording(s) from the temp directory");
 	}
 }
 
-fn remove_stale_temp_audio_in(dir: &Path, own_pid: u32) -> usize {
+/// No analysis takes this long: a file this old is a leftover even when
+/// its pid is running (the number was reused) or is not in the name.
+const TEMP_AUDIO_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Is a process with this pid running, under whatever user?
+#[cfg(unix)]
+fn process_is_running(pid: u32) -> bool {
+	// 0 and negative numbers address process groups, not a process
+	let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0) else {
+		return false;
+	};
+	// SAFETY: signal 0 only checks that the process exists; nothing is
+	// delivered and no memory is involved.
+	let found = unsafe { libc::kill(pid, 0) } == 0;
+	// it exists but belongs to someone else
+	found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// No recordings are parked here on this platform; assume the process
+/// runs, which leaves only the age to go by.
+#[cfg(not(unix))]
+fn process_is_running(_pid: u32) -> bool {
+	true
+}
+
+/// Was the recording `name` left behind by a process that is gone? Names
+/// without a pid come from builds before it was added: unknown owner.
+fn is_stale(
+	name: &str,
+	age: Option<std::time::Duration>,
+	is_running: impl Fn(u32) -> bool,
+) -> bool {
+	let pid = name
+		.strip_prefix(TEMP_AUDIO_PREFIX)
+		.and_then(|rest| rest.strip_prefix('p'))
+		.and_then(|rest| rest.split_once('-'))
+		.and_then(|(pid, _)| pid.parse::<u32>().ok());
+	pid.is_some_and(|pid| !is_running(pid)) || age.is_some_and(|age| age > TEMP_AUDIO_MAX_AGE)
+}
+
+fn remove_stale_temp_audio_in(dir: &Path, is_running: impl Fn(u32) -> bool) -> usize {
 	let Ok(entries) = std::fs::read_dir(dir) else {
 		return 0;
 	};
-	let own_prefix = format!("{TEMP_AUDIO_PREFIX}p{own_pid}-");
 	let mut removed = 0;
 	for entry in entries.flatten() {
 		let name = entry.file_name();
@@ -78,12 +118,20 @@ fn remove_stale_temp_audio_in(dir: &Path, own_pid: u32) -> usize {
 			continue;
 		};
 		let ours = name.starts_with(TEMP_AUDIO_PREFIX) && name.ends_with(TEMP_AUDIO_SUFFIX);
-		if !ours || name.starts_with(&own_prefix) {
+		if !ours {
 			continue;
 		}
 		// only plain files: never follow a link someone planted under
 		// the name
 		if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+			continue;
+		}
+		let age = entry
+			.metadata()
+			.and_then(|meta| meta.modified())
+			.ok()
+			.and_then(|modified| modified.elapsed().ok());
+		if !is_stale(name, age, &is_running) {
 			continue;
 		}
 		if std::fs::remove_file(entry.path()).is_ok() {
@@ -95,7 +143,7 @@ fn remove_stale_temp_audio_in(dir: &Path, own_pid: u32) -> usize {
 
 #[cfg(test)]
 mod temp_audio_tests {
-	use super::{remove_stale_temp_audio_in, TempAudio};
+	use super::{process_is_running, remove_stale_temp_audio_in, TempAudio, TEMP_AUDIO_MAX_AGE};
 
 	#[test]
 	fn the_recording_is_removed_when_the_analysis_returns_fails_or_panics() {
@@ -125,19 +173,35 @@ mod temp_audio_tests {
 	#[test]
 	fn leftovers_of_earlier_runs_are_removed_and_nothing_else() {
 		let dir = tempfile::tempdir().expect("tempdir");
-		let own_pid = 4242;
+		let running = |pid: u32| pid == 4242 || pid == 77;
 		let touch = |name: &str| {
 			let path = dir.path().join(name);
 			std::fs::write(&path, b"audio").expect("write");
 			path
 		};
-		// a run that was killed mid-analysis, and one from a build that
-		// did not put the pid in the name
+		let touch_old = |name: &str| {
+			let path = touch(name);
+			let old = std::time::SystemTime::now()
+				- TEMP_AUDIO_MAX_AGE
+				- std::time::Duration::from_secs(60);
+			std::fs::File::options()
+				.write(true)
+				.open(&path)
+				.and_then(|file| file.set_modified(old))
+				.expect("set mtime");
+			path
+		};
+		// a run that was killed mid-analysis, one from a build that did
+		// not put the pid in the name, and one whose pid was reused
 		let killed = touch("brainstory-stt-p17-0b0e5a52-3c1f-4d53-9a63-2f1f0e1f7c11.wav");
-		let legacy = touch("brainstory-stt-0b0e5a52-3c1f-4d53-9a63-2f1f0e1f7c11.wav");
-		// this process's own analysis in progress
+		let legacy = touch_old("brainstory-stt-0b0e5a52-3c1f-4d53-9a63-2f1f0e1f7c11.wav");
+		let reused = touch_old("brainstory-stt-p77-1b0e5a52-3c1f-4d53-9a63-2f1f0e1f7c11.wav");
+		// analyses in progress: this process's own, one of another build
+		// running beside it, and one of an older such build
 		let in_use = touch("brainstory-stt-p4242-0b0e5a52-3c1f-4d53-9a63-2f1f0e1f7c11.wav");
-		// a pid that merely starts with ours is another process
+		let beside = touch("brainstory-stt-p77-0b0e5a52-3c1f-4d53-9a63-2f1f0e1f7c11.wav");
+		let legacy_beside = touch("brainstory-stt-2b0e5a52-3c1f-4d53-9a63-2f1f0e1f7c11.wav");
+		// a pid that merely starts with a running one is another process
 		let other = touch("brainstory-stt-p42421-0b0e5a52-3c1f-4d53-9a63-2f1f0e1f7c11.wav");
 		// other people's files
 		let unrelated = touch("brainstory-notes.wav");
@@ -145,15 +209,32 @@ mod temp_audio_tests {
 		let folder = dir.path().join("brainstory-stt-p17-folder.wav");
 		std::fs::create_dir(&folder).expect("mkdir");
 
-		assert_eq!(remove_stale_temp_audio_in(dir.path(), own_pid), 3);
-		assert!(!killed.exists() && !legacy.exists() && !other.exists());
+		assert_eq!(remove_stale_temp_audio_in(dir.path(), running), 4);
+		assert!(!killed.exists() && !legacy.exists() && !other.exists() && !reused.exists());
+		assert!(
+			beside.exists() && legacy_beside.exists(),
+			"took another running build's recording"
+		);
 		assert!(in_use.exists() && unrelated.exists() && other_kind.exists() && folder.exists());
 		// nothing left to do, and a missing directory is not an error
-		assert_eq!(remove_stale_temp_audio_in(dir.path(), own_pid), 0);
+		assert_eq!(remove_stale_temp_audio_in(dir.path(), running), 0);
 		assert_eq!(
-			remove_stale_temp_audio_in(&dir.path().join("missing"), own_pid),
+			remove_stale_temp_audio_in(&dir.path().join("missing"), running),
 			0
 		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_running_process_is_told_from_one_that_ended() {
+		assert!(process_is_running(std::process::id()));
+		let mut child = std::process::Command::new("true").spawn().expect("spawn");
+		let pid = child.id();
+		child.wait().expect("wait");
+		assert!(!process_is_running(pid));
+		// not single processes at all
+		assert!(!process_is_running(0));
+		assert!(!process_is_running(u32::MAX));
 	}
 }
 
@@ -237,11 +318,6 @@ mod macos {
 		let resolved = SpeechTranscriber::supported_locale_equivalent_to(locale)
 			.map_err(map_error)?
 			.unwrap_or_else(|| locale.to_string());
-
-		// whatever an earlier run could not clean up (it was quit or
-		// crashed mid-analysis) goes first
-		static STALE_REMOVED: std::sync::Once = std::sync::Once::new();
-		STALE_REMOVED.call_once(super::remove_stale_temp_audio);
 
 		// The analyzer takes a file URL; park the WAV in the temp dir. The
 		// guard removes it however this returns.

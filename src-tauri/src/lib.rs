@@ -243,6 +243,13 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 	// that was a frozen blank window.
 	std::thread::spawn(move || start_models(startup_app, startup_generation));
 
+	// Recordings a previous run was quit or crashed out of analysing. Only
+	// the macOS speech engine parks any on disk; whichever engine is
+	// chosen now, they must not outlive that run.
+	if cfg!(target_os = "macos") {
+		std::thread::spawn(stt_apple::remove_stale_temp_audio);
+	}
+
 	Ok(())
 }
 

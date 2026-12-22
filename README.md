@@ -171,6 +171,7 @@ Everything is local:
 | Downloaded models | the HuggingFace hub cache, shared with other HF tooling: `$HF_HUB_CACHE`, else `$HF_HOME/hub`, else `$XDG_CACHE_HOME/huggingface/hub`, else `~/.cache/huggingface/hub/` (also on macOS; `%USERPROFILE%\.cache\huggingface\hub\` on Windows); legacy app-folder copies are migrated there (hash-verified) at first launch |
 | HuggingFace token, external API keys | the system keyring under the service name `ai.brainstory.desktop` (accounts `hf_token`, `ext_llm_api_key`, `ext_stt_api_key`) — never in the database, except as a plaintext fallback row where no keyring service is available |
 | Logs | rotating `brainstory.log` in the OS log folder: `~/Library/Logs/ai.brainstory.desktop/` (macOS), `%LOCALAPPDATA%\ai.brainstory.desktop\logs\` (Windows), `~/.local/share/ai.brainstory.desktop/logs/` (Linux, or `$XDG_DATA_HOME/...`) |
+| The recording being transcribed | in memory; only the Apple Speech engine (macOS) needs a file, `brainstory-stt-*.wav` in your private temp folder (`$TMPDIR`), deleted as soon as the transcription ends — or at the next launch if the app was quit or crashed meanwhile |
 
 A corrupted database is not deleted: on next launch it is quarantined as
 `brainstory.db.corrupt-<timestamp>` next to the fresh one, so your data is never
