@@ -68,7 +68,7 @@ export const ModelRow = memo(function ModelRow({
 	const pct = shownPct === undefined ? null : downloadPercent(shownPct);
 	const isPending = pending !== undefined;
 	// the configured model while another engine is in charge: it is not
-	// "Active", and "Use" would do nothing visible (it is already the one)
+	// "Active", and "Use" puts it in charge
 	const isStandby = standby !== undefined && model.downloaded;
 	const rateLine =
 		isPaused || isDownloading
@@ -107,7 +107,7 @@ export const ModelRow = memo(function ModelRow({
 					)}
 				</div>
 				<div className="flex gap-2 items-center shrink-0">
-					{model.downloaded && !model.active && !isStandby && (
+					{model.downloaded && (!model.active || isStandby) && (
 						<StartModelButton
 							variant="bordered"
 							disabled={isPending}

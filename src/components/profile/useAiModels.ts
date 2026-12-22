@@ -63,9 +63,11 @@ const SECRET_PRESENCE_KEYS = [
 /**
  * What activating a model changes in the settings: a language model
  * becomes the local model AND switches the mode to local; a speech model
- * becomes the configured speech model.
+ * becomes the configured speech model, and an explicit "Use" also makes
+ * the local engine transcribe: it turns the external endpoint off and
+ * takes over from Apple Speech.
  */
-const SELECTION_KEYS = ["llmMode", "llmModel", "sttModel"] as const;
+const SELECTION_KEYS = ["llmMode", "llmModel", "sttMode", "sttEngine", "sttModel"] as const;
 
 /** Merge only `keys` of `fresh` into `base`. */
 const mergeKeys = (

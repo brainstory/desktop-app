@@ -127,11 +127,13 @@ describe("ModelRow", () => {
 		expect(screen.getByRole("button", { name: "Use" })).toBeInTheDocument();
 	});
 
-	it("marks the configured model as standby instead of offering a Use that changes nothing", () => {
-		renderRow({ model: { downloaded: true }, standby: "Fallback" });
+	it("marks the configured model as standby and offers to put it in charge", async () => {
+		const user = userEvent.setup();
+		const actions = renderRow({ model: { downloaded: true }, standby: "Fallback" });
 		expect(screen.getByText("Fallback")).toBeInTheDocument();
 		expect(screen.queryByText("Active")).not.toBeInTheDocument();
-		expect(screen.queryByRole("button", { name: "Use" })).not.toBeInTheDocument();
+		await user.click(screen.getByRole("button", { name: "Use" }));
+		expect(actions.onActivate).toHaveBeenCalledWith("m1");
 		// it can still be deleted
 		expect(screen.getByRole("button", { name: "Delete" })).toBeInTheDocument();
 	});
@@ -140,6 +142,7 @@ describe("ModelRow", () => {
 		renderRow({ model: { downloaded: true, active: true }, standby: "Selected" });
 		expect(screen.getByText("Selected")).toBeInTheDocument();
 		expect(screen.queryByText("Active")).not.toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "Use" })).toBeInTheDocument();
 	});
 
 	it("deletes on the second click of the armed button", async () => {

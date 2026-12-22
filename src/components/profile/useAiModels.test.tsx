@@ -272,49 +272,101 @@ describe("activating a model", () => {
 		expect($downloads.get().failures).not.toHaveProperty("qwen");
 	});
 
-	it("names the configured speech model as the fallback under Apple Speech", async () => {
-		const user = userEvent.setup();
-		let current = { ...aiSettings, sttEngine: "auto" };
+	/** The speech half of the backend: apply_explicit_activation makes the
+	 * local engine transcribe, and list_models marks the configured model
+	 * active unless Apple Speech is in charge. */
+	function mockSpeechBackend(stored: Partial<typeof aiSettings>, appleAvailable: boolean) {
+		let current = { ...aiSettings, ...stored };
+		const active = (id: string) =>
+			current.sttModel === id && !(appleAvailable && current.sttEngine !== "whisper");
 		mockBackend({
 			get_ai_settings: () => current,
 			get_apple_stt_status: () => ({
-				available: true,
-				authorized: true,
+				available: appleAvailable,
+				authorized: appleAvailable,
 				supportedLocales: ["en-US"],
 				installedLocales: ["en-US"]
 			}),
-			// list_models marks no speech model active while Apple runs
 			list_models: () => ({
 				llm: [llmModel],
-				stt: [
-					{ ...sttModel, active: false },
-					{ ...otherStt, active: false }
-				]
+				stt: [sttModel, otherStt].map((m) => ({ ...m, active: active(m.id) }))
 			}),
-			activate_model: () => {
-				current = { ...current, sttModel: "whisper-base" };
+			activate_model: (args) => {
+				current = {
+					...current,
+					sttModel: (args as { modelId: string }).modelId,
+					sttMode: "local",
+					sttEngine: appleAvailable ? "whisper" : current.sttEngine
+				};
 				return null;
 			}
 		});
-		renderCard();
-		const stt = await screen.findByRole("region", { name: /Speech-to-text/ });
-		const row = (label: string) =>
-			within(stt).getByText(label).closest("div.border") as HTMLElement;
-		await waitFor(() =>
-			expect(within(row("Whisper tiny (English)")).getByText("Fallback")).toBeInTheDocument()
-		);
-		// the configured one offers no Use; the other does
-		expect(
-			within(row("Whisper tiny (English)")).queryByRole("button", { name: "Use" })
-		).not.toBeInTheDocument();
+	}
 
-		await user.click(within(row("Whisper base")).getByRole("button", { name: "Use" }));
-		// the click shows: the badge moved, and it was acknowledged
+	const speechRow = (label: string) =>
+		within(screen.getByRole("region", { name: /Speech-to-text/ }))
+			.getByText(label)
+			.closest("div.border") as HTMLElement;
+
+	it.each([
+		["another model", "Whisper base"],
+		["the fallback itself", "Whisper tiny (English)"]
+	])("Use on %s takes transcription over from Apple Speech", async (_, label) => {
+		const user = userEvent.setup();
+		mockSpeechBackend({ sttEngine: "auto" }, true);
+		renderCard();
+		// the configured model is named for what it is
 		await waitFor(() =>
-			expect(within(row("Whisper base")).getByText("Fallback")).toBeInTheDocument()
+			expect(
+				within(speechRow("Whisper tiny (English)")).getByText("Fallback")
+			).toBeInTheDocument()
 		);
-		expect(within(row("Whisper tiny (English)")).queryByText("Fallback")).toBeNull();
-		expect(await screen.findByText("Whisper base selected")).toBeInTheDocument();
+		expect(screen.getByText(/^Apple Speech on-device/)).toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "Auto" })).toHaveAttribute(
+			"aria-pressed",
+			"true"
+		);
+
+		await user.click(within(speechRow(label)).getByRole("button", { name: "Use" }));
+
+		await waitFor(() =>
+			expect(within(speechRow(label)).getByText("Active")).toBeInTheDocument()
+		);
+		expect(within(speechRow(label)).queryByRole("button", { name: "Use" })).toBeNull();
+		expect(screen.queryByText("Fallback")).not.toBeInTheDocument();
+		expect(screen.queryByText(/^Apple Speech on-device/)).not.toBeInTheDocument();
+		expect(screen.getByText(new RegExp(`^Local ${label.split(" (")[0]}`))).toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "Local model" })).toHaveAttribute(
+			"aria-pressed",
+			"true"
+		);
+		expect(await screen.findByText(`${label} selected`)).toBeInTheDocument();
+	});
+
+	it.each([
+		["another model", "Whisper base"],
+		["the selected model", "Whisper tiny (English)"]
+	])("Use on %s takes transcription over from the external endpoint", async (_, label) => {
+		const user = userEvent.setup();
+		mockSpeechBackend({ sttMode: "external", extSttBaseUrl: "http://localhost:9000" }, false);
+		renderCard();
+		const sw = await screen.findByRole("switch", { name: "Use external STT endpoint" });
+		expect(sw).toHaveAttribute("aria-checked", "true");
+		expect(screen.getByText("External endpoint http://localhost:9000")).toBeInTheDocument();
+		await waitFor(() =>
+			expect(
+				within(speechRow("Whisper tiny (English)")).getByText("Selected")
+			).toBeInTheDocument()
+		);
+
+		await user.click(within(speechRow(label)).getByRole("button", { name: "Use" }));
+
+		await waitFor(() => expect(sw).toHaveAttribute("aria-checked", "false"));
+		expect(screen.queryByText("External endpoint http://localhost:9000")).toBeNull();
+		await waitFor(() =>
+			expect(within(speechRow(label)).getByText("Active")).toBeInTheDocument()
+		);
+		expect(screen.queryByText("Selected")).not.toBeInTheDocument();
 	});
 });
 
