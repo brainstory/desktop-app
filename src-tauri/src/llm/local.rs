@@ -116,8 +116,13 @@ pub(super) fn think_reserve_for(architecture: &str, built_ctx: u32) -> u32 {
 	if architecture.starts_with("gemma") || architecture.starts_with("qwen35") {
 		0
 	} else {
-		MAX_THINK_TOKENS.min(built_ctx / 8)
+		max_think_reserve(built_ctx)
 	}
+}
+
+/// The reserve of an architecture that does reason.
+pub(super) fn max_think_reserve(built_ctx: u32) -> u32 {
+	MAX_THINK_TOKENS.min(built_ctx / 8)
 }
 
 /// How a live KV cache lines up with the next prompt.
@@ -222,7 +227,57 @@ struct GenRequest {
 	abort: Arc<AtomicBool>,
 	/// Per-request reply channel: chunks stream first, the final
 	/// `Done` lands last (mpsc is FIFO, so the order holds).
-	reply: mpsc::Sender<WorkerMsg>,
+	reply: ReplySender,
+}
+
+/// When the worker last gave a sign of life on the request it is
+/// serving, shared by every call on one engine: a request waiting in the
+/// queue gets no message of its own, and this is how it tells a worker
+/// busy with another generation from one stuck in a decode.
+#[derive(Default)]
+struct WorkerPulse(std::sync::Mutex<Option<std::time::Instant>>);
+
+impl WorkerPulse {
+	/// The worker made progress on its current request.
+	fn beat(&self) {
+		self.set(Some(std::time::Instant::now()));
+	}
+
+	/// The worker answered its request and waits for the next one.
+	fn rest(&self) {
+		self.set(None);
+	}
+
+	fn set(&self, at: Option<std::time::Instant>) {
+		*self.0.lock().unwrap_or_else(|e| e.into_inner()) = at;
+	}
+
+	/// How long the worker has been silent on the request it is serving;
+	/// zero while it is not serving one.
+	fn silent_for(&self) -> std::time::Duration {
+		self.0
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.map_or(std::time::Duration::ZERO, |at| at.elapsed())
+	}
+}
+
+/// The worker's side of one request's reply channel. Every message is
+/// also recorded in the engine's [`WorkerPulse`].
+struct ReplySender {
+	messages: mpsc::Sender<WorkerMsg>,
+	pulse: Arc<WorkerPulse>,
+}
+
+impl ReplySender {
+	fn send(&self, message: WorkerMsg) -> Result<(), mpsc::SendError<WorkerMsg>> {
+		if matches!(message, WorkerMsg::Done(_)) {
+			self.pulse.rest();
+		} else {
+			self.pulse.beat();
+		}
+		self.messages.send(message)
+	}
 }
 
 /// A message from the inference worker to one waiting `generate()` call.
@@ -349,6 +404,8 @@ pub struct LocalLlm {
 	/// reference to it must be gone when the drop here has waited for
 	/// the thread's.
 	worker: Worker<GenRequest>,
+	/// The worker's last sign of life, for calls waiting in its queue.
+	pulse: Arc<WorkerPulse>,
 }
 
 impl LocalLlm {
@@ -461,6 +518,7 @@ impl LocalLlm {
 			trained_ctx,
 			built_ctx,
 			worker,
+			pulse: Arc::default(),
 		})
 	}
 
@@ -809,12 +867,16 @@ impl LocalLlm {
 			summarize,
 			temperature_override,
 			abort: Arc::clone(&abort),
-			reply: reply_tx,
+			reply: ReplySender {
+				messages: reply_tx,
+				pulse: Arc::clone(&self.pulse),
+			},
 		})?;
 		let done = pump_reply(
 			reply_rx,
 			cancel,
 			&abort,
+			&self.pulse,
 			&mut on_chunk,
 			PumpLimits::production(),
 		)?;
@@ -867,13 +929,17 @@ impl PumpLimits {
 /// The idle timeout lives here too. The worker is inside `llama_decode`
 /// while a decode stalls and can check nothing; this side sees that no
 /// message arrived. The clock starts with the worker's first message,
-/// so a request queued behind another generation is not "stalled". On
-/// expiry the abort flag is raised - if the decode ever returns, the
-/// worker drops the request - and the call fails.
+/// so a request queued behind another generation is not "stalled"; while
+/// it waits, `pulse` stands in for its own messages, so one queued
+/// behind a decode that never returns fails too instead of waiting (and
+/// holding its caller) for good. On expiry the abort flag is raised - if
+/// the decode ever returns, the worker drops the request - and the call
+/// fails.
 fn pump_reply(
 	reply: mpsc::Receiver<WorkerMsg>,
 	cancel: &AtomicBool,
 	abort: &AtomicBool,
+	pulse: &WorkerPulse,
 	on_chunk: &mut dyn FnMut(String),
 	limits: PumpLimits,
 ) -> Result<WorkerDone, String> {
@@ -906,7 +972,10 @@ fn pump_reply(
 			if last_progress.is_none() || since.elapsed() >= limits.cancel_grace {
 				return Err("generation cancelled".into());
 			}
-		} else if last_progress.is_some_and(|at| at.elapsed() > limits.idle) {
+			continue;
+		}
+		let silent = last_progress.map_or_else(|| pulse.silent_for(), |at| at.elapsed());
+		if silent > limits.idle {
 			abort.store(true, Ordering::Relaxed);
 			return Err(format!(
 				"generation stalled (no progress for {}s)",
@@ -1059,7 +1128,7 @@ fn generate_on_context<'m>(
 	summarize: bool,
 	temperature_override: Option<f32>,
 	cancel: &AtomicBool,
-	reply: &mpsc::Sender<WorkerMsg>,
+	reply: &ReplySender,
 ) -> Result<WorkerDone, WorkerFailure> {
 	let n_prompt = tokens.len();
 	// picked up: the caller's idle clock starts now
@@ -1395,7 +1464,9 @@ impl ThinkFilter {
 /// the worker's side of the reply channel.
 #[cfg(test)]
 mod pump_tests {
-	use super::{pump_reply, PumpLimits, StopReason, WorkerDone, WorkerMsg};
+	use super::{
+		pump_reply, PumpLimits, ReplySender, StopReason, WorkerDone, WorkerMsg, WorkerPulse,
+	};
 	use std::sync::atomic::{AtomicBool, Ordering};
 	use std::sync::{mpsc, Arc};
 	use std::time::{Duration, Instant};
@@ -1473,6 +1544,7 @@ mod pump_tests {
 			rx,
 			&AtomicBool::new(false),
 			&AtomicBool::new(false),
+			&WorkerPulse::default(),
 			&mut on_chunk,
 			PumpLimits::production(),
 		)
@@ -1505,6 +1577,7 @@ mod pump_tests {
 			rx,
 			&AtomicBool::new(false),
 			&abort,
+			&WorkerPulse::default(),
 			&mut |_| {},
 			limits(150, 5_000),
 		)
@@ -1536,6 +1609,7 @@ mod pump_tests {
 			rx,
 			&AtomicBool::new(false),
 			&AtomicBool::new(false),
+			&WorkerPulse::default(),
 			&mut |_| {},
 			limits(300, 5_000),
 		)
@@ -1561,11 +1635,97 @@ mod pump_tests {
 			rx,
 			&AtomicBool::new(false),
 			&AtomicBool::new(false),
+			&WorkerPulse::default(),
 			&mut |_| {},
 			limits(100, 5_000),
 		)
 		.expect("waiting in the queue is not stalling");
 		assert_eq!(done.text, "late");
+	}
+
+	#[test]
+	fn a_request_queued_behind_a_stuck_worker_fails_as_stalled() {
+		// the first request is inside a decode that never returns
+		let pulse = Arc::new(WorkerPulse::default());
+		let (first_tx, first_rx) = mpsc::channel();
+		let stuck = ReplySender {
+			messages: first_tx,
+			pulse: Arc::clone(&pulse),
+		};
+		stuck.send(WorkerMsg::Progress).unwrap();
+		pump_reply(
+			first_rx,
+			&AtomicBool::new(false),
+			&AtomicBool::new(false),
+			&pulse,
+			&mut |_| {},
+			limits(150, 5_000),
+		)
+		.expect_err("the first request stalls");
+
+		// the next one never gets a message of its own. The held sender
+		// answers late, so a missing timeout fails the test, not hangs it
+		let (tx, rx) = mpsc::channel();
+		std::thread::spawn(move || {
+			std::thread::sleep(Duration::from_secs(3));
+			let _ = tx.send(WorkerMsg::Done(Err("never timed out".into())));
+		});
+		let abort = AtomicBool::new(false);
+		let err = pump_reply(
+			rx,
+			&AtomicBool::new(false),
+			&abort,
+			&pulse,
+			&mut |_| {},
+			limits(150, 5_000),
+		)
+		.expect_err("the queued request cannot be served either");
+		assert!(err.contains("stalled"), "unexpected: {err}");
+		assert!(
+			abort.load(Ordering::Relaxed),
+			"the worker drops the request if the decode ever returns"
+		);
+	}
+
+	#[test]
+	fn a_request_queued_behind_a_working_generation_keeps_waiting() {
+		// the generation ahead reports progress for far longer than the
+		// idle timeout, answers, and only then is this request served
+		let pulse = Arc::new(WorkerPulse::default());
+		let (ahead_tx, _ahead_rx) = mpsc::channel();
+		let ahead = ReplySender {
+			messages: ahead_tx,
+			pulse: Arc::clone(&pulse),
+		};
+		ahead.send(WorkerMsg::Progress).unwrap();
+		let (tx, rx) = mpsc::channel();
+		std::thread::spawn(move || {
+			for _ in 0..12 {
+				ahead.send(WorkerMsg::Progress).unwrap();
+				std::thread::sleep(Duration::from_millis(50));
+			}
+			ahead
+				.send(WorkerMsg::Done(Err("generation cancelled".into())))
+				.unwrap();
+			// an idle worker is not a silent one
+			std::thread::sleep(Duration::from_millis(500));
+			tx.send(WorkerMsg::Done(Ok(WorkerDone {
+				text: "next".into(),
+				n_prompt: 1,
+				stop: StopReason::Complete,
+			})))
+			.unwrap();
+		});
+		let done = pump_reply(
+			rx,
+			&AtomicBool::new(false),
+			&AtomicBool::new(false),
+			&pulse,
+			&mut |_| {},
+			limits(300, 5_000),
+		)
+		.expect("a busy worker is not a stuck one");
+		assert_eq!(done.text, "next");
 	}
 
 	#[test]
@@ -1580,6 +1740,7 @@ mod pump_tests {
 			rx,
 			&AtomicBool::new(true),
 			&abort,
+			&WorkerPulse::default(),
 			&mut |_| {},
 			limits(60_000, 200),
 		)
@@ -1616,6 +1777,7 @@ mod pump_tests {
 			rx,
 			&AtomicBool::new(true),
 			&abort,
+			&WorkerPulse::default(),
 			&mut |_| {},
 			PumpLimits::production(),
 		)
@@ -1645,6 +1807,7 @@ mod pump_tests {
 			rx,
 			&AtomicBool::new(true),
 			&abort,
+			&WorkerPulse::default(),
 			&mut |_| {},
 			PumpLimits::production(),
 		)
@@ -1663,6 +1826,7 @@ mod pump_tests {
 			rx,
 			&AtomicBool::new(true),
 			&abort,
+			&WorkerPulse::default(),
 			&mut |_| {},
 			PumpLimits::production(),
 		)
@@ -1681,6 +1845,7 @@ mod pump_tests {
 			rx,
 			&AtomicBool::new(false),
 			&AtomicBool::new(false),
+			&WorkerPulse::default(),
 			&mut |_| {},
 			PumpLimits::production(),
 		)
