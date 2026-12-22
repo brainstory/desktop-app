@@ -162,12 +162,15 @@ impl SttEngine {
 			move || flag.load(Ordering::Relaxed)
 		});
 
-		state
-			.full(params, samples)
-			.map_err(|e| format!("transcription failed: {e}"))?;
+		let run = state.full(params, samples);
+		// Checked BEFORE the run's own result: an abort makes whisper.cpp
+		// fail the encode/decode, so a cancelled run comes back as an
+		// error - which must read as the cancellation it is, not as a
+		// (retryable) transcription failure.
 		if cancel.load(Ordering::Relaxed) {
 			return Err(TRANSCRIPTION_CANCELLED.into());
 		}
+		run.map_err(|e| format!("transcription failed: {e}"))?;
 
 		let n_segments = state.full_n_segments();
 		let mut segments: Vec<String> = Vec::new();
@@ -202,17 +205,41 @@ fn is_speech(segment: &str, no_speech_probability: f32) -> bool {
 		&& !is_hallucination(segment, no_speech_probability)
 }
 
-/// RMS below -55 dBFS (0.00178 full-scale): digital silence, a muted
-/// mic or a bumped cable. Whisper would only hallucinate over it, so
-/// the transcription short-circuits to "" (the UI already says "no
-/// speech was heard"). Pure, for tests.
+/// No quarter second of the recording reaches -55 dBFS RMS (0.00178
+/// full-scale): digital silence, a muted mic or a bumped cable. Whisper
+/// would only hallucinate over it, so the transcription short-circuits
+/// to "" (the UI already says "no speech was heard").
+///
+/// The level is judged per window, on the loudest one, never as one
+/// average over the whole recording: pauses dilute an average (a quiet
+/// sentence in two minutes of waiting reads 15 dB lower than it was
+/// spoken), and this gate runs before voice-activity detection, which
+/// exists precisely so that quiet speech is not dropped. Pure, for tests.
 pub(crate) fn is_silent(samples: &[f32]) -> bool {
-	if samples.is_empty() {
-		return true;
-	}
 	const NEG_55_DBFS: f32 = 0.0017783;
-	let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
-	rms < NEG_55_DBFS
+	/// 250 ms at 16 kHz: about a syllable, so one loud sample (a click)
+	/// spread over it still has to be a real sound to count
+	const WINDOW: usize = 4_000;
+	// half-overlapping windows; a recording shorter than one window is
+	// judged as a whole (its last, shorter window too)
+	let threshold_power = f64::from(NEG_55_DBFS) * f64::from(NEG_55_DBFS);
+	let mut start = 0;
+	while start < samples.len() {
+		let window = &samples[start..samples.len().min(start + WINDOW)];
+		let power = window
+			.iter()
+			.map(|s| f64::from(*s) * f64::from(*s))
+			.sum::<f64>()
+			/ window.len() as f64;
+		if power >= threshold_power {
+			return false;
+		}
+		if start + WINDOW >= samples.len() {
+			break;
+		}
+		start += WINDOW / 2;
+	}
+	true
 }
 
 /// Phrases whisper's training data leaks on silence and noise, whose
@@ -300,7 +327,8 @@ fn whisper_language(locale: &str, english_only: bool) -> String {
 		"iw" => "he",  // deprecated ISO 639 codes some platforms still emit
 		"in" => "id",
 		"ji" => "yi",
-		"jw" => "jv",
+		// Javanese: whisper's table only has the deprecated "jw"
+		"jv" => "jw",
 		other => other,
 	};
 	// A primary language subtag is 2-3 letters; the length check also
@@ -612,10 +640,38 @@ fn shared_client() -> Result<reqwest::Client, String> {
 	Ok(CLIENT.get_or_init(|| client).clone())
 }
 
+/// Drive `work` to completion unless `cancel` is set first: the flag is
+/// polled in short ticks while the future is pending, and once more when
+/// it resolves, so work that finishes just after a cancel is still
+/// reported as cancelled. Dropping `work` on cancel ends the request.
+async fn unless_cancelled<T>(
+	work: impl std::future::Future<Output = T>,
+	cancel: &AtomicBool,
+) -> Result<T, String> {
+	tokio::pin!(work);
+	loop {
+		if cancel.load(Ordering::Relaxed) {
+			return Err(TRANSCRIPTION_CANCELLED.into());
+		}
+		let tick = tokio::time::sleep(std::time::Duration::from_millis(150));
+		tokio::select! {
+			done = &mut work => {
+				if cancel.load(Ordering::Relaxed) {
+					return Err(TRANSCRIPTION_CANCELLED.into());
+				}
+				return Ok(done);
+			}
+			_ = tick => {}
+		}
+	}
+}
+
 /// OpenAI-compatible audio transcription endpoint
 /// (whisper.cpp server, faster-whisper-server, Groq, OpenAI, ...).
-/// `cancel` is polled before the request and while it is in flight, so a
-/// user who cancels a stuck transcription does not wait out the timeout.
+/// `cancel` is polled before the request and while it is in flight - the
+/// upload, the wait for the response and the read of its body - so a
+/// user who cancels a stuck transcription does not wait out the timeout,
+/// and a cancelled call never resolves with a transcript.
 pub async fn transcribe_external(
 	base_url: &str,
 	api_key: &str,
@@ -661,28 +717,21 @@ pub async fn transcribe_external(
 
 	// The upload can stall (server slow, network flaky); cancel is raced
 	// against it in short ticks so the user's click lands promptly.
-	let send = request.send();
-	tokio::pin!(send);
-	let response = loop {
-		if cancel.load(Ordering::Relaxed) {
-			return Err(TRANSCRIPTION_CANCELLED.into());
-		}
-		let tick = tokio::time::sleep(std::time::Duration::from_millis(150));
-		tokio::pin!(tick);
-		tokio::select! {
-			res = &mut send => break res.map_err(|e| format!("request failed: {e}"))?,
-			_ = &mut tick => continue,
-		}
-	};
-	if cancel.load(Ordering::Relaxed) {
-		return Err(TRANSCRIPTION_CANCELLED.into());
-	}
+	let response = unless_cancelled(request.send(), cancel)
+		.await?
+		.map_err(|e| format!("request failed: {e}"))?;
 	if !response.status().is_success() {
 		return Err(format!("external STT error ({})", response.status()));
 	}
 	// Transcripts are at most a few MB; a cap keeps a broken endpoint from
-	// streaming an unbounded "JSON" body into memory.
-	let body = crate::llm::read_body_capped(response, 4 * 1024 * 1024, 60, 120).await;
+	// streaming an unbounded "JSON" body into memory. A server can stall
+	// after its headers just as well as before them, so the body read is
+	// raced against cancel too.
+	let body = unless_cancelled(
+		crate::llm::read_body_capped(response, 4 * 1024 * 1024, 60, 120),
+		cancel,
+	)
+	.await?;
 	let value: serde_json::Value =
 		serde_json::from_str(&body).map_err(|e| format!("invalid STT response: {e}"))?;
 	value["text"]
@@ -795,6 +844,104 @@ mod tests {
 		let _ = release.send(());
 	}
 
+	/// A one-connection HTTP server that reads the request and answers
+	/// with `response`, then keeps the connection open until the returned
+	/// sender is used or dropped.
+	fn serve_once(response: &'static [u8]) -> (u16, std::sync::mpsc::Sender<()>) {
+		use std::io::{Read, Write};
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+		let port = listener.local_addr().expect("addr").port();
+		let (release, held) = std::sync::mpsc::channel::<()>();
+		std::thread::spawn(move || {
+			let (mut stream, _) = listener.accept().expect("accept");
+			// the request is small: wait for its multipart terminator
+			let mut request = Vec::new();
+			let mut buf = [0u8; 4096];
+			while !request.windows(4).any(|w| w == b"--\r\n") {
+				match stream.read(&mut buf) {
+					Ok(0) | Err(_) => break,
+					Ok(n) => request.extend_from_slice(&buf[..n]),
+				}
+			}
+			let _ = stream.write_all(response);
+			let _ = stream.flush();
+			let _ = held.recv_timeout(std::time::Duration::from_secs(10));
+		});
+		(port, release)
+	}
+
+	#[tokio::test]
+	async fn external_transcription_reads_the_transcript() {
+		let (port, _release) = serve_once(
+			b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"text\":\"hello\"}\n",
+		);
+		let cancel = std::sync::atomic::AtomicBool::new(false);
+		let transcript = transcribe_external(
+			&format!("http://127.0.0.1:{port}"),
+			"",
+			"whisper-1",
+			vec![0u8; 64],
+			&cancel,
+		)
+		.await
+		.expect("transcript");
+		assert_eq!(transcript, "hello");
+	}
+
+	#[tokio::test]
+	async fn external_transcription_cancel_ends_a_stalled_response_body() {
+		// headers and the start of a body, then nothing: the request
+		// phase is over, the body read is what hangs
+		let (port, release) = serve_once(
+			b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{\"text\":\"hel",
+		);
+		let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let flipper = cancel.clone();
+		std::thread::spawn(move || {
+			std::thread::sleep(std::time::Duration::from_millis(400));
+			flipper.store(true, std::sync::atomic::Ordering::Relaxed);
+		});
+
+		let started = std::time::Instant::now();
+		let err = transcribe_external(
+			&format!("http://127.0.0.1:{port}"),
+			"",
+			"whisper-1",
+			vec![0u8; 64],
+			&cancel,
+		)
+		.await
+		.expect_err("a cancelled transcription must not succeed");
+		assert!(
+			err.contains(TRANSCRIPTION_CANCELLED),
+			"unexpected error: {err}"
+		);
+		assert!(
+			started.elapsed() < std::time::Duration::from_secs(5),
+			"cancel waited on the body read: {:?}",
+			started.elapsed()
+		);
+		let _ = release.send(());
+	}
+
+	#[tokio::test]
+	async fn work_that_finishes_after_a_cancel_is_still_cancelled() {
+		// the body arrived, but the user had already cancelled: no
+		// transcript may come back
+		let cancel = std::sync::atomic::AtomicBool::new(false);
+		let outcome = super::unless_cancelled(
+			async {
+				cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+				"late transcript"
+			},
+			&cancel,
+		)
+		.await;
+		assert_eq!(outcome, Err(TRANSCRIPTION_CANCELLED.to_string()));
+		let cancel = std::sync::atomic::AtomicBool::new(false);
+		assert_eq!(super::unless_cancelled(async { 7 }, &cancel).await, Ok(7));
+	}
+
 	#[tokio::test]
 	async fn external_transcription_stops_before_a_pre_cancelled_request() {
 		// nothing listens on this port: the pre-check must fire first
@@ -805,6 +952,28 @@ mod tests {
 		assert!(
 			err.contains(TRANSCRIPTION_CANCELLED),
 			"unexpected error: {err}"
+		);
+	}
+
+	#[test]
+	fn the_cancel_token_is_released_with_the_whisper_params() {
+		// every whisper run hands its cancel token to the abort callback;
+		// the (vendored) bindings used to leak that closure, and with it
+		// one token allocation per recording, for the life of the process
+		let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let mut params =
+			whisper_rs::FullParams::new(whisper_rs::SamplingStrategy::Greedy { best_of: 1 });
+		params.set_language(Some("en"));
+		params.set_abort_callback_safe({
+			let flag = std::sync::Arc::clone(&cancel);
+			move || flag.load(std::sync::atomic::Ordering::Relaxed)
+		});
+		assert_eq!(std::sync::Arc::strong_count(&cancel), 2);
+		drop(params);
+		assert_eq!(
+			std::sync::Arc::strong_count(&cancel),
+			1,
+			"the abort closure outlived its params"
 		);
 	}
 
@@ -828,6 +997,29 @@ mod tests {
 		assert!(is_silent(&[0.001; 1000]));
 		assert!(is_silent(&[0.0; 1000]));
 		assert!(is_silent(&[]));
+	}
+
+	#[test]
+	fn sparse_quiet_speech_is_not_averaged_into_silence() {
+		// a low-gain mic: 4 s of speech at about -42 dBFS RMS inside two
+		// minutes of digital silence. Averaged over the whole recording
+		// that is about -57 dBFS - under the gate - yet it is speech
+		let mut samples = vec![0.0f32; 120 * 16_000];
+		for (i, sample) in samples[40 * 16_000..44 * 16_000].iter_mut().enumerate() {
+			*sample = (i as f32 * 0.05).sin() * 0.0112;
+		}
+		let overall = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+		assert!(overall < 0.0017783, "fixture must sit under the old gate");
+		assert!(
+			!is_silent(&samples),
+			"quiet speech between pauses was dropped"
+		);
+		// the same two minutes at a noise floor of -60 dBFS stay silent
+		assert!(is_silent(&vec![0.001f32; 120 * 16_000]));
+		// one bumped-cable click in silence is not a sound either
+		let mut click = vec![0.0f32; 16_000];
+		click[8_000] = 0.05;
+		assert!(is_silent(&click));
 	}
 
 	#[test]
@@ -902,6 +1094,26 @@ mod tests {
 		assert_eq!(f("fil-PH"), "tl", "Filipino");
 		assert_eq!(f("iw-IL"), "he", "deprecated Hebrew code");
 		assert_eq!(f("in-ID"), "id", "deprecated Indonesian code");
+		assert_eq!(f("ji"), "yi", "deprecated Yiddish code");
+		// whisper's table spells Javanese with the deprecated code
+		assert_eq!(f("jv-ID"), "jw", "Javanese");
+		assert_eq!(f("jw-ID"), "jw", "Javanese, deprecated code");
+		// every alias target must be a language whisper knows, or the
+		// alias silently turns the user's choice into auto-detection
+		for (alias, target) in [
+			("nb", "no"),
+			("fil", "tl"),
+			("iw", "he"),
+			("in", "id"),
+			("ji", "yi"),
+			("jv", "jw"),
+		] {
+			assert!(
+				whisper_rs::get_lang_id(target).is_some(),
+				"{alias} maps to {target}, which whisper does not know"
+			);
+			assert_eq!(f(alias), target);
+		}
 		// codes whisper does not know must not reach it (whisper.cpp
 		// rejects an unknown language and the transcription fails):
 		// fall back to auto-detection instead
