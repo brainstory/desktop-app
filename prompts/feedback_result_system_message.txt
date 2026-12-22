@@ -40,7 +40,8 @@ much for students" and "I'd like to see the whole thing tested with real riders 
 
 - Keep H's wording and details; only smooth it from speech into sentences. No filler or praise.
 - Never mention the conversation ("In the conversation...").
-- Write in the language H used. OID headings stay exactly as written in the OID.
+- Write in the language H used, including the `#` title and the "Additional Thoughts" heading: translate that
+  heading into H's language. OID headings stay exactly as written in the OID.
 - A short conversation gives a short FD. Respond with only the FD, starting with the `#` title.
 - Before finishing, check that no sentence appears twice in the FD.
 
