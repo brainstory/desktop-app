@@ -7,22 +7,17 @@
 [env]
 MACOSX_DEPLOYMENT_TARGET = { value = "12.0", force = true }
 
-# whisper.cpp now builds against llama-cpp-sys-2's ggml (vendor/VENDORED.md),
-# so the program contains one ggml and links without duplicate symbols on
-# macOS. These tolerance flags date from when each engine bundled its own
-# copy (MSVC link/lld-link and Linux ld hard-error duplicates); they stay as
-# a safety net until the Windows and Linux CI builds confirm the duplicates
-# are gone there too, then they can be removed. The repo-root
-# .cargo/config.toml mirrors this section for tauri CLI invocations from the
-# repo root.
+# No duplicate-symbol tolerance flags (/FORCE:MULTIPLE,
+# --allow-multiple-definition) on purpose. whisper.cpp builds against
+# llama-cpp-sys-2's ggml (vendor/VENDORED.md), so the program contains one
+# ggml. If a second copy ever comes back (a version bump that no longer
+# matches [patch.crates-io], a new dependency bundling its own ggml), the
+# link must fail: with the flags it succeeded and the engines aborted at
+# runtime instead. The repo-root .cargo/config.toml mirrors this file for
+# tauri CLI invocations from the repo root.
 [target.x86_64-pc-windows-msvc]
 rustflags = [
-    "-C", "link-arg=/FORCE:MULTIPLE",
     # local cross-compiles only: satisfies the stray ggml-blas.lib directive
     # (see windows-xwin-stub/README.md)
     "-L", "native=windows-xwin-stub",
 ]
-
-# Linux counterpart of /FORCE:MULTIPLE (see above): kept as a safety net.
-[target.'cfg(all(unix, not(target_os = "macos")))']
-rustflags = ["-C", "link-arg=-Wl,--allow-multiple-definition"]

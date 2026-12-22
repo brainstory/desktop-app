@@ -221,8 +221,8 @@ jobs:
           if-no-files-found: ignore
 
       # The engine smoke test is the only guard that whisper.cpp and
-      # llama.cpp actually RUN together in one process (the duplicate
-      # ggml symbol tolerance). It needs real model files, so it runs
+      # llama.cpp actually RUN together in one process, on the one ggml
+      # they share. It needs real model files, so it runs
       # here with tiny ones, cached across runs. The key carries the
       # pinned sha256 prefixes below, so changing a pin refetches.
       - name: Restore tiny test models
