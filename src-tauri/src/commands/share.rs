@@ -844,10 +844,15 @@ fn import_parsed(
 			created_at,
 		} => {
 			// Importing the same file twice should be a no-op, not a
-			// duplicate library entry with a colliding share id.
+			// duplicate library entry.
+			let mut new_version = false;
 			if !share_id.is_empty() {
-				if let Some(existing) = db.get_idea_by_share_id(&share_id)? {
-					return import_known_idea(db, existing, &title, &result, &author);
+				let copies = db.get_ideas_by_share_id(&share_id)?;
+				if !copies.is_empty() {
+					match import_known_idea(db, &copies, &title, &result, &author)? {
+						Some(outcome) => return Ok(outcome),
+						None => new_version = true,
+					}
 				}
 			}
 			let id = uuid::Uuid::new_v4().to_string();
@@ -873,6 +878,7 @@ fn import_parsed(
 				"cancelled": false,
 				"kind": "idea",
 				"duplicate": false,
+				"new_version": new_version,
 				"id": id,
 				"title": title,
 				"author": author
@@ -888,26 +894,73 @@ fn import_parsed(
 			reactions,
 			target_sections,
 		} => {
-			let parent = if let Some(parent) = db.get_idea_by_share_id(&target_share_id)? {
-				Some(parent)
-			} else if target_title.is_empty() {
-				None
-			} else {
+			let mut candidates = db.get_ideas_by_share_id(&target_share_id)?;
+			if candidates.is_empty() && !target_title.is_empty() {
 				// Fall back to a title match only when it is unambiguous:
 				// titles are derived and truncated, so collisions are
 				// plausible and attaching feedback to the wrong idea is
 				// worse than a clean refusal.
-				db.find_idea_by_exact_title(&target_title)?
+				candidates.extend(db.find_idea_by_exact_title(&target_title)?);
 			}
-			.ok_or_else(|| {
-				"the original idea for this feedback is not in your library".to_string()
-			})?;
+			if candidates.is_empty() {
+				return Err("the original idea for this feedback is not in your library".into());
+			}
 
-			let title = if title.is_empty() {
-				format!("Feedback: {}", parent.title)
-			} else {
-				title
-			};
+			// Same feedback file twice = no-op, whichever version of the
+			// idea it was attached to. "Same" covers everything the file
+			// carries: a re-export with the same text but a changed
+			// structured document or added reactions is a new version, not
+			// a duplicate to discard.
+			for parent in &candidates {
+				let known = db.get_idea_children(&parent.id)?.into_iter().find(|child| {
+					child.result.as_deref() == Some(result.as_str())
+						&& child.creator_name.as_deref() == Some(author.as_str())
+						&& child.structured_result == structured_result
+				});
+				let Some(existing) = known else {
+					continue;
+				};
+				let stored_reactions = db.get_reactions(&parent.id)?.sections;
+				let reactions_known = place_reactions(
+					reactions.clone(),
+					target_sections.as_deref(),
+					&section_headings(parent),
+				)
+				.iter()
+				.all(|reaction| {
+					stored_reactions.iter().any(|stored| {
+						!stored.mine
+							&& stored.from.as_deref() == Some(author.as_str())
+							&& stored.section_index == reaction.section_index
+							&& stored.emoji == reaction.emoji
+					})
+				});
+				if reactions_known {
+					return Ok(json!({
+						"cancelled": false,
+						"kind": "feedback",
+						"duplicate": true,
+						"id": existing.id,
+						"parent_id": parent.id,
+						"title": feedback_title(title, parent),
+						"author": author,
+					}));
+				}
+			}
+
+			// With several versions of the idea in the library, the
+			// feedback belongs to the one whose sections its author saw;
+			// when none (or the file does not say) it goes to the newest.
+			let seen = target_sections
+				.as_deref()
+				.and_then(|theirs| {
+					candidates
+						.iter()
+						.position(|idea| section_headings(idea) == theirs)
+				})
+				.unwrap_or(0);
+			let parent = candidates.swap_remove(seen);
+			let title = feedback_title(title, &parent);
 			// The reactions index the document their author saw: put them
 			// on the sections of the document as it is here (the parent
 			// may have been edited since it was shared).
@@ -916,39 +969,6 @@ fn import_parsed(
 				target_sections.as_deref(),
 				&section_headings(&parent),
 			);
-			// Same feedback file twice = no-op. "Same" covers everything
-			// the file carries: a re-export with the same text but a
-			// changed structured document or added reactions is a new
-			// version, not a duplicate to discard.
-			let stored_reactions = db.get_reactions(&parent.id)?.sections;
-			let reactions_known = reactions.iter().all(|reaction| {
-				stored_reactions.iter().any(|stored| {
-					!stored.mine
-						&& stored.from.as_deref() == Some(author.as_str())
-						&& stored.section_index == reaction.section_index
-						&& stored.emoji == reaction.emoji
-				})
-			});
-			let duplicate = db
-				.get_idea_children(&parent.id)?
-				.into_iter()
-				.find(|child| {
-					child.result.as_deref() == Some(result.as_str())
-						&& child.creator_name.as_deref() == Some(author.as_str())
-						&& child.structured_result == structured_result
-				})
-				.filter(|_| reactions_known);
-			if let Some(existing) = duplicate {
-				return Ok(json!({
-					"cancelled": false,
-					"kind": "feedback",
-					"duplicate": true,
-					"id": existing.id,
-					"parent_id": parent.id,
-					"title": title,
-					"author": author,
-				}));
-			}
 			if let Some(v) = &structured_result {
 				if v.to_string().len() > MAX_STRUCTURED_BYTES {
 					return Err("feedback document is too large to import".into());
@@ -986,71 +1006,83 @@ fn import_parsed(
 	}
 }
 
-/// A share file whose share id is already in the library. The same
-/// content is a duplicate (a no-op). Different content is a revised
-/// export of the same idea - the share id is stable across exports - and
-/// must not be passed off as "already in your library":
+/// The title a feedback document is stored under: its own, or one
+/// derived from the idea it is about.
+fn feedback_title(title: String, parent: &IdeaItem) -> String {
+	if title.is_empty() {
+		format!("Feedback: {}", parent.title)
+	} else {
+		title
+	}
+}
+
+/// A share file whose share id is already in the library, as `copies`
+/// (newest version first, never empty). The same content as any of them
+/// is a duplicate (a no-op). Different content is a revised export of the
+/// same idea - the share id is stable across exports - and must not be
+/// passed off as "already in your library":
 ///
 /// - the reader's own idea (never imported) stays as it is: their copy
 ///   is the original;
 /// - an imported copy nothing depends on yet is brought up to date in
 ///   place, so it keeps its id and its place in the library;
 /// - an imported copy with feedback, reactions or notes tied to its
-///   sections is left alone, and the import says why instead of
-///   reporting success.
+///   sections is left alone: `Ok(None)` tells the caller to store the
+///   revision as a separate idea next to it, under the same share id (so
+///   feedback on either version still finds its way to the author).
 fn import_known_idea(
 	db: &crate::db::Db,
-	existing: IdeaItem,
+	copies: &[IdeaItem],
 	title: &str,
 	result: &str,
 	author: &str,
-) -> Result<serde_json::Value, String> {
-	let outcome = |duplicate: bool, updated: bool, title: &str| {
-		json!({
+) -> Result<Option<serde_json::Value>, String> {
+	let outcome = |copy: &IdeaItem, updated: bool, title: &str| {
+		Some(json!({
 			"cancelled": false,
 			"kind": "idea",
-			"duplicate": duplicate,
+			"duplicate": !updated,
 			"updated": updated,
-			"id": existing.id,
+			"id": copy.id,
 			"title": title,
 			"author": author,
-		})
+		}))
 	};
-	let same_result = existing.result.as_deref().unwrap_or("") == result;
-	let Some(known_author) = existing.creator_name.as_deref() else {
-		// the reader's own idea
-		return Ok(outcome(true, false, &existing.title));
-	};
-	if same_result && existing.title == title {
-		return Ok(outcome(true, false, &existing.title));
+	let same_result = |copy: &IdeaItem| copy.result.as_deref().unwrap_or("") == result;
+	if let Some(known) = copies.iter().find(|copy| {
+		// the reader's own idea, or a version they already have
+		copy.creator_name.is_none() || (same_result(copy) && copy.title == title)
+	}) {
+		return Ok(outcome(known, false, &known.title));
 	}
+	let Some(newest) = copies.first() else {
+		return Ok(None);
+	};
+	let known_author = newest.creator_name.as_deref().unwrap_or_default();
 	if known_author != author {
 		return Err(format!(
 			"This file is from {author}, but the idea it updates (\"{}\") is in your library from {known_author}. Nothing was changed.",
-			existing.title
+			newest.title
 		));
 	}
-	if !same_result {
-		let has_dependents = existing.notes.is_some()
-			|| !db.get_reactions(&existing.id)?.sections.is_empty()
+	if !same_result(newest) {
+		let has_dependents = newest.notes.is_some()
+			|| !db.get_reactions(&newest.id)?.sections.is_empty()
 			|| db
-				.get_idea_children(&existing.id)?
+				.get_idea_children(&newest.id)?
 				.iter()
 				.any(|child| child.r#type.as_deref() != Some(IdeaType::Continuation.as_str()));
 		if has_dependents {
-			return Err(format!(
-				"This file holds a different version of \"{}\", which is already in your library. Your copy was not replaced because it has feedback, reactions or notes tied to its sections.",
-				existing.title
-			));
+			return Ok(None);
 		}
 		// (re-checked inside the transaction; a dependent added in
 		// between surfaces as its error)
-		db.set_idea_result_checked(&existing.id, result, None)?;
+		db.set_idea_result_checked(&newest.id, result, None)?;
 	}
-	if existing.title != title {
-		db.update_idea(&existing.id, Some(title), None, None, None)?;
+	if newest.title != title {
+		db.update_idea(&newest.id, Some(title), None, None, None)?;
 	}
-	Ok(outcome(false, true, title))
+	Ok(outcome(newest, true, title))
 }
 
 #[cfg(test)]
@@ -1166,23 +1198,98 @@ mod tests {
 	}
 
 	#[test]
-	fn a_revised_export_never_replaces_a_copy_with_work_tied_to_it() {
+	fn a_revised_export_is_added_next_to_a_copy_with_work_tied_to_it() {
 		let (db, _dir) = temp_db("revised-dependents");
 		let first =
 			import_parsed(&db, revised_share("share-1", "Ada", "Plan", SECTIONED)).expect("first");
-		let id = first["id"].as_str().unwrap().to_string();
-		// the reader reacted to a section of the version they have
-		db.toggle_section_reaction(&id, 2, "👍").unwrap();
+		assert_eq!(first["new_version"], false);
+		let old = first["id"].as_str().unwrap().to_string();
+		// the reader reacted to a section and gave feedback on the
+		// version they have
+		db.toggle_section_reaction(&old, 2, "👍").unwrap();
+		db.insert_idea(crate::db::NewIdea {
+			id: "my-feedback",
+			title: "Thoughts",
+			idea_type: IdeaType::Feedback,
+			result: "nice",
+			metadata: &serde_json::json!({}),
+			parent_idea_id: Some(&old),
+			..Default::default()
+		})
+		.expect("feedback");
 
-		let err = import_parsed(&db, revised_share("share-1", "Ada", "Plan", "## rewritten"))
-			.expect_err("must not report success or 'already in your library'");
-		assert!(err.contains("different version"), "unexpected: {err}");
-		assert!(err.contains("not replaced"), "unexpected: {err}");
-		assert_eq!(
-			db.get_idea(&id).unwrap().unwrap().result.as_deref(),
-			Some(SECTIONED),
-			"the copy the reaction belongs to is untouched"
-		);
+		let second = import_parsed(&db, revised_share("share-1", "Ada", "Plan", "## v2"))
+			.expect("the revision is readable without deleting the old copy");
+		assert_eq!(second["duplicate"], false);
+		assert_eq!(second["new_version"], true);
+		let new = second["id"].as_str().unwrap().to_string();
+		assert_ne!(new, old);
+		let result = |id: &str| db.get_idea(id).unwrap().unwrap().result;
+		assert_eq!(result(&new).as_deref(), Some("## v2"));
+		assert_eq!(result(&old).as_deref(), Some(SECTIONED), "untouched");
+		assert_eq!(db.get_idea_children(&old).unwrap().len(), 1);
+		assert_eq!(db.get_reactions(&old).unwrap().sections.len(), 1);
+		// feedback on the new version still names the author's idea
+		assert_eq!(db.get_share_id(&new).unwrap().as_deref(), Some("share-1"));
+
+		// either file again is a duplicate of its own version
+		for (content, id) in [(SECTIONED, &old), ("## v2", &new)] {
+			let again = import_parsed(&db, revised_share("share-1", "Ada", "Plan", content))
+				.expect("duplicate");
+			assert_eq!(again["duplicate"], true, "{again}");
+			assert_eq!(again["id"], id.as_str());
+		}
+
+		// the next revision updates the newest version, which nothing
+		// depends on, instead of piling up a third
+		let third =
+			import_parsed(&db, revised_share("share-1", "Ada", "Plan", "## v3")).expect("third");
+		assert_eq!(third["updated"], true);
+		assert_eq!(third["id"], new.as_str());
+		assert_eq!(result(&new).as_deref(), Some("## v3"));
+		assert_eq!(result(&old).as_deref(), Some(SECTIONED));
+	}
+
+	#[test]
+	fn feedback_goes_to_the_version_its_author_saw_and_dedupes_across_versions() {
+		let (db, _dir) = temp_db("feedback-versions");
+		let import_idea = |result: &str| {
+			let done = import_parsed(&db, revised_share("share-1", "Ada", "Plan", result))
+				.expect("import idea");
+			done["id"].as_str().unwrap().to_string()
+		};
+		let feedback = |text: &str, sections: Option<&[&str]>| {
+			let mut share = feedback_share("share-1", "Plan");
+			if let SharePayload::Feedback {
+				result,
+				target_sections,
+				..
+			} = &mut share.payload
+			{
+				*result = text.into();
+				*target_sections = sections.map(headings);
+			}
+			import_parsed(&db, share).expect("import feedback")
+		};
+		let old = import_idea(SECTIONED);
+		let first = feedback("early", None);
+		assert_eq!(first["parent_id"], old.as_str());
+		let new = import_idea("# T\n\n## Three\nc");
+		assert_ne!(new, old);
+
+		// the first file again: known, though it sits on the old version
+		let again = feedback("early", None);
+		assert_eq!(again["duplicate"], true, "{again}");
+		assert_eq!(again["id"], first["id"]);
+		assert_eq!(again["parent_id"], old.as_str());
+
+		// written about the old version's sections: attached to it
+		let old_sections = super::section_headings(&db.get_idea(&old).unwrap().unwrap());
+		let old_sections: Vec<&str> = old_sections.iter().map(String::as_str).collect();
+		let late = feedback("late", Some(&old_sections));
+		assert_eq!(late["parent_id"], old.as_str());
+		// no telling which version: the newest
+		assert_eq!(feedback("unknown", None)["parent_id"], new.as_str());
 	}
 
 	#[test]

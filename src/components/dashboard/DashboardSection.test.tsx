@@ -129,6 +129,29 @@ describe("DashboardSection", () => {
 		expect(screen.getByRole("link", { name: "Open" })).toHaveAttribute("href", "/idea?id=imp2");
 	});
 
+	it("says when an import was added as a new version next to the earlier copy", async () => {
+		const user = userEvent.setup();
+		mockBase({
+			import_share: () => ({
+				cancelled: false,
+				kind: "idea",
+				duplicate: false,
+				new_version: true,
+				id: "v2",
+				title: "Plan",
+				author: "Ada"
+			})
+		});
+		render(<DashboardSection />);
+		await user.click(
+			await screen.findByRole("button", { name: "Import shared idea or feedback" })
+		);
+		expect(
+			await screen.findByText(/Imported a new version of "Plan" from Ada.*earlier copy/)
+		).toBeInTheDocument();
+		expect(screen.getByRole("link", { name: "Open" })).toHaveAttribute("href", "/idea?id=v2");
+	});
+
 	it("reports a duplicate import and links to what is already there", async () => {
 		const user = userEvent.setup();
 		mockBase({

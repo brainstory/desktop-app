@@ -128,7 +128,9 @@ function DashboardSectionInner() {
 					true,
 					res.kind === "feedback"
 						? `Imported feedback from ${res.author}`
-						: `Imported "${res.title}" from ${res.author}`,
+						: res.new_version
+							? `Imported a new version of "${res.title}" from ${res.author}. Your earlier copy is still in your library.`
+							: `Imported "${res.title}" from ${res.author}`,
 					action
 				);
 				refreshAfterImport(action);

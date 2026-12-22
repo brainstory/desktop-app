@@ -62,6 +62,7 @@ export const ImportShareResultSchema = v.object({
 	cancelled: v.boolean(),
 	kind: v.optional(v.string()),
 	duplicate: v.optional(v.boolean()),
+	new_version: v.optional(v.boolean()),
 	id: v.optional(v.string()),
 	parent_id: v.optional(v.string()),
 	title: v.optional(v.string()),

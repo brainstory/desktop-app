@@ -916,22 +916,27 @@ impl Db {
 		Ok(Some(idea))
 	}
 
-	/// Find an idea by its share id (used when importing feedback that
-	/// references an exported idea). `Ok(None)` means genuinely absent; a
-	/// read failure is an Err so "not found" and "broken" stay distinct.
-	pub fn get_idea_by_share_id(&self, share_id: &str) -> Result<Option<IdeaItem>, String> {
+	/// Every idea a share id stands for, newest version first (used by
+	/// the share import). Usually one; a revision imported next to a copy
+	/// that already has feedback shares its id (see `import_known_idea`).
+	/// An empty list means genuinely absent; a read failure is an Err so
+	/// "not found" and "broken" stay distinct.
+	pub fn get_ideas_by_share_id(&self, share_id: &str) -> Result<Vec<IdeaItem>, String> {
 		let conn = self.lock();
-		conn.query_row(
-			&format!(
-				"SELECT {} FROM ideas WHERE share_id = ?1 OR id = ?1 ORDER BY share_id IS NULL",
+		let mut stmt = conn
+			.prepare(&format!(
+				"SELECT {} FROM ideas WHERE share_id = ?1 OR id = ?1
+				 ORDER BY share_id IS NULL, rowid DESC",
 				Self::IDEA_COLS
-			),
-			params![share_id],
-			Self::row_to_idea,
-		)
-		.optional()
-		.map_err(|e| format!("failed to look up the shared idea: {e}"))
-		.map(|row| row.map(|(_, idea)| idea))
+			))
+			.map_err(|e| format!("failed to look up the shared idea: {e}"))?;
+		let ideas = stmt
+			.query_map(params![share_id], Self::row_to_idea)
+			.map_err(|e| format!("failed to look up the shared idea: {e}"))?
+			.map(|row| row.map(|(_, idea)| idea))
+			.collect::<Result<Vec<_>, _>>()
+			.map_err(|e| format!("failed to look up the shared idea: {e}"))?;
+		Ok(ideas)
 	}
 
 	/// Root ideas whose title matches exactly, for the feedback import's

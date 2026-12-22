@@ -12,6 +12,9 @@ export interface ImportShareResult {
 	cancelled: boolean;
 	kind?: string;
 	duplicate?: boolean;
+	/** a revision stored next to an earlier copy that has feedback,
+	 * reactions or notes */
+	new_version?: boolean;
 	id?: string;
 	parent_id?: string;
 	title?: string;
