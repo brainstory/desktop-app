@@ -291,7 +291,7 @@ describe("useVoiceCapture", () => {
 		expect(callsTo("stop_voice_capture")).toHaveLength(1);
 	});
 
-	it("a stop after the teardown released the device only resets the UI", async () => {
+	it("leaves the recording state and says so when the page survives the teardown", async () => {
 		mockInvoke({
 			start_voice_capture: () => null,
 			stop_voice_capture: () => new ArrayBuffer(0)
@@ -301,11 +301,29 @@ describe("useVoiceCapture", () => {
 		await act(async () => {
 			window.dispatchEvent(new Event("pagehide"));
 		});
-		await act(() => result.current.toggleRecording());
-		// no second stop that the backend would reject as "not recording"
-		expect(callsTo("stop_and_transcribe")).toHaveLength(0);
-		expect(callbacks.onTranscriptionError).not.toHaveBeenCalled();
+		// no clock running over a released microphone, and not silently
 		expect(result.current.isRecording).toBe(false);
+		expect(result.current.status).toBe("idle");
+		expect(callbacks.onTranscriptionError).toHaveBeenCalledTimes(1);
+		expect(callbacks.onTranscriptionError).toHaveBeenCalledWith("not recording");
+		// a second signal has nothing more to report
+		await act(async () => {
+			window.dispatchEvent(new Event("pagehide"));
+		});
+		expect(callbacks.onTranscriptionError).toHaveBeenCalledTimes(1);
+		// the next press records again; no stop the backend would reject
+		await act(() => result.current.toggleRecording());
+		expect(callsTo("stop_and_transcribe")).toHaveLength(0);
+		expect(callsTo("start_voice_capture")).toHaveLength(2);
+		expect(result.current.isRecording).toBe(true);
+	});
+
+	it("reports nothing on a pagehide while no recording is running", async () => {
+		const { callbacks } = renderCapture();
+		await act(async () => {
+			window.dispatchEvent(new Event("pagehide"));
+		});
+		expect(callbacks.onTranscriptionError).not.toHaveBeenCalled();
 	});
 
 	it("releases the mic when the start resolves after pagehide", async () => {
@@ -315,7 +333,7 @@ describe("useVoiceCapture", () => {
 			start_voice_capture: () => new Promise((res) => (started = res)),
 			stop_voice_capture: () => new ArrayBuffer(0)
 		});
-		const { result } = renderCapture();
+		const { result, callbacks } = renderCapture();
 		let toggling!: Promise<void>;
 		act(() => {
 			toggling = result.current.toggleRecording();
@@ -328,6 +346,9 @@ describe("useVoiceCapture", () => {
 		// stopped right away, not armed as a 4-minute recording on a
 		// page that is already going away
 		expect(callsTo("stop_voice_capture")).toHaveLength(1);
+		// and not left at "starting mic..." should the page stay
+		expect(result.current.status).toBe("idle");
+		expect(callbacks.onTranscriptionError).toHaveBeenCalledWith("not recording");
 		await act(() => vi.advanceTimersByTimeAsync(300_000));
 		expect(callsTo("stop_voice_capture")).toHaveLength(1);
 	});

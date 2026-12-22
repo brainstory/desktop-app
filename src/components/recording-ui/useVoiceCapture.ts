@@ -134,6 +134,14 @@ export function useVoiceCapture(options: {
 		}
 	}, []);
 
+	/** The page teardown took the microphone away while this recorder is
+	 * still on screen: leave the recording state and say so. */
+	const reportTornDown = useCallback((): void => {
+		callbacksRef.current.setIsRecording(false);
+		setStatus("idle");
+		callbacksRef.current.onTranscriptionError(NOT_RECORDING);
+	}, []);
+
 	// If the component goes away mid-recording (user ends the chat),
 	// stop the timer and release the Rust-side microphone.
 	useEffect(() => {
@@ -150,11 +158,21 @@ export function useVoiceCapture(options: {
 	// outright); pagehide is the browser's own "this page is going away"
 	// signal, so it gets the same best-effort teardown (see
 	// teardownRecording for the native backstop).
+	//
+	// The signal can also be sent to a page that then stays (the updater
+	// lets the page save before an install, and the install can fail), so
+	// a recording ended here is reported like any other that stopped
+	// underneath the person, instead of leaving a running clock over a
+	// dead microphone.
 	useEffect(() => {
-		const onPageHide = () => teardownRecording();
+		const onPageHide = () => {
+			const wasRecording = activeRecordingRef.current;
+			teardownRecording();
+			if (wasRecording) reportTornDown();
+		};
 		window.addEventListener("pagehide", onPageHide);
 		return () => window.removeEventListener("pagehide", onPageHide);
-	}, [teardownRecording]);
+	}, [teardownRecording, reportTornDown]);
 
 	/** Run one transcription attempt and report its outcome - unless the
 	 * recorder is gone or the attempt was abandoned meanwhile (a
@@ -189,8 +207,8 @@ export function useVoiceCapture(options: {
 		}
 		callbacksRef.current.setIsRecording(false);
 		setStatus("idle");
-		// already stopped (a second stop, or the page teardown released
-		// the device): nothing to send to the backend
+		// already stopped (a second press before the first one rendered):
+		// nothing to send to the backend
 		if (!activeRecordingRef.current) return;
 		activeRecordingRef.current = false;
 		await runTranscription(() => invokeCommand("stopAndTranscribe"));
@@ -248,6 +266,7 @@ export function useVoiceCapture(options: {
 				// no active recording, so release the mic now
 				// instead of arming the 4-minute timer
 				invokeCommand("stopVoiceCapture").catch(() => {});
+				if (mountedRef.current) reportTornDown();
 				return;
 			}
 			activeRecordingRef.current = true;
@@ -276,7 +295,7 @@ export function useVoiceCapture(options: {
 			startingRef.current = false;
 			setMicStarting(false);
 		}
-	}, [isRecording, stopAndTranscribe, endLostRecording, maxDurationMs]);
+	}, [isRecording, stopAndTranscribe, endLostRecording, reportTornDown, maxDurationMs]);
 
 	const retryAfterPermissionError = useCallback(() => {
 		setMicPermissionDenied(false);

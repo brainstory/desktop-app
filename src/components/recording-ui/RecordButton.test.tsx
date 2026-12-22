@@ -482,6 +482,24 @@ describe("RecordButton", () => {
 			vi.mocked(console.error).mockRestore();
 		});
 
+		it("releases the session when a pagehide ends the recording on a page that stays", async () => {
+			vi.spyOn(console, "error").mockImplementation(() => {});
+			mockInvoke({ start_voice_capture: () => null, stop_voice_capture: wav });
+			const { props } = renderRecorder();
+			fireEvent.click(screen.getByRole("button", { name: "Start recording" }));
+			await act(async () => {});
+			await act(async () => {
+				window.dispatchEvent(new Event("pagehide"));
+			});
+			expect(screen.getByRole("alert")).toHaveTextContent(
+				"The recording had already stopped"
+			);
+			expect(screen.getByRole("button", { name: "Start recording" })).toBeInTheDocument();
+			// what frees Finish, skip and edit in the session reducer
+			expect(props.setIsTranscribing).toHaveBeenLastCalledWith(false);
+			vi.mocked(console.error).mockRestore();
+		});
+
 		it("hands the transcript over before reporting the transcription as over", async () => {
 			// the parent tells a spoken message from a typed one by the
 			// transcription still being open when the message arrives,
