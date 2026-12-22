@@ -18,6 +18,28 @@ const MAX_STRUCTURED_BYTES: usize = 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 64 * 1024;
 const MAX_NOTE_BYTES: usize = 16 * 1024;
 const MAX_SURVEY_BYTES: usize = 64 * 1024;
+/// Longest idea title, in characters. Share files refuse a longer one on
+/// import, so nothing longer is stored here either: an idea that can be
+/// created must also be shareable.
+pub(crate) const MAX_TITLE_CHARS: usize = 200;
+
+/// `title` cut to [`MAX_TITLE_CHARS`] (for derived titles, where a long
+/// heading is not an error).
+pub(crate) fn cap_title(title: &str) -> String {
+	title.chars().take(MAX_TITLE_CHARS).collect()
+}
+
+/// An explicitly given title (a rename) must fit: silently cutting what
+/// the person typed would be worse than saying so.
+fn ensure_title_fits(title: &str) -> Result<(), String> {
+	let length = title.chars().count();
+	if length > MAX_TITLE_CHARS {
+		return Err(format!(
+			"the title is too long ({length} characters, at most {MAX_TITLE_CHARS} accepted)"
+		));
+	}
+	Ok(())
+}
 
 fn ensure_within(field: &str, value: &str, max: usize) -> Result<(), String> {
 	if value.len() > max {
@@ -233,8 +255,16 @@ pub async fn test_input_device() -> Result<serde_json::Value, String> {
 		if crate::voice::is_capturing() {
 			return Err("a recording is in progress".into());
 		}
-		crate::voice::start_capture()?;
+		// The test owns its capture only within the page generation it
+		// started under: a page load during the two seconds abandons the
+		// test capture and bumps the generation, and whatever records
+		// after that belongs to the new page.
+		let generation = crate::voice::current_page_generation();
+		crate::voice::start_capture_for(generation)?;
 		std::thread::sleep(std::time::Duration::from_millis(2_000));
+		if !mic_test_may_stop(generation, crate::voice::current_page_generation()) {
+			return Err("the microphone test was interrupted".into());
+		}
 		let wav = crate::voice::stop_capture()?;
 		let samples = crate::stt::wav_to_samples(&wav)?;
 		let peak = samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
@@ -243,6 +273,15 @@ pub async fn test_input_device() -> Result<serde_json::Value, String> {
 	})
 	.await
 	.map_err(|e| e.to_string())?
+}
+
+/// Whether the microphone test may stop the current capture: only while
+/// the page generation it started under is still the current one. After
+/// a page load the test's own capture is already gone (abandoned), and
+/// `stop_capture` - which reads the generation when it is called - would
+/// take a recording the new page started in the meantime.
+fn mic_test_may_stop(started_under: u64, current: u64) -> bool {
+	started_under == current
 }
 
 /// Replace an idea's summary with a manually edited one. The structured
@@ -344,33 +383,68 @@ pub async fn create_idea(
 		// (The parent's existence is verified inside insert_idea's
 		// transaction, so a concurrent delete can't create an orphan.)
 
-		let title = if !result.is_empty() {
-			title_from_result(&result)
-		} else {
-			draft_title(&transcript)
-		};
-		if idea_type == IdeaType::DailyIntent {
-			state
-				.db
-				.create_daily_intent_idea(&id, &title, &result, &transcript, &metadata)?;
-		} else {
-			state.db.insert_idea(crate::db::NewIdea {
+		store_new_idea(
+			&state.db,
+			NewIdeaFields {
 				id: &id,
-				title: &title,
 				idea_type,
 				result: &result,
-				structured_result: None,
 				transcript: &transcript,
 				metadata: &metadata,
 				parent_idea_id: parent_idea_id.as_deref(),
 				log_id: log_id.as_deref(),
-				..Default::default()
-			})?;
-		}
+			},
+		)?;
 
 		Ok(serde_json::json!({ "id": id }))
 	})
 	.await
+}
+
+/// What `create_idea` stores, after its size checks.
+struct NewIdeaFields<'a> {
+	id: &'a str,
+	idea_type: IdeaType,
+	result: &'a str,
+	transcript: &'a [crate::types::ChatMessage],
+	metadata: &'a serde_json::Value,
+	parent_idea_id: Option<&'a str>,
+	log_id: Option<&'a str>,
+}
+
+/// Derive the title and insert the idea. A daily intent goes through its
+/// own insert (idea + daily row in one transaction) and carries the log
+/// it was started from like every other idea: the log normally exists
+/// first, so this insert is where that link is written.
+fn store_new_idea(db: &crate::db::Db, idea: NewIdeaFields<'_>) -> Result<(), String> {
+	let title = if !idea.result.is_empty() {
+		title_from_result(idea.result)
+	} else {
+		draft_title(idea.transcript)
+	};
+	if idea.idea_type == IdeaType::DailyIntent {
+		db.create_daily_intent_idea_for_log(
+			idea.id,
+			&title,
+			idea.result,
+			idea.transcript,
+			idea.metadata,
+			idea.log_id,
+		)
+	} else {
+		db.insert_idea(crate::db::NewIdea {
+			id: idea.id,
+			title: &title,
+			idea_type: idea.idea_type,
+			result: idea.result,
+			structured_result: None,
+			transcript: idea.transcript,
+			metadata: idea.metadata,
+			parent_idea_id: idea.parent_idea_id,
+			log_id: idea.log_id,
+			..Default::default()
+		})
+	}
 }
 
 #[tauri::command]
@@ -383,6 +457,9 @@ pub async fn update_idea(
 	structured_result: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
 	run_blocking_write(app, "update idea", move |state| {
+		if let Some(t) = &title {
+			ensure_title_fits(t)?;
+		}
 		if let Some(r) = &result {
 			ensure_within("result", r, MAX_RESULT_BYTES)?;
 		}
@@ -629,7 +706,8 @@ fn title_from_result(result: &str) -> String {
 		if let Some(stripped) = trimmed.strip_prefix("#") {
 			let title = stripped.trim_start_matches('#').trim();
 			if !title.is_empty() {
-				return title.to_string();
+				// a heading can be a whole paragraph; a title cannot
+				return cap_title(title);
 			}
 		}
 	}
@@ -645,7 +723,11 @@ fn title_from_result(result: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-	use super::{draft_title, enabled_log_ids, ensure_within, title_for_update, title_from_result};
+	use super::{
+		draft_title, enabled_log_ids, ensure_title_fits, ensure_within, mic_test_may_stop,
+		store_new_idea, title_for_update, title_from_result, NewIdeaFields, MAX_TITLE_CHARS,
+	};
+	use crate::types::IdeaType;
 	use crate::AppState;
 
 	fn state() -> (AppState, tempfile::TempDir) {
@@ -749,6 +831,73 @@ mod tests {
 		let title = title_from_result(&sixty_a);
 		assert_eq!(title.chars().count(), 60, "first line capped at 60 chars");
 		assert!(title.starts_with('a'));
+	}
+
+	#[test]
+	fn titles_never_exceed_what_a_share_file_may_carry() {
+		// a heading that is a whole paragraph is cut, not stored whole
+		let long_heading = format!("# {}\n\nbody", "h".repeat(500));
+		assert_eq!(
+			title_from_result(&long_heading).chars().count(),
+			MAX_TITLE_CHARS
+		);
+		// multi-byte characters are counted as characters
+		let wide = format!("# {}", "\u{00e9}".repeat(300));
+		assert_eq!(title_from_result(&wide).chars().count(), MAX_TITLE_CHARS);
+		// the finish path derives its title the same way
+		assert_eq!(
+			title_for_update(None, Some(&long_heading), None)
+				.expect("derived")
+				.chars()
+				.count(),
+			MAX_TITLE_CHARS
+		);
+		// an explicit rename is refused, with the limit named
+		assert!(ensure_title_fits(&"t".repeat(MAX_TITLE_CHARS)).is_ok());
+		let err = ensure_title_fits(&"t".repeat(MAX_TITLE_CHARS + 1)).expect_err("too long");
+		assert!(err.contains("201 characters"), "{err}");
+		assert!(err.contains("200"), "{err}");
+	}
+
+	#[test]
+	fn a_daily_intent_started_after_its_log_keeps_the_log_link() {
+		// the normal order: the log is filled in first, then the session
+		let (state, _dir) = state();
+		let metadata = serde_json::json!({});
+		let idea = |id: &'static str, idea_type| NewIdeaFields {
+			id,
+			idea_type,
+			result: "",
+			transcript: &[],
+			metadata: &metadata,
+			parent_idea_id: None,
+			log_id: Some("log-1"),
+		};
+		store_new_idea(&state.db, idea("intent", IdeaType::DailyIntent)).expect("intent");
+		store_new_idea(&state.db, idea("plain", IdeaType::Original)).expect("original");
+		// nothing reads the column through the API yet: check the row
+		let conn = rusqlite::Connection::open(_dir.path().join("t.db")).expect("open");
+		for id in ["intent", "plain"] {
+			let log_id: Option<String> = conn
+				.query_row("SELECT log_id FROM ideas WHERE id = ?1", [id], |row| {
+					row.get(0)
+				})
+				.expect("row");
+			assert_eq!(log_id.as_deref(), Some("log-1"), "{id} lost its log link");
+		}
+		// and it is today's intent, as before
+		assert_eq!(
+			state.db.get_daily_status().expect("status").intent_idea_id,
+			Some("intent".to_string())
+		);
+	}
+
+	#[test]
+	fn the_mic_test_only_stops_a_capture_of_its_own_page_generation() {
+		assert!(mic_test_may_stop(7, 7));
+		// a page load in between abandoned the test capture: whatever is
+		// recording now is the new page's
+		assert!(!mic_test_may_stop(7, 8));
 	}
 
 	#[test]
