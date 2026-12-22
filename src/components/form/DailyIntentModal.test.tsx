@@ -241,7 +241,7 @@ describe("DailyIntentModal load and save failures", () => {
 		expect(screen.getByRole("switch", { name: "Stretched?" })).not.toBeChecked();
 	});
 
-	it("ignores a save that settles after the modal closed", async () => {
+	it("stays open while a save is pending, then closes and reports the log id", async () => {
 		const user = userEvent.setup();
 		const save = deferred<{ id: string }>();
 		const onClose = vi.fn();
@@ -256,16 +256,62 @@ describe("DailyIntentModal load and save failures", () => {
 		await user.click(screen.getByRole("button", { name: "Submit" }));
 		expect(screen.getByRole("button", { name: "Saving" })).toBeDisabled();
 
-		// close while the save is still pending
+		// Escape, the close button and the backdrop all wait for the save:
+		// its outcome would otherwise land where nobody sees it
 		await pressEscape();
-		expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-		expect(onClose).toHaveBeenCalledTimes(1);
+		await user.click(screen.getByRole("button", { name: "Close modal" }));
+		expect(screen.getByRole("dialog")).toBeInTheDocument();
+		expect(onClose).not.toHaveBeenCalled();
 
-		// the late success must not re-invoke close or set a log id
-		save.resolve({ id: "log1" });
-		await new Promise((r) => setTimeout(r, 0));
+		await act(async () => save.resolve({ id: "log1" }));
+		await waitFor(() => expect(setLogId).toHaveBeenCalledWith("log1"));
 		expect(onClose).toHaveBeenCalledTimes(1);
-		expect(setLogId).not.toHaveBeenCalled();
+		expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+	});
+
+	it("keeps a failed save's error on screen when Escape was pressed meanwhile", async () => {
+		const user = userEvent.setup();
+		const save = deferred<{ id: string }>();
+		const onClose = vi.fn();
+		mockInvoke({
+			get_log_questions: () => ({ log: questions }),
+			submit_log: () => save.promise
+		});
+		render(<Host onClose={onClose} />);
+		await openModal(user);
+		await screen.findByRole("switch", { name: "Slept well?" });
+		await user.click(screen.getByRole("button", { name: "Submit" }));
+		await pressEscape();
+		await act(async () => save.reject(new Error("database is locked")));
+		expect(await screen.findByRole("alert")).toHaveTextContent("database is locked");
+		expect(onClose).not.toHaveBeenCalled();
+		// once the save settled, closing works again
+		await pressEscape();
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
+	it("still reports the log id when the modal was removed while saving", async () => {
+		const user = userEvent.setup();
+		const save = deferred<{ id: string }>();
+		const onClose = vi.fn();
+		const setLogId = vi.fn();
+		mockInvoke({
+			get_log_questions: () => ({ log: questions }),
+			submit_log: () => save.promise
+		});
+		const view = render(<DailyIntentModal onClose={onClose} setLogId={setLogId} />);
+		await screen.findByRole("switch", { name: "Slept well?" });
+		await user.click(screen.getByRole("button", { name: "Submit" }));
+
+		// the parent took the modal away (not through its close paths)
+		view.rerender(<p>chat</p>);
+		expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+		// the log IS stored: the parent must learn its id, or the session
+		// stays unlinked and asks for a log that already exists
+		await act(async () => save.resolve({ id: "log1" }));
+		await waitFor(() => expect(setLogId).toHaveBeenCalledWith("log1"));
+		expect(onClose).not.toHaveBeenCalled();
 	});
 
 	it("ignores a load that settles after the modal closed", async () => {

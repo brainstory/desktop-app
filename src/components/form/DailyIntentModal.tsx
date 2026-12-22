@@ -85,8 +85,11 @@ export default function DailyIntentModal({ setLogId, onClose }: DailyIntentModal
 		setIsSaving(true);
 		submitDailyLogQuestionsApi(logItems)
 			.then((logId) => {
-				if (!isMountedRef.current) return; // closed while saving
-				onClose();
+				// The log IS stored: the parent has to learn its id even if
+				// the modal went away meanwhile, or the session stays
+				// unlinked and still asks for a log that already exists
+				// (filling it in again would insert a second one).
+				if (isMountedRef.current) onClose();
 				setLogId(logId);
 			})
 			.catch((err) => {
@@ -121,7 +124,13 @@ export default function DailyIntentModal({ setLogId, onClose }: DailyIntentModal
 		};
 	}, []);
 
-	const requestClose = () => dialogRef.current?.close();
+	// Closing waits for a pending save: its outcome (the success that
+	// links the log, or the error with the answers kept for a retry)
+	// would otherwise land where nobody sees it.
+	const requestClose = () => {
+		if (isSavingRef.current) return;
+		dialogRef.current?.close();
+	};
 
 	return (
 		<dialog
@@ -129,8 +138,12 @@ export default function DailyIntentModal({ setLogId, onClose }: DailyIntentModal
 			aria-label="Daily Intent Log"
 			onClose={onClose}
 			// Escape synthesizes cancel; closing through the dialog keeps
-			// one close path
-			onCancel={requestClose}
+			// one close path. The default action would close regardless,
+			// so it is prevented and requestClose decides.
+			onCancel={(e) => {
+				e.preventDefault();
+				requestClose();
+			}}
 			className="bg-transparent p-0 max-w-none w-auto"
 		>
 			{/* the visual + click-dismiss backdrop, inside the dialog so
