@@ -170,13 +170,17 @@ impl CaptureSink {
 	}
 }
 
+/// A running cpal stream, held only to be dropped: that stops the device,
+/// which can take a moment - so never drop one under the slot lock.
+type DeviceStream = Box<dyn Send>;
+
 struct Capture {
 	/// which start produced this capture (see [`Slot::Starting`])
 	id: u64,
 	/// `None` once the watchdog released the device (length cap reached,
 	/// or the stream failed for good); the audio recorded until then
 	/// stays for the stop
-	stream: Option<cpal::Stream>,
+	stream: Option<DeviceStream>,
 	/// the page generation (see PAGE_GENERATION) that started this
 	/// capture: only that generation may stop it and receive the WAV
 	generation: u64,
@@ -485,7 +489,7 @@ where
 }
 
 struct OpenedStream {
-	stream: cpal::Stream,
+	stream: DeviceStream,
 	sample_rate: u32,
 	sink: Arc<CaptureSink>,
 	release_tx: mpsc::Sender<()>,
@@ -565,7 +569,7 @@ fn open_input_stream() -> Result<OpenedStream, String> {
 					continue;
 				}
 				return Ok(OpenedStream {
-					stream,
+					stream: Box::new(stream),
 					sample_rate: config.sample_rate,
 					sink,
 					release_tx,
@@ -743,7 +747,18 @@ fn start_as(purpose: Purpose, generation: u64) -> Result<Option<u64>, String> {
 
 	check_microphone_permission()?;
 	let opened = open_input_stream()?;
+	install_capture(id, purpose, generation, opened).map(Some)
+}
 
+/// Put the opened device into the slot start `id` claimed, and return
+/// the id. Errors, releasing the device, when the slot is no longer its
+/// own.
+fn install_capture(
+	id: u64,
+	purpose: Purpose,
+	generation: u64,
+	opened: OpenedStream,
+) -> Result<u64, String> {
 	let mut slot = lock_slot();
 	if !matches!(*slot, Slot::Starting { id: current, .. } if current == id) {
 		// abandoned while the device was opening (abandon_capture emptied
@@ -760,20 +775,20 @@ fn start_as(purpose: Purpose, generation: u64) -> Result<Option<u64>, String> {
 		release_tx,
 		release_rx,
 	} = opened;
-	// a release requested while the slot was still Starting found no
-	// capture to act on: honour it now
-	let stream = (!sink.release.load(Ordering::SeqCst)).then_some(stream);
+	// A release requested while the slot was still Starting waits in the
+	// channel: the watchdog takes the stream as soon as the lock is free,
+	// and stops the device outside it.
 	spawn_watchdog(id, release_rx);
 	*slot = Slot::Active(Capture {
 		id,
-		stream,
+		stream: Some(stream),
 		generation,
 		purpose,
 		sample_rate,
 		sink,
 		_watchdog: release_tx,
 	});
-	Ok(Some(id))
+	Ok(id)
 }
 
 /// The page that owns the microphone is going away (new page load,
@@ -1291,6 +1306,55 @@ mod generation_tests {
 			"not recording"
 		);
 		assert!(!super::is_capturing());
+	}
+
+	#[test]
+	fn a_device_lost_while_it_opened_is_stopped_outside_the_lock() {
+		/// Stands in for the cpal stream: reports, when the device is
+		/// stopped, whether the slot lock was free. Polls because other
+		/// threads may hold it for an instant.
+		struct Device(std::sync::mpsc::Sender<bool>);
+		impl Drop for Device {
+			fn drop(&mut self) {
+				let free = (0..100).any(|_| {
+					std::thread::sleep(std::time::Duration::from_millis(5));
+					super::CAPTURE.try_lock().is_ok()
+				});
+				let _ = self.0.send(free);
+			}
+		}
+
+		let _live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+		let id = u64::MAX - 30;
+		*super::lock_slot() = recording_start(id);
+		let sink = std::sync::Arc::new(super::CaptureSink::new(16_000, 1));
+		sink.push([0.5; 1600].into_iter());
+		let (release_tx, release_rx) = std::sync::mpsc::channel();
+		// the stream's error callback, before the start got to install it
+		sink.release.store(true, Ordering::SeqCst);
+		release_tx.send(()).expect("request the release");
+		let (stopped, was_stopped) = std::sync::mpsc::channel();
+		let installed = super::install_capture(
+			id,
+			Purpose::Recording,
+			super::current_page_generation(),
+			super::OpenedStream {
+				stream: Box::new(Device(stopped)),
+				sample_rate: 16_000,
+				sink,
+				release_tx,
+				release_rx,
+			},
+		);
+		assert_eq!(installed, Ok(id));
+		assert!(
+			was_stopped
+				.recv_timeout(std::time::Duration::from_secs(5))
+				.expect("the lost device was never released"),
+			"the device was stopped while the slot lock was held"
+		);
+		// what it delivered until then is still there for the stop
+		assert!(stop_capture().is_ok());
 	}
 
 	#[test]
