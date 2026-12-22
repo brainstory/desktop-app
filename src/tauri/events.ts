@@ -14,6 +14,8 @@ export interface EventPayloads {
 	sttStatus: EngineStatus;
 	modelDownload: DownloadEvent;
 	quickCaptureBlocked: null;
+	/** why the capture ended (for the log) */
+	voiceCaptureFailed: string;
 	userSettingsChanged: { reminderEnabled: boolean };
 }
 

@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import userEvent from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
 
-import { mockInvoke } from "@src/test/mock-tauri";
+import { captureListen, mockedListen, mockInvoke } from "@src/test/mock-tauri";
 import { CONVERSATION_STATE } from "@src/const";
 import { STORAGE_KEYS } from "@src/tauri/commands";
 import AudioRecorder from "./AudioRecorder";
@@ -375,6 +375,25 @@ describe("RecordButton", () => {
 			expect(callsTo("start_voice_capture")).toHaveLength(1);
 			expect(props.onTranscript).toHaveBeenCalledWith("three minutes of speech");
 			expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+			vi.mocked(console.error).mockRestore();
+		});
+
+		it("explains a microphone that was disconnected mid-recording", async () => {
+			vi.spyOn(console, "error").mockImplementation(() => {});
+			const { emit } = captureListen();
+			mockInvoke({
+				start_voice_capture: () => null,
+				stop_and_transcribe: () => ({ transcript: "half a thought" })
+			});
+			const { props } = renderRecorder();
+			fireEvent.click(screen.getByRole("button", { name: "Start recording" }));
+			await act(async () => {});
+			await act(async () => emit("voice-capture-failed", "gone"));
+			expect(props.onTranscript).toHaveBeenCalledWith("half a thought");
+			// stays up: it explains why this message ends where it does
+			expect(screen.getByRole("alert")).toHaveTextContent("microphone was disconnected");
+			mockedListen.mockReset();
+			mockedListen.mockImplementation(async () => () => {});
 			vi.mocked(console.error).mockRestore();
 		});
 

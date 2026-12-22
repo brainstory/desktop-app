@@ -9,6 +9,8 @@ import { normalizeApiError } from "@helpers/helpers";
 const PERMANENT_TRANSCRIPTION_ERRORS = [
 	// no speech model (commands/ai.rs)
 	"not downloaded yet",
+	// a retry whose recording is gone (commands/ai.rs)
+	"no recording to transcribe again",
 	// input problems (commands/ai.rs)
 	"expected raw audio bytes",
 	"no audio received",

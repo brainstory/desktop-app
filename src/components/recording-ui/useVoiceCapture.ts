@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { invokeCommand } from "@src/tauri/invoke";
+import { listenEvent } from "@src/tauri/events";
 
 /**
  * Rust-side voice capture lifecycle: start cpal, stop + transcribe in
@@ -25,13 +25,6 @@ import { invokeCommand } from "@src/tauri/invoke";
 // Rust tests in voice.rs.
 export const NOT_RECORDING = "not recording";
 
-// The backend keeps a recording whose transcription failed
-// (commands/ai.rs RETAINED_CAPTURE) so it can be transcribed again
-// instead of spoken again. Invoked by name: the two commands are not in
-// the typed COMMANDS map yet.
-const RETRY_LAST_TRANSCRIPTION = "retry_last_transcription";
-const DISCARD_LAST_TRANSCRIPTION = "discard_last_transcription";
-
 function errorText(error: unknown): string {
 	if (typeof error === "string") return error;
 	const message = (error as { message?: unknown } | null)?.message;
@@ -41,12 +34,6 @@ function errorText(error: unknown): string {
 /** The stop found no capture: there is nothing to transcribe or retry. */
 export function wasNotRecording(error: unknown): boolean {
 	return errorText(error) === NOT_RECORDING;
-}
-
-/** The retry command itself is unavailable (a backend that does not
- * register it): offering the retry again could never succeed. */
-export function isRetryUnavailable(error: unknown): boolean {
-	return errorText(error).includes(RETRY_LAST_TRANSCRIPTION);
 }
 
 export function useVoiceCapture(options: {
@@ -62,6 +49,9 @@ export function useVoiceCapture(options: {
 	/** the microphone could not be started */
 	onStartError: (error: unknown) => void;
 	onTimeLimit: () => void;
+	/** the microphone died mid-recording (unplugged); what it recorded
+	 * until then is being transcribed */
+	onMicrophoneLost: () => void;
 	/** the capture actually started (for announcements) */
 	onRecordingStarted?: () => void;
 	maxDurationMs?: number;
@@ -74,6 +64,7 @@ export function useVoiceCapture(options: {
 		onTranscriptionError,
 		onStartError,
 		onTimeLimit,
+		onMicrophoneLost,
 		onRecordingStarted,
 		maxDurationMs = 240_000
 	} = options;
@@ -89,6 +80,8 @@ export function useVoiceCapture(options: {
 	const timerRef = useRef<number | null>(null);
 	const activeRecordingRef = useRef(false);
 	const startingRef = useRef(false);
+	// the device died before the start call had even resolved here
+	const lostWhileStartingRef = useRef(false);
 	const mountedRef = useRef(true);
 	// set by page teardown, so a start that resolves afterwards
 	// releases the mic instead of arming the timer on a page that is
@@ -106,6 +99,7 @@ export function useVoiceCapture(options: {
 		onTranscriptionError,
 		onStartError,
 		onTimeLimit,
+		onMicrophoneLost,
 		onRecordingStarted
 	});
 	useEffect(() => {
@@ -116,6 +110,7 @@ export function useVoiceCapture(options: {
 			onTranscriptionError,
 			onStartError,
 			onTimeLimit,
+			onMicrophoneLost,
 			onRecordingStarted
 		};
 	});
@@ -201,6 +196,36 @@ export function useVoiceCapture(options: {
 		await runTranscription(() => invokeCommand("stopAndTranscribe"));
 	}, [runTranscription]);
 
+	/** The device is gone: no more audio will arrive, so end the
+	 * recording now instead of letting the person talk into it. */
+	const endLostRecording = useCallback((): void => {
+		callbacksRef.current.onMicrophoneLost();
+		void stopAndTranscribe();
+	}, [stopAndTranscribe]);
+
+	useEffect(() => {
+		let disposed = false;
+		let unlisten: (() => void) | undefined;
+		listenEvent("voiceCaptureFailed", (reason) => {
+			if (disposed) return;
+			if (activeRecordingRef.current) {
+				console.error("the microphone was lost while recording:", reason);
+				endLostRecording();
+			} else if (startingRef.current) {
+				lostWhileStartingRef.current = true;
+			}
+		})
+			.then((stop) => {
+				if (disposed) stop();
+				else unlisten = stop;
+			})
+			.catch((err) => console.error("failed to listen for a lost microphone", err));
+		return () => {
+			disposed = true;
+			unlisten?.();
+		};
+	}, [endLostRecording]);
+
 	const toggleRecording = useCallback(async (): Promise<void> => {
 		if (isRecording) {
 			await stopAndTranscribe();
@@ -210,6 +235,7 @@ export function useVoiceCapture(options: {
 		// must not open it twice
 		if (startingRef.current) return;
 		startingRef.current = true;
+		lostWhileStartingRef.current = false;
 		setStatus("starting mic...");
 		setMicStarting(true);
 		// a fresh recording clears any earlier teardown state
@@ -239,6 +265,7 @@ export function useVoiceCapture(options: {
 			setStartError(null);
 			setStatus("recording");
 			callbacksRef.current.onRecordingStarted?.();
+			if (lostWhileStartingRef.current) endLostRecording();
 		} catch (error) {
 			console.error("Error accessing microphone:", error);
 			setStatus("idle");
@@ -249,7 +276,7 @@ export function useVoiceCapture(options: {
 			startingRef.current = false;
 			setMicStarting(false);
 		}
-	}, [isRecording, stopAndTranscribe, maxDurationMs]);
+	}, [isRecording, stopAndTranscribe, endLostRecording, maxDurationMs]);
 
 	const retryAfterPermissionError = useCallback(() => {
 		setMicPermissionDenied(false);
@@ -257,10 +284,10 @@ export function useVoiceCapture(options: {
 	}, [toggleRecording]);
 
 	/** Transcribe the recording the backend kept after a failed
-	 * transcription once more. */
+	 * transcription (commands/ai.rs RETAINED_CAPTURE) once more, instead
+	 * of having the person say it all again. */
 	const retryTranscription = useCallback(
-		(): Promise<void> =>
-			runTranscription(() => invoke<{ transcript: string }>(RETRY_LAST_TRANSCRIPTION)),
+		(): Promise<void> => runTranscription(() => invokeCommand("retryLastTranscription")),
 		[runTranscription]
 	);
 
@@ -273,7 +300,7 @@ export function useVoiceCapture(options: {
 	/** Drop the recording kept for a retry (best effort: a new recording
 	 * supersedes it anyway). */
 	const discardRetainedRecording = useCallback(() => {
-		invoke(DISCARD_LAST_TRANSCRIPTION).catch(() => {});
+		invokeCommand("discardLastTranscription").catch(() => {});
 	}, []);
 
 	return {

@@ -48,7 +48,7 @@ pub enum StopReason {
 
 /// Everything one engine call produced. [`LocalLlm::generate_detailed`]
 /// and [`ExternalLlm::generate_detailed`] return it; the tuple-returning
-/// `generate` wrappers keep the older, narrower shape.
+/// `generate` wrappers carry less, for callers that only need the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerationOutcome {
 	pub text: String,
@@ -182,11 +182,19 @@ pub struct GenerationResult {
 	#[ts(type = "unknown")]
 	pub structured_result: Option<serde_json::Value>,
 	/// the conversation was longer than the model's context: the oldest
-	/// turns were left out of the summary generation
+	/// turns were left out of the summary generation, or single messages
+	/// were cut short
 	pub truncated: bool,
 	/// how many transcript turns the summary fit dropped
 	#[ts(type = "number")]
 	pub dropped_turns: usize,
+	/// how many messages the summary fit had to cut short
+	#[ts(type = "number")]
+	pub shortened_turns: usize,
+	/// the model stopped before it had finished `response` (the output
+	/// budget, the time ceiling or a dropped stream): its end may be
+	/// missing
+	pub incomplete: bool,
 	/// the feedback idea document was shortened for the context window
 	pub idea_truncated: bool,
 }

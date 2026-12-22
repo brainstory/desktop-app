@@ -61,6 +61,9 @@ export const COMMANDS = {
 	startVoiceCapture: "start_voice_capture",
 	stopVoiceCapture: "stop_voice_capture",
 	stopAndTranscribe: "stop_and_transcribe",
+	retryLastTranscription: "retry_last_transcription",
+	discardLastTranscription: "discard_last_transcription",
+	prepareForUpdate: "prepare_for_update",
 	getUserSettings: "get_user_settings",
 	saveUserSettings: "save_user_settings",
 	setAppPresence: "set_app_presence",
@@ -179,6 +182,9 @@ interface CommandSignatures {
 	startVoiceCapture: { args: undefined; result: void };
 	stopVoiceCapture: { args: undefined; result: ArrayBuffer };
 	stopAndTranscribe: { args: undefined; result: { transcript: string } };
+	retryLastTranscription: { args: undefined; result: { transcript: string } };
+	discardLastTranscription: { args: undefined; result: null };
+	prepareForUpdate: { args: undefined; result: null };
 	getUserSettings: { args: undefined; result: UserSettings };
 	saveUserSettings: {
 		args: {
@@ -235,6 +241,9 @@ export const EVENTS = {
 	modelDownload: "model-download",
 	/** quick capture was refused (a recording or generation is live) */
 	quickCaptureBlocked: "quick-capture-blocked",
+	/** the microphone died while recording (unplugged); what it recorded
+	 * so far is still there to be stopped and transcribed */
+	voiceCaptureFailed: "voice-capture-failed",
 	/** a settings row changed outside the settings page (the tray
 	 * reminder toggle); the payload names what moved */
 	userSettingsChanged: "user-settings-changed"

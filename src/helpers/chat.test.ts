@@ -231,6 +231,8 @@ describe("handleStreamResult", () => {
 		structured_result: null,
 		truncated: false,
 		dropped_turns: 0,
+		shortened_turns: 0,
+		incomplete: false,
 		idea_truncated: false,
 		...overrides
 	});

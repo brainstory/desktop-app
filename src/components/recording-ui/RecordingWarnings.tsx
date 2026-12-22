@@ -108,7 +108,9 @@ export function RecordingWarnings({
 						{warningType === "error"
 							? (errorMessage ??
 								"An error occurred while transcribing. Please try again.")
-							: "You hit the 4-minute limit for one recording. It's being transcribed now — keep going in your next message."}
+							: warningType === "microphone-lost"
+								? "The microphone was disconnected. What it recorded until then is being transcribed now — check the microphone before you record again."
+								: "You hit the 4-minute limit for one recording. It's being transcribed now — keep going in your next message."}
 					</p>
 					{warningType === "error" && onRetry && (
 						<button

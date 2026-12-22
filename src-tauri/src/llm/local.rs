@@ -624,8 +624,8 @@ impl LocalLlm {
 		Ok(prompt)
 	}
 
-	/// [`Self::generate_detailed`] in the tuple shape the command layer
-	/// consumes: the final text, the prompt token count and how many
+	/// [`Self::generate_detailed`] in the narrower tuple shape the
+	/// endpoint check and the engine tests read: the final text, the prompt token count and how many
 	/// transcript turns a summary fit had to drop (0 for chat turns).
 	#[allow(clippy::too_many_arguments)]
 	pub fn generate(

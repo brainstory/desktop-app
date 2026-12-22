@@ -3,7 +3,7 @@ import { act, renderHook } from "@testing-library/react";
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-import { mockInvoke } from "@src/test/mock-tauri";
+import { captureListen, mockedListen, mockInvoke } from "@src/test/mock-tauri";
 import { useVoiceCapture } from "./useVoiceCapture";
 
 function callsTo(command: string) {
@@ -19,6 +19,7 @@ function renderCapture() {
 		onTranscriptionError: vi.fn(),
 		onStartError: vi.fn(),
 		onTimeLimit: vi.fn(),
+		onMicrophoneLost: vi.fn(),
 		onRecordingStarted: vi.fn()
 	};
 	const hook = renderHook(() => {
@@ -31,6 +32,53 @@ function renderCapture() {
 describe("useVoiceCapture", () => {
 	afterEach(() => {
 		vi.useRealTimers();
+	});
+
+	describe("a microphone lost while recording", () => {
+		afterEach(() => {
+			mockedListen.mockReset();
+			mockedListen.mockImplementation(async () => () => {});
+			vi.mocked(console.error).mockRestore();
+		});
+
+		it("ends the recording at once and transcribes what it has", async () => {
+			vi.spyOn(console, "error").mockImplementation(() => {});
+			const { emit } = captureListen();
+			mockInvoke({
+				start_voice_capture: () => null,
+				stop_and_transcribe: () => ({ transcript: "until the headset died" })
+			});
+			const { result, callbacks } = renderCapture();
+			// nothing is being recorded: not this page's business
+			await act(async () => emit("voice-capture-failed", "gone"));
+			expect(callbacks.onMicrophoneLost).not.toHaveBeenCalled();
+
+			await act(() => result.current.toggleRecording());
+			await act(async () => emit("voice-capture-failed", "gone"));
+			expect(result.current.isRecording).toBe(false);
+			expect(callbacks.onMicrophoneLost).toHaveBeenCalledTimes(1);
+			expect(callbacks.onTranscript).toHaveBeenCalledWith("until the headset died");
+			// a second report for the same capture changes nothing
+			await act(async () => emit("voice-capture-failed", "gone"));
+			expect(callsTo("stop_and_transcribe")).toHaveLength(1);
+		});
+
+		it("notices a device that died before the start call returned", async () => {
+			vi.spyOn(console, "error").mockImplementation(() => {});
+			const { emit } = captureListen();
+			mockInvoke({
+				start_voice_capture: () => {
+					emit("voice-capture-failed", "gone");
+					return null;
+				},
+				stop_and_transcribe: () => ({ transcript: "" })
+			});
+			const { result, callbacks } = renderCapture();
+			await act(() => result.current.toggleRecording());
+			expect(callbacks.onMicrophoneLost).toHaveBeenCalledTimes(1);
+			expect(result.current.isRecording).toBe(false);
+			expect(callsTo("stop_and_transcribe")).toHaveLength(1);
+		});
 	});
 
 	it("starts the Rust-side capture", async () => {

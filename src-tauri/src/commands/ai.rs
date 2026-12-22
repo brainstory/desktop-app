@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Manager, State};
 
-use crate::llm::{ExternalLlm, GenerationResult};
+use crate::llm::{ExternalLlm, GenerationOutcome, GenerationResult, StopReason};
 use crate::models::{AiSettings, AppState};
 use crate::prompts::{ChatType, PromptRequest};
 use crate::stt;
@@ -176,13 +176,15 @@ pub async fn transcribe(
 /// still loading) would otherwise lose minutes of speech; it stays here
 /// until it is transcribed, cancelled, discarded or superseded by a new
 /// recording, and `retry_last_transcription` runs it again.
-static RETAINED_CAPTURE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+static RETAINED_CAPTURE: std::sync::Mutex<Option<Arc<Vec<u8>>>> = std::sync::Mutex::new(None);
 
-fn retain_capture(wav: Vec<u8>) {
-	*RETAINED_CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) = Some(wav);
+fn retain_capture(wav: Vec<u8>) -> Arc<Vec<u8>> {
+	let wav = Arc::new(wav);
+	*RETAINED_CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) = Some(wav.clone());
+	wav
 }
 
-fn retained_capture() -> Option<Vec<u8>> {
+fn retained_capture() -> Option<Arc<Vec<u8>>> {
 	RETAINED_CAPTURE
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
@@ -191,6 +193,16 @@ fn retained_capture() -> Option<Vec<u8>> {
 
 fn discard_retained_capture() {
 	*RETAINED_CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Drop `wav` from the slot, unless a newer recording has replaced it
+/// (a cancelled local transcription can settle long after the user has
+/// recorded again).
+fn release_retained_capture(wav: &Arc<Vec<u8>>) {
+	let mut slot = RETAINED_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+	if slot.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, wav)) {
+		*slot = None;
+	}
 }
 
 /// Whether a transcription outcome leaves the recording worth keeping:
@@ -204,12 +216,12 @@ fn capture_survives(outcome: &Result<serde_json::Value, String>) -> bool {
 /// or is cancelled.
 async fn transcribe_retained(
 	app: AppHandle,
-	wav: Vec<u8>,
+	wav: Arc<Vec<u8>>,
 	cancel: Arc<AtomicBool>,
 ) -> Result<serde_json::Value, String> {
-	let outcome = transcribe_wav(app, wav, cancel).await;
+	let outcome = transcribe_wav(app, wav.to_vec(), cancel).await;
 	if !capture_survives(&outcome) {
-		discard_retained_capture();
+		release_retained_capture(&wav);
 	}
 	outcome
 }
@@ -556,7 +568,7 @@ where
 	// (the turns are fitted to its context first); chat generations take
 	// the turns as-is.
 	let render = request.summary_renderer();
-	let (mut output, prompt_tokens, dropped_turns) = run_generation(
+	let mut outcome = run_generation(
 		state,
 		settings,
 		system,
@@ -570,6 +582,8 @@ where
 	)
 	.await?;
 
+	let mut output = std::mem::take(&mut outcome.text);
+
 	// A chat reply is one or two sentences plus ONE question; a runaway
 	// model writing several questions buries the conversation point.
 	if !request.summarize {
@@ -577,6 +591,8 @@ where
 		if trimmed != output {
 			log::warn!("chat reply carried multiple question lines; trimmed to the first");
 			output = trimmed;
+			// it now ends at its question: whatever cut the rest off is moot
+			outcome.stop = StopReason::Complete;
 		}
 	} else if !wants_json {
 		// small models wrap their summaries in fences and preambles or
@@ -594,7 +610,7 @@ where
 				// where it would read as something the user said (and the
 				// prompt tells the model to ignore instructions in there).
 				let retry_system = format!("{}\n\n{RETRY_NUDGE}", request.system_prompt());
-				let (retry, _, _) = run_generation(
+				let retry = run_generation(
 					state,
 					settings,
 					retry_system,
@@ -607,9 +623,11 @@ where
 					&on_status,
 				)
 				.await?;
-				output = normalize_result_markdown(&retry).map_err(|_| {
+				output = normalize_result_markdown(&retry.text).map_err(|_| {
 					"The model did not produce a usable summary. Try again.".to_string()
 				})?;
+				// what the result reports is the attempt it came from
+				outcome = retry;
 			}
 		}
 	}
@@ -652,9 +670,7 @@ where
 			return Err(GENERATION_CANCELLED.into());
 		}
 		match json_output {
-			Ok((json_output, _, _)) => {
-				structured = extract_feedback_json(&json_output, oid_for_cards)
-			}
+			Ok(json) => structured = extract_feedback_json(&json.text, oid_for_cards),
 			// log instead of swallowing: a silently missing structured
 			// document is invisible in support logs
 			Err(e) => log::error!("structured feedback pass failed: {e}"),
@@ -663,12 +679,14 @@ where
 
 	Ok(GenerationResult {
 		response: output,
-		request_message_tokens: prompt_tokens,
+		request_message_tokens: outcome.prompt_tokens.unwrap_or(0),
 		request_word_count: word_count,
 		structured_result: structured,
-		// how many transcript turns the summary fit had to leave out
-		truncated: dropped_turns > 0,
-		dropped_turns,
+		// what the summary fit had to leave out or cut short
+		truncated: outcome.dropped_turns > 0 || outcome.shortened_turns > 0,
+		dropped_turns: outcome.dropped_turns,
+		shortened_turns: outcome.shortened_turns,
+		incomplete: outcome.stop != StopReason::Complete,
 		// the feedback idea document was shortened for the context window
 		idea_truncated: idea_capped,
 	})
@@ -725,10 +743,10 @@ pub async fn generate_streaming_response(
 	.await
 }
 
-/// Refuse to replace an idea's document while other data is tied to its
-/// current section layout - feedback given on it, section reactions,
-/// notes: the same rule a manual edit follows
-/// (`Db::set_idea_result_checked`).
+/// Refuse to regenerate an idea's document while other data is tied to
+/// its current section layout - feedback given on it, section reactions,
+/// notes. `Db::store_regenerated_result` applies the same rule when the
+/// new document is stored; asking first saves minutes of generation.
 fn refuse_regenerate_with_dependents(
 	db: &crate::db::Db,
 	idea: &crate::types::IdeaItem,
@@ -747,39 +765,16 @@ fn refuse_regenerate_with_dependents(
 	Ok(())
 }
 
-/// Store a regenerated document: only when the stored one is still the
-/// text the regeneration started from (`expected`; None = it had none)
-/// and nothing became attached to it meanwhile. The replaced text is
-/// kept as the one undo level here, after the generation succeeded, so
-/// a failed or cancelled run never touches the undo copy. A document
-/// regenerated without a structured companion clears the stored one:
-/// it described the replaced text.
-fn store_regenerated_result(
-	db: &crate::db::Db,
-	id: &str,
-	expected: Option<&str>,
-	new_result: &str,
-	structured: Option<&serde_json::Value>,
-) -> Result<(), String> {
-	let idea = db
-		.get_idea(id)?
-		.ok_or_else(|| format!("idea {id} not found"))?;
-	let current = idea.result.as_deref().filter(|r| !r.is_empty());
-	if current != expected {
+/// A regenerated document that was cut off must not take the place of an
+/// existing one: the user would trade a finished text for a fragment.
+fn refuse_cut_off_replacement(previous: Option<&str>, incomplete: bool) -> Result<(), String> {
+	if previous.is_some() && incomplete {
 		return Err(
-			"This document changed while it was being regenerated. Nothing was replaced.".into(),
+			"The new version was cut off before it was finished, so your current one was kept. Try again."
+				.into(),
 		);
 	}
-	refuse_regenerate_with_dependents(db, &idea)?;
-	db.stash_previous_result(id)?;
-	let cleared = serde_json::Value::Null;
-	db.update_idea(
-		id,
-		None,
-		Some(new_result),
-		None,
-		Some(structured.unwrap_or(&cleared)),
-	)
+	Ok(())
 }
 
 /// Regenerate an idea's summary from its stored transcript: the same
@@ -860,6 +855,7 @@ pub async fn regenerate_result(
 		},
 	)
 	.await?;
+	refuse_cut_off_replacement(previous_result.as_deref(), outcome.incomplete)?;
 
 	let new_result = outcome.response.clone();
 	let structured = outcome.structured_result.clone();
@@ -871,8 +867,7 @@ pub async fn regenerate_result(
 			app.clone(),
 			"store regenerated result",
 			move |state| {
-				store_regenerated_result(
-					&state.db,
+				state.db.store_regenerated_result(
 					&id,
 					previous_result.as_deref(),
 					&new_result,
@@ -902,13 +897,26 @@ pub(crate) fn cancel_active_generation(state: &AppState) {
 		.store(true, Ordering::Relaxed);
 }
 
+/// The page that asked for the running work is gone (a page load
+/// replaced it, or the window was destroyed): stop its generation and
+/// its transcription, and drop the recording it could have retried.
+pub(crate) fn abandon_page_work(state: &AppState) {
+	cancel_active_generation(state);
+	cancel_transcription_token(state);
+	discard_retained_capture();
+}
+
 /// Start capturing microphone audio (Rust-side, bypasses the webview).
 /// Async so the CoreAudio device probing never blocks the main thread.
 #[tauri::command]
 pub async fn start_voice_capture() -> Result<(), String> {
+	// The page asking for the microphone, read before the start waits for
+	// a blocking thread: one that gets its turn after that page is gone
+	// must not record for its successor.
+	let page = crate::voice::current_page_generation();
 	// a new recording supersedes a failed one kept for a retry
 	discard_retained_capture();
-	tauri::async_runtime::spawn_blocking(crate::voice::start_capture)
+	tauri::async_runtime::spawn_blocking(move || crate::voice::start_capture_for(page))
 		.await
 		.map_err(|e| e.to_string())?
 }
@@ -959,7 +967,7 @@ pub async fn stop_and_transcribe(app: tauri::AppHandle) -> Result<serde_json::Va
 		// cancelled while converting: the recording is discarded unheard
 		return Err(stt::TRANSCRIPTION_CANCELLED.into());
 	}
-	retain_capture(wav.clone());
+	let wav = retain_capture(wav);
 	// hand straight to the same transcribe path (settings, engine wait,
 	// silence gate)
 	transcribe_retained(app, wav, cancel).await
@@ -968,8 +976,6 @@ pub async fn stop_and_transcribe(app: tauri::AppHandle) -> Result<serde_json::Va
 /// Transcribe the last recording again after `stop_and_transcribe`
 /// failed on it. Errors when there is nothing to retry (it succeeded,
 /// was cancelled or discarded, or a new recording started).
-// not in lib.rs's invoke_handler list yet: until it is, nothing calls it
-#[allow(dead_code)]
 #[tauri::command]
 pub async fn retry_last_transcription(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
 	let wav = retained_capture().ok_or_else(|| NO_RETAINED_CAPTURE.to_string())?;
@@ -982,8 +988,6 @@ const NO_RETAINED_CAPTURE: &str = "There is no recording to transcribe again.";
 
 /// Drop the recording kept for a retry (the user dismissed the error
 /// instead of trying again): the audio leaves memory at once.
-// not in lib.rs's invoke_handler list yet: until it is, nothing calls it
-#[allow(dead_code)]
 #[tauri::command]
 pub fn discard_last_transcription() {
 	discard_retained_capture();
@@ -1223,9 +1227,8 @@ async fn await_stt_engine(
 
 /// Run one LLM call on the configured backend (local llama.cpp or external
 /// OpenAI-compatible endpoint), streaming pieces through `on_chunk`.
-/// Returns the final text, the prompt token count (0 when unknown, as
-/// with external endpoints) and how many transcript turns a summary fit
-/// dropped. `render` (Some = summary generation) serializes the fitted
+/// Returns the final text with how it came about: what a summary fit had
+/// to drop or shorten and why the output ended. `render` (Some = summary generation) serializes the fitted
 /// turns into the single summary message inside the engine.
 #[allow(clippy::too_many_arguments)]
 async fn run_generation(
@@ -1239,7 +1242,7 @@ async fn run_generation(
 	temperature: Option<f32>,
 	on_chunk: impl FnMut(String) + Send + 'static,
 	on_status: &(dyn Fn(&str) + Sync),
-) -> Result<(String, usize, usize), String> {
+) -> Result<GenerationOutcome, String> {
 	let max_tokens = if summarize {
 		crate::llm::MAX_NEW_TOKENS_RESULT
 	} else {
@@ -1248,8 +1251,8 @@ async fn run_generation(
 	if settings.uses_external_llm() {
 		let _generating = enter_generation(state.inner());
 		let client = ExternalLlm::from_settings(settings, None)?;
-		let (text, _prompt_tokens, dropped_turns) = client
-			.generate(
+		client
+			.generate_detailed(
 				&system,
 				messages,
 				render.as_deref(),
@@ -1258,8 +1261,7 @@ async fn run_generation(
 				temperature,
 				on_chunk,
 			)
-			.await?;
-		Ok((text, 0, dropped_turns))
+			.await
 	} else {
 		// the slot may still be filling (startup load or a model
 		// switch): wait instead of reporting "not downloaded". The
@@ -1267,7 +1269,7 @@ async fn run_generation(
 		let (engine, _generating) = claim_local_llm(state.inner(), &cancel, on_status).await?;
 		let messages = messages.to_vec();
 		tauri::async_runtime::spawn_blocking(move || {
-			engine.generate(
+			engine.generate_detailed(
 				&system,
 				&messages,
 				render.as_deref(),
@@ -2747,10 +2749,17 @@ mod transcription_token_tests {
 #[cfg(test)]
 mod transcription_retry_tests {
 	use super::{
-		capture_survives, discard_retained_capture, is_transient_stt_error, retain_capture,
-		retained_capture,
+		abandon_page_work, capture_survives, discard_retained_capture, is_transient_stt_error,
+		release_retained_capture, retain_capture, retained_capture, take_cancel_token,
+		take_transcription_token,
 	};
+	use crate::models::AppState;
 	use crate::stt::TRANSCRIPTION_CANCELLED;
+	use std::sync::atomic::Ordering;
+
+	fn kept() -> Option<Vec<u8>> {
+		retained_capture().map(|wav| wav.to_vec())
+	}
 
 	#[test]
 	fn only_a_real_failure_keeps_the_recording() {
@@ -2771,12 +2780,32 @@ mod transcription_retry_tests {
 		// the only test touching the process-wide slot
 		discard_retained_capture();
 		assert!(retained_capture().is_none());
-		retain_capture(vec![1, 2, 3]);
-		assert_eq!(retained_capture(), Some(vec![1, 2, 3]));
+		let first = retain_capture(vec![1, 2, 3]);
+		assert_eq!(kept(), Some(vec![1, 2, 3]));
 		// a retry reads it without consuming it: a second failure can be
 		// retried again
-		assert_eq!(retained_capture(), Some(vec![1, 2, 3]));
-		discard_retained_capture();
+		assert_eq!(kept(), Some(vec![1, 2, 3]));
+
+		// the first transcription settling late must not take the newer
+		// recording with it
+		let second = retain_capture(vec![4, 5]);
+		release_retained_capture(&first);
+		assert_eq!(kept(), Some(vec![4, 5]));
+		release_retained_capture(&second);
+		assert!(retained_capture().is_none());
+
+		// a page that goes away takes its recording, its generation and
+		// its transcription with it
+		let dir = tempfile::tempdir().expect("tempdir");
+		std::fs::create_dir_all(dir.path().join("models")).expect("models dir");
+		let db = crate::db::Db::open(&dir.path().join("t.db")).expect("db");
+		let state = AppState::new(db, dir.path().to_path_buf());
+		let generation = take_cancel_token(&state);
+		let transcription = take_transcription_token(&state);
+		retain_capture(vec![6]);
+		abandon_page_work(&state);
+		assert!(generation.load(Ordering::Relaxed));
+		assert!(transcription.load(Ordering::Relaxed));
 		assert!(retained_capture().is_none());
 	}
 
@@ -2805,8 +2834,8 @@ mod transcription_retry_tests {
 }
 
 #[cfg(test)]
-mod regenerate_store_tests {
-	use super::{refuse_regenerate_with_dependents, store_regenerated_result};
+mod regenerate_refusal_tests {
+	use super::{refuse_cut_off_replacement, refuse_regenerate_with_dependents};
 	use crate::db::{Db, NewIdea};
 	use crate::types::IdeaType;
 
@@ -2829,78 +2858,14 @@ mod regenerate_store_tests {
 		.expect("insert idea");
 	}
 
-	/// The undo copy, read through a second connection (the metadata
-	/// column has no reader in the app yet).
-	fn previous_result(dir: &tempfile::TempDir) -> Option<String> {
-		let conn = rusqlite::Connection::open(dir.path().join("t.db")).expect("open");
-		let metadata: String = conn
-			.query_row(
-				"SELECT idea_metadata FROM ideas WHERE id = 'idea-1'",
-				[],
-				|row| row.get(0),
-			)
-			.expect("metadata");
-		serde_json::from_str::<serde_json::Value>(&metadata).expect("json")["previous_result"]
-			.as_str()
-			.map(str::to_string)
-	}
-
+	/// A finished document is worth more than a fragment of a new one; an
+	/// idea that has none yet takes what there is.
 	#[test]
-	fn a_successful_regeneration_keeps_the_replaced_text_as_undo() {
-		let (dir, db) = db_with_idea("# v1\n\nfirst");
-		store_regenerated_result(&db, "idea-1", Some("# v1\n\nfirst"), "# v2\n\nsecond", None)
-			.expect("stored");
-		let idea = db.get_idea("idea-1").unwrap().unwrap();
-		assert_eq!(idea.result.as_deref(), Some("# v2\n\nsecond"));
-		assert_eq!(previous_result(&dir).as_deref(), Some("# v1\n\nfirst"));
-	}
-
-	/// The edit made while the generation ran must win: nothing is
-	/// replaced and the undo copy is not touched.
-	#[test]
-	fn a_document_edited_meanwhile_is_not_overwritten() {
-		let (dir, db) = db_with_idea("# v1\n\nfirst");
-		db.set_idea_result("idea-1", "# v1\n\nedited by hand")
-			.expect("edit");
-		let err =
-			store_regenerated_result(&db, "idea-1", Some("# v1\n\nfirst"), "# v2\n\nsecond", None)
-				.expect_err("the document changed");
-		assert!(
-			err.contains("changed while it was being regenerated"),
-			"{err}"
-		);
-		let idea = db.get_idea("idea-1").unwrap().unwrap();
-		assert_eq!(idea.result.as_deref(), Some("# v1\n\nedited by hand"));
-		assert_eq!(previous_result(&dir), None, "undo copy untouched");
-	}
-
-	/// A regeneration without a new structured document must not leave
-	/// the old one beside the new prose.
-	#[test]
-	fn a_stale_structured_document_is_cleared() {
-		let (_dir, db) = db_with_idea("# v1\n\nfirst");
-		let old = serde_json::json!({"feedback_items": [{"feedback_text": "old"}]});
-		db.update_idea("idea-1", None, None, None, Some(&old))
-			.expect("seed structured");
-		store_regenerated_result(&db, "idea-1", Some("# v1\n\nfirst"), "# v2\n\nsecond", None)
-			.expect("stored");
-		let idea = db.get_idea("idea-1").unwrap().unwrap();
-		assert!(
-			idea.structured_result.is_none_or(|v| v.is_null()),
-			"the old structured document survived"
-		);
-
-		let new = serde_json::json!({"feedback_items": []});
-		store_regenerated_result(
-			&db,
-			"idea-1",
-			Some("# v2\n\nsecond"),
-			"# v3\n\nthird",
-			Some(&new),
-		)
-		.expect("stored");
-		let idea = db.get_idea("idea-1").unwrap().unwrap();
-		assert_eq!(idea.structured_result, Some(new));
+	fn a_cut_off_document_never_replaces_an_existing_one() {
+		let err = refuse_cut_off_replacement(Some("# v1"), true).expect_err("cut off");
+		assert!(err.contains("your current one was kept"), "{err}");
+		refuse_cut_off_replacement(Some("# v1"), false).expect("a complete one replaces it");
+		refuse_cut_off_replacement(None, true).expect("nothing to lose");
 	}
 
 	/// Feedback, reactions and notes are tied to the current sections:
@@ -2918,19 +2883,6 @@ mod regenerate_store_tests {
 		insert(&db, "fb-1", IdeaType::Feedback, "# f", Some("idea-1"));
 		let err = refuse_regenerate_with_dependents(&db, &idea).expect_err("feedback blocks");
 		assert!(err.contains("feedback, reactions, or notes"), "{err}");
-		let err = store_regenerated_result(
-			&db,
-			"idea-1",
-			Some("# v1\n\n## A\n\nfirst"),
-			"# v2\n\nsecond",
-			None,
-		)
-		.expect_err("feedback blocks the store too");
-		assert!(err.contains("feedback, reactions, or notes"), "{err}");
-		assert_eq!(
-			db.get_idea("idea-1").unwrap().unwrap().result.as_deref(),
-			Some("# v1\n\n## A\n\nfirst")
-		);
 	}
 
 	#[test]

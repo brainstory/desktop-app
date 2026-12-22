@@ -131,6 +131,11 @@ export interface ChatSessionState {
 	resultStopReason: string | null;
 	/** how many turns resultTruncated dropped */
 	resultDroppedTurns: number;
+	/** how many messages were cut short to fit */
+	resultShortenedTurns: number;
+	/** the model stopped before finishing the summary: its end may be
+	 * missing (the text is saved all the same) */
+	resultIncomplete: boolean;
 	/** the feedback idea document was shortened for the context window */
 	resultIdeaCapped: boolean;
 	/** saving the finished summary failed (the summary is kept so the
@@ -160,7 +165,8 @@ export type ChatSessionEvent =
 	| { type: "userTurnRemoved" }
 	| { type: "resultRequested" }
 	| { type: "resultStreamed" }
-	| { type: "resultTruncated"; droppedTurns: number }
+	| { type: "resultTruncated"; droppedTurns: number; shortenedTurns: number }
+	| { type: "resultIncomplete" }
 	| { type: "resultIdeaCapped" }
 	| { type: "resultStatus"; text: string }
 	| { type: "resultCardsMissing" }
@@ -181,6 +187,8 @@ export const initialChatSessionState: ChatSessionState = {
 	resultComplete: false,
 	resultTruncated: false,
 	resultDroppedTurns: 0,
+	resultShortenedTurns: 0,
+	resultIncomplete: false,
 	resultIdeaCapped: false,
 	resultStatus: null,
 	resultCardsMissing: false,
@@ -310,6 +318,8 @@ export function chatSessionReducer(
 				resultComplete: false,
 				resultTruncated: false,
 				resultDroppedTurns: 0,
+				resultShortenedTurns: 0,
+				resultIncomplete: false,
 				resultIdeaCapped: false,
 				resultStoppedEarly: false,
 				resultStopReason: null,
@@ -327,8 +337,11 @@ export function chatSessionReducer(
 			return {
 				...state,
 				resultTruncated: true,
-				resultDroppedTurns: event.droppedTurns
+				resultDroppedTurns: event.droppedTurns,
+				resultShortenedTurns: event.shortenedTurns
 			};
+		case "resultIncomplete":
+			return { ...state, resultIncomplete: true };
 		case "resultIdeaCapped":
 			return { ...state, resultIdeaCapped: true };
 		case "resultSaved":
@@ -656,8 +669,12 @@ export function useChatSession(
 			if (generation?.truncated) {
 				dispatch({
 					type: "resultTruncated",
-					droppedTurns: generation.dropped_turns ?? 0
+					droppedTurns: generation.dropped_turns ?? 0,
+					shortenedTurns: generation.shortened_turns ?? 0
 				});
+			}
+			if (generation?.incomplete) {
+				dispatch({ type: "resultIncomplete" });
 			}
 			if (generation?.idea_truncated) {
 				dispatch({ type: "resultIdeaCapped" });

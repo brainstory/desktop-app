@@ -15,6 +15,10 @@ interface FinishedResultSectionProps {
 	onRetrySave?: () => void;
 	/** the model could only read the last part of the conversation */
 	droppedTurns?: number;
+	/** messages cut short to fit the context window */
+	shortenedTurns?: number;
+	/** the model stopped before finishing the summary */
+	isIncomplete?: boolean;
 	/** the stream stopped partway: offer retry / keep-draft */
 	generationStopped?: boolean;
 	/** why it stopped (the described error) */
@@ -37,6 +41,8 @@ export default function FinishedResultSection({
 	saveError,
 	onRetrySave,
 	droppedTurns,
+	shortenedTurns,
+	isIncomplete,
 	generationStopped,
 	stopReason,
 	onRetryGeneration,
@@ -75,6 +81,8 @@ export default function FinishedResultSection({
 				saveError={saveError}
 				onRetrySave={onRetrySave}
 				droppedTurns={droppedTurns}
+				shortenedTurns={shortenedTurns}
+				isIncomplete={isIncomplete}
 				result={result}
 				generationStopped={generationStopped}
 				stopReason={stopReason}

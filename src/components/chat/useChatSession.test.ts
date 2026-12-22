@@ -320,6 +320,34 @@ describe("useChatSession", () => {
 			expect(result.current.resultDroppedTurns).toBe(0);
 		});
 
+		it("records a summary the model did not finish and messages it cut short", async () => {
+			let finish!: (v: unknown) => void;
+			mockInvoke({
+				generate_streaming_response: () => new Promise((res) => (finish = res))
+			});
+			const { result } = renderSession([q1, a1]);
+			act(() => result.current.handleGetResult());
+			await act(async () => {
+				finish({
+					response: "# Summary\n\nand then",
+					structured_result: null,
+					truncated: true,
+					dropped_turns: 0,
+					shortened_turns: 2,
+					incomplete: true
+				});
+				await Promise.resolve();
+			});
+			// saved all the same: a cut-off summary beats none
+			expect(result.current.readyToSave).toBe(true);
+			expect(result.current.resultIncomplete).toBe(true);
+			expect(result.current.resultShortenedTurns).toBe(2);
+
+			act(() => result.current.handleGetResult());
+			expect(result.current.resultIncomplete).toBe(false);
+			expect(result.current.resultShortenedTurns).toBe(0);
+		});
+
 		it("keeps the summary after a failed save and lets the user retry it", async () => {
 			let finish!: (v: unknown) => void;
 			mockInvoke({

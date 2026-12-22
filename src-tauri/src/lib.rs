@@ -19,7 +19,7 @@ pub mod vad;
 pub mod voice;
 
 use jiff::Timestamp;
-use tauri::{Listener, Manager, WindowEvent, Wry};
+use tauri::{Emitter, Listener, Manager, WindowEvent, Wry};
 
 use models::loader::{
 	notify_llm, notify_stt, plan_model_load, spawn_migration_and_model_loader, spawn_model_loader,
@@ -170,6 +170,18 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 		.get_setting(keys::setting::INPUT_DEVICE)
 	{
 		voice::set_preferred_device(&preferred);
+	}
+
+	// The microphone can vanish mid-recording (headset unplugged): tell
+	// the page, which ends the recording and transcribes what it has,
+	// instead of letting the user talk into a dead device.
+	{
+		let app = app.handle().clone();
+		voice::set_capture_failure_listener(move |reason| {
+			if let Err(e) = app.emit("voice-capture-failed", reason) {
+				log::warn!("failed to report the lost microphone: {e}");
+			}
+		});
 	}
 
 	setup_tray(app)?;
@@ -868,6 +880,8 @@ pub fn run() {
 			commands::ai::cancel_generation,
 			commands::ai::cancel_transcription,
 			commands::ai::stop_and_transcribe,
+			commands::ai::retry_last_transcription,
+			commands::ai::discard_last_transcription,
 			commands::ai::send_test_notification,
 			commands::ai::start_voice_capture,
 			commands::ai::stop_voice_capture,
@@ -908,6 +922,12 @@ pub fn run() {
 					// the audio - it must never be transcribed. No-op when
 					// nothing is recording (every ordinary page load).
 					voice::abandon_capture();
+					// Likewise its generation and transcription: nobody is
+					// left to receive them. (No state yet on the very first
+					// load, which can precede setup.)
+					if let Some(state) = webview.try_state::<AppState>() {
+						commands::ai::abandon_page_work(&state);
+					}
 				}
 				tauri::webview::PageLoadEvent::Finished => {
 					log::info!("page load finished: {}", payload.url());
@@ -968,6 +988,9 @@ pub fn run() {
 					// run cleanup JS: release the microphone and discard
 					// the recording (never transcribed).
 					voice::abandon_capture();
+					if let Some(state) = window.try_state::<AppState>() {
+						commands::ai::abandon_page_work(&state);
+					}
 				}
 				_ => {}
 			}

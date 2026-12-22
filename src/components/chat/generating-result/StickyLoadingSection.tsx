@@ -17,6 +17,10 @@ interface StickyLoadingSectionProps {
 	onRetrySave?: () => void;
 	/** the model could only read the last part of the conversation */
 	droppedTurns?: number;
+	/** messages cut short to fit the context window */
+	shortenedTurns?: number;
+	/** the model stopped before finishing the summary */
+	isIncomplete?: boolean;
 	/** the finished text, for copying */
 	result?: string;
 	/** the stream stopped partway: offer retry / keep-draft */
@@ -45,6 +49,27 @@ function TruncationNotice({ droppedTurns }: { droppedTurns: number }) {
 	);
 }
 
+/** One-line amber notice: single long messages were cut short to fit. */
+function ShortenedNotice({ shortenedTurns }: { shortenedTurns: number }) {
+	return (
+		<p className="mb-4 text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-3 py-2 text-center">
+			The model could only read the beginning of{" "}
+			{shortenedTurns === 1 ? "one long message" : `${shortenedTurns} long messages`} in this
+			conversation. A larger context window under Settings &gt; AI Models avoids this.
+		</p>
+	);
+}
+
+/** One-line amber notice: the summary was cut off. */
+function IncompleteNotice() {
+	return (
+		<p className="mb-4 text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-3 py-2 text-center">
+			The model stopped before it finished writing, so the end of this summary may be missing.
+			You can complete it yourself on the idea page.
+		</p>
+	);
+}
+
 /** One-line amber notice: the idea document was shortened to fit. */
 function IdeaCappedNotice() {
 	return (
@@ -62,6 +87,8 @@ export default function StickyLoadingSection({
 	saveError = null,
 	onRetrySave,
 	droppedTurns = 0,
+	shortenedTurns = 0,
+	isIncomplete = false,
 	result = "",
 	generationStopped = false,
 	stopReason = null,
@@ -131,6 +158,8 @@ export default function StickyLoadingSection({
 						Finished! Saved your summary
 					</h2>
 					{truncated && <TruncationNotice droppedTurns={droppedTurns} />}
+					{shortenedTurns > 0 && <ShortenedNotice shortenedTurns={shortenedTurns} />}
+					{isIncomplete && <IncompleteNotice />}
 					{ideaCapped && <IdeaCappedNotice />}
 					{cardsMissing && (
 						<p className="mb-3 text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-3 py-2 text-center">
@@ -150,6 +179,8 @@ export default function StickyLoadingSection({
 				<>
 					<h2 className={headingStyle}>Hang tight! Writing your thoughts down...</h2>
 					{truncated && <TruncationNotice droppedTurns={droppedTurns} />}
+					{shortenedTurns > 0 && <ShortenedNotice shortenedTurns={shortenedTurns} />}
+					{isIncomplete && <IncompleteNotice />}
 					{ideaCapped && <IdeaCappedNotice />}
 					<LoadingAnimation
 						text={statusText ?? "Saving your summary — keep the app open."}

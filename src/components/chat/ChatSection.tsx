@@ -462,7 +462,9 @@ export function ChatSection({
 					isComplete={session.resultComplete}
 					saveError={session.resultSaveError}
 					onRetrySave={session.retrySaveResult}
-					droppedTurns={session.resultTruncated ? session.resultDroppedTurns : 0}
+					droppedTurns={session.resultDroppedTurns}
+					shortenedTurns={session.resultShortenedTurns}
+					isIncomplete={session.resultIncomplete}
 					generationStopped={session.resultStoppedEarly}
 					stopReason={session.resultStopReason}
 					onRetryGeneration={session.handleGetResult}

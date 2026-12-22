@@ -21,13 +21,24 @@ request_word_count: number,
 structured_result: unknown, 
 /**
  * the conversation was longer than the model's context: the oldest
- * turns were left out of the summary generation
+ * turns were left out of the summary generation, or single messages
+ * were cut short
  */
 truncated: boolean, 
 /**
  * how many transcript turns the summary fit dropped
  */
 dropped_turns: number, 
+/**
+ * how many messages the summary fit had to cut short
+ */
+shortened_turns: number, 
+/**
+ * the model stopped before it had finished `response` (the output
+ * budget, the time ceiling or a dropped stream): its end may be
+ * missing
+ */
+incomplete: boolean, 
 /**
  * the feedback idea document was shortened for the context window
  */

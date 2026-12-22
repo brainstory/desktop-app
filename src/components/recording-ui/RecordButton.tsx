@@ -5,7 +5,7 @@ import { cancelTranscriptionApi } from "@helpers/api/ai";
 import { describeError } from "@helpers/describeError";
 import { getInputMode, setInputMode } from "@helpers/storage";
 import ChangeInputTypeButton from "./ChangeInputTypeButton";
-import { isRetryUnavailable, useVoiceCapture, wasNotRecording } from "./useVoiceCapture";
+import { useVoiceCapture, wasNotRecording } from "./useVoiceCapture";
 import { isTranscriptionCancelled, isTransientTranscriptionError } from "./transcription";
 import { MicButton, MicPermissionDenied } from "./MicButton";
 import { micToggleLocked, type MicGate } from "./micGate";
@@ -150,9 +150,7 @@ function RecordButton({
 		// to run it again when another attempt can succeed (the endpoint
 		// hiccupped, the model was still loading) instead of making the
 		// person say it all once more.
-		setCanRetryTranscription(
-			isTransientTranscriptionError(error) && !isRetryUnavailable(error)
-		);
+		setCanRetryTranscription(isTransientTranscriptionError(error));
 		reportError(error);
 	};
 
@@ -167,7 +165,8 @@ function RecordButton({
 			return;
 		}
 		// an earlier attempt's error is settled by this success (the
-		// time-limit notice stays: it explains this very message)
+		// time-limit and lost-microphone notices stay: they explain this
+		// very message)
 		if (warningType === "error") dismiss();
 		// The message first, then "transcription over": the parent tells
 		// a spoken message from a typed one by the transcription still
@@ -193,6 +192,7 @@ function RecordButton({
 		onTranscriptionError: handleTranscriptionError,
 		onStartError: handleStartError,
 		onTimeLimit: () => setWarningType("timer"),
+		onMicrophoneLost: () => setWarningType("microphone-lost"),
 		onRecordingStarted: () => setAnnouncement("Recording started")
 	});
 

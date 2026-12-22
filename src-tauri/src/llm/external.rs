@@ -327,8 +327,8 @@ impl ExternalLlm {
 			.insert(self.memory_key(), traits);
 	}
 
-	/// [`Self::generate_detailed`] in the tuple shape the command layer
-	/// consumes: the text, the prompt token count (None: endpoints don't
+	/// [`Self::generate_detailed`] in the narrower tuple shape the
+	/// endpoint check and the engine tests read: the text, the prompt token count (None: endpoints don't
 	/// report one) and the number of dropped turns.
 	#[allow(clippy::too_many_arguments)]
 	pub async fn generate(

@@ -49,6 +49,25 @@ describe("StickyLoadingSection", () => {
 		expect(screen.getByRole("link", { name: "Open your idea →" })).toBeInTheDocument();
 	});
 
+	it("says when long messages were cut short and when the summary was cut off", () => {
+		const { rerender } = render(<StickyLoadingSection isFinishedGenerating ideaId="i1" />);
+		expect(screen.queryByText(/could only read the beginning/)).not.toBeInTheDocument();
+		expect(screen.queryByText(/stopped before it finished/)).not.toBeInTheDocument();
+
+		rerender(
+			<StickyLoadingSection
+				isFinishedGenerating
+				ideaId="i1"
+				shortenedTurns={1}
+				isIncomplete
+			/>
+		);
+		expect(screen.getByText(/beginning of one long message/)).toBeInTheDocument();
+		expect(screen.getByText(/stopped before it finished/)).toBeInTheDocument();
+		// nothing was left out, so the other notice stays away
+		expect(screen.queryByText(/only read the last part/)).not.toBeInTheDocument();
+	});
+
 	it("explains why the generation stopped", () => {
 		render(
 			<StickyLoadingSection
