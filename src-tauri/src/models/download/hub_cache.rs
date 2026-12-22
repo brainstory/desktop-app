@@ -22,42 +22,106 @@ pub fn model_url(spec: &ModelSpec, endpoint: &str) -> String {
 /// ~/.cache even on macOS/Windows, never the platform cache dirs).
 /// Discovery is read-only, so extra candidates are harmless.
 pub fn hf_hub_cache_candidates() -> Vec<PathBuf> {
+	hub_cache_candidates_from(|var| std::env::var(var).ok(), dirs::home_dir())
+}
+
+/// A cache location read from an environment variable, or None when it
+/// names no usable directory:
+/// - blank counts as unset (the XDG spec says so, and joining `hub`
+///   onto an empty `HF_HOME` would otherwise yield the relative `hub`);
+/// - a leading `~` is the home directory, as huggingface_hub expands it;
+/// - a relative path is ignored: it would resolve against whatever
+///   directory the app happened to be launched from, so the models
+///   would move (or "vanish") between launches.
+fn env_cache_path(value: Option<String>, home: Option<&Path>) -> Option<PathBuf> {
+	let value = value?;
+	let value = value.trim();
+	if value.is_empty() {
+		return None;
+	}
+	let path = if value == "~" {
+		home?.to_path_buf()
+	} else if let Some(rest) = value
+		.strip_prefix("~/")
+		.or_else(|| value.strip_prefix("~\\"))
+	{
+		home?.join(rest)
+	} else {
+		PathBuf::from(value)
+	};
+	path.is_absolute().then_some(path)
+}
+
+/// [`hf_hub_cache_candidates`] over an injected environment and home
+/// directory (pure, so the precedence and the rejection rules are
+/// testable without touching the process environment).
+fn hub_cache_candidates_from(
+	env: impl Fn(&str) -> Option<String>,
+	home: Option<PathBuf>,
+) -> Vec<PathBuf> {
 	let mut candidates: Vec<PathBuf> = Vec::new();
 	let mut push = |p: Option<PathBuf>| {
-		if let Some(p) = p.filter(|p| !p.as_os_str().is_empty()) {
+		if let Some(p) = p {
 			if !candidates.contains(&p) {
 				candidates.push(p);
 			}
 		}
 	};
+	let home_dir = home.as_deref();
 	for var in ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"] {
-		push(std::env::var(var).ok().map(|v| PathBuf::from(v.trim())));
+		push(env_cache_path(env(var), home_dir));
 	}
+	// the variable is validated BEFORE the subdirectory is joined on
+	push(env_cache_path(env("HF_HOME"), home_dir).map(|p| p.join("hub")));
 	push(
-		std::env::var("HF_HOME")
-			.ok()
-			.map(|v| PathBuf::from(v.trim()).join("hub")),
+		env_cache_path(env("XDG_CACHE_HOME"), home_dir).map(|p| p.join("huggingface").join("hub")),
 	);
 	push(
-		std::env::var("XDG_CACHE_HOME")
-			.ok()
-			.map(|v| PathBuf::from(v.trim()).join("huggingface").join("hub")),
+		home.as_ref()
+			.map(|home| home.join(".cache").join("huggingface").join("hub")),
 	);
-	push(dirs::home_dir().map(|home| home.join(".cache").join("huggingface").join("hub")));
 	candidates
 }
 
 /// Locate `spec`'s file inside a HuggingFace hub cache directory
-/// (`models--<org>--<repo>/snapshots/<rev>/<filename>`). Symlinked
-/// snapshot files (the normal layout) resolve through `is_file`.
-/// Returns the newest snapshot that contains the file.
+/// (`models--<org>--<repo>/snapshots/<rev>/<filename>`), restricted to
+/// entries that can be the pinned file:
+///
+/// 1. a snapshot link that resolves to `blobs/<pinned sha256>` (the
+///    normal layout of our own downloads and of huggingface tooling
+///    for the same bytes) wins, whichever snapshot is newest;
+/// 2. otherwise the newest snapshot whose regular file (the
+///    hardlink/copy layout) has the pinned length.
+///
+/// A same-named file of another length - a different upstream
+/// revision another tool fetched, or a truncated copy - is never
+/// returned: it is not the pinned model, and returning it would report
+/// a model as present that the app must not load.
 pub fn hf_cache_model_path(cache_dir: &Path, spec: &ModelSpec) -> Option<PathBuf> {
-	let repo_dir = cache_dir.join(format!("models--{}", spec.repo.replace('/', "--")));
+	let repo_dir = hf_repo_dir(cache_dir, spec);
 	let snapshots = repo_dir.join("snapshots");
+	// a hardlinked/copied entry of our blob has the blob's length; a
+	// published blob always has the pinned size, so the two agree
+	// outside fixtures
+	let blob_len = std::fs::metadata(hf_blob_path(cache_dir, spec))
+		.ok()
+		.map(|m| m.len());
 	let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
 	for entry in std::fs::read_dir(&snapshots).ok()?.flatten() {
 		let candidate = entry.path().join(spec.filename);
-		if !candidate.is_file() {
+		let Ok(meta) = std::fs::metadata(&candidate) else {
+			continue;
+		};
+		if !meta.is_file() {
+			continue;
+		}
+		let links_to_pin = std::fs::read_link(&candidate)
+			.ok()
+			.is_some_and(|target| target.file_name().is_some_and(|n| n == spec.sha256));
+		if links_to_pin {
+			return Some(candidate);
+		}
+		if meta.len() != spec.size_bytes && Some(meta.len()) != blob_len {
 			continue;
 		}
 		let modified = entry
@@ -101,8 +165,10 @@ pub fn hf_blob_path(cache: &Path, spec: &ModelSpec) -> PathBuf {
 
 /// Link a blob into a snapshot under `snapshots/<sha>/<filename>`,
 /// trying a relative symlink (the standard layout) first, then a
-/// hardlink (Windows without symlink privileges, or a symlink that
-/// doesn't resolve), then a copy. Idempotent; a dead link is replaced.
+/// hardlink (Windows without symlink privileges, a filesystem without
+/// symlinks such as exFAT, or a symlink that doesn't resolve), then a
+/// copy - on every platform. Idempotent; a dead link, or a regular
+/// entry that is not a full copy of the blob, is replaced.
 pub fn materialize_snapshot(cache: &Path, spec: &ModelSpec) -> Result<(), String> {
 	materialize_snapshot_in(cache, spec, spec.sha256)
 }
@@ -120,15 +186,17 @@ pub fn materialize_snapshot_in(
 	let snapshot_dir = hf_repo_dir(cache, spec).join("snapshots").join(snapshot);
 	std::fs::create_dir_all(&snapshot_dir).map_err(|e| e.to_string())?;
 	let link = snapshot_dir.join(spec.filename);
-	if link.symlink_metadata().is_ok() {
-		if link.is_file() {
+	let blob = hf_blob_path(cache, spec);
+	if let Ok(meta) = link.symlink_metadata() {
+		if snapshot_entry_is_current(&link, &meta, &blob) {
 			return Ok(());
 		}
 		// a link that doesn't resolve (e.g. an older build's Windows link
-		// with `/` separators): replace it rather than keep a dead entry
+		// with `/` separators), or a copy that was cut short (a full
+		// disk or a crash mid-copy): replace it rather than keep a dead
+		// or truncated entry the resolver would hand to a model parser
 		std::fs::remove_file(&link).map_err(|e| e.to_string())?;
 	}
-	let blob = hf_blob_path(cache, spec);
 	if !blob.is_file() {
 		return Err(format!("blob missing for {}", spec.id));
 	}
@@ -136,22 +204,88 @@ pub fn materialize_snapshot_in(
 	// creates a symlink whose relative target uses `/` without complaint,
 	// but never resolves it
 	let rel: PathBuf = ["..", "..", "blobs", spec.sha256].iter().collect();
+	publish_snapshot_entry(&blob, &link, |link| symlink_file(&rel, link))
+}
+
+/// Whether an existing snapshot entry already publishes the blob: a
+/// link that resolves, or a regular file (the hardlink/copy fallback)
+/// as long as the blob - a hardlink of it has, by definition, the same
+/// length; a copy that stopped early does not. With no blob to compare
+/// against, a regular file is kept as it is.
+fn snapshot_entry_is_current(link: &Path, meta: &std::fs::Metadata, blob: &Path) -> bool {
+	if meta.file_type().is_symlink() {
+		return link.is_file();
+	}
+	if !meta.is_file() {
+		return false;
+	}
+	match std::fs::metadata(blob) {
+		Ok(blob_meta) => blob_meta.len() == meta.len(),
+		Err(_) => true,
+	}
+}
+
+fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
 	#[cfg(target_family = "unix")]
 	{
-		std::os::unix::fs::symlink(&rel, &link).map_err(|e| e.to_string())?;
+		std::os::unix::fs::symlink(target, link)
 	}
 	#[cfg(target_os = "windows")]
 	{
-		use std::os::windows::fs as win_fs;
-		let linked = win_fs::symlink_file(&rel, &link).is_ok() && link.is_file();
-		if !linked {
-			let _ = std::fs::remove_file(&link);
-			std::fs::hard_link(&blob, &link)
-				.or_else(|_| std::fs::copy(&blob, &link).map(|_| ()))
-				.map_err(|e| e.to_string())?;
-		}
+		std::os::windows::fs::symlink_file(target, link)
+	}
+}
+
+/// Publish `blob` at `link`: the symlink when it can be created AND
+/// resolves, else a hardlink, else a copy. The copy is staged under a
+/// temporary name and renamed into place, so a copy that fails part
+/// way (the volume fills up) never leaves a truncated file under the
+/// name the resolver reads.
+fn publish_snapshot_entry(
+	blob: &Path,
+	link: &Path,
+	symlink: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+	if symlink(link).is_ok() && link.is_file() {
+		return Ok(());
+	}
+	let _ = std::fs::remove_file(link);
+	if std::fs::hard_link(blob, link).is_ok() {
+		return Ok(());
+	}
+	let staged = part_path(link);
+	let copied = std::fs::copy(blob, &staged)
+		.and_then(|_| sync_file(&staged))
+		.and_then(|_| std::fs::rename(&staged, link));
+	if let Err(e) = copied {
+		let _ = std::fs::remove_file(&staged);
+		return Err(e.to_string());
 	}
 	Ok(())
+}
+
+/// Flush a file this process just wrote to disk. Opened for writing
+/// where possible (flushing a read-only handle is refused on Windows);
+/// a copy that inherited a read-only mode is flushed through a read
+/// handle, which unix accepts.
+fn sync_file(path: &Path) -> std::io::Result<()> {
+	std::fs::OpenOptions::new()
+		.write(true)
+		.open(path)
+		.or_else(|_| std::fs::File::open(path))?
+		.sync_all()
+}
+
+/// Flush a directory's entries (a rename or a new link in it) to disk
+/// where the platform lets a directory be opened for that. Best
+/// effort: a failure is logged, never fatal.
+fn sync_dir(dir: &Path) {
+	#[cfg(target_family = "unix")]
+	if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+		log::warn!("could not sync {}: {e}", dir.display());
+	}
+	#[cfg(not(target_family = "unix"))]
+	let _ = dir;
 }
 
 /// Streaming sha256 of a file, lowercase hex.
@@ -199,15 +333,41 @@ pub fn migrate_legacy_models(models_dir: &Path, cache: &Path) {
 /// is independently usable - a blob whose streamed sha256 matches the
 /// pin AND a snapshot entry that resolves (the resolver in state.rs
 /// reads `snapshots/<rev>/<filename>`, never a bare blob). Same-volume
-/// and cross-volume moves share the temp-copy/verify/publish ordering:
-/// a same-volume rename would move the only good copy to a staging
-/// name nothing resolves (and the startup sweep reclaims a
-/// full-length `.part`), while a copy leaves the app copy discoverable
-/// until the published blob plus snapshot replace it. Every failure
+/// and cross-volume moves share the stage/verify/publish ordering: a
+/// same-volume rename would move the only good copy to a staging name
+/// nothing resolves, while a hardlink (same volume) or a copy (across
+/// volumes) leaves the app copy discoverable until the published blob
+/// plus snapshot replace it. The staged bytes are flushed to disk
+/// before they are published, so a power loss cannot leave a short
+/// blob behind a deleted original. Every failure
 /// path keeps either the untouched original or a verified copy, and
 /// the whole migration is idempotent, so a retry after an
 /// interruption is always safe.
 fn migrate_one(models_dir: &Path, cache: &Path, spec: &ModelSpec) {
+	migrate_one_with(models_dir, cache, spec, &MigrationIo::REAL)
+}
+
+/// The two filesystem operations of a migration that tests need to
+/// steer: staging by hardlink (unavailable across volumes) and the
+/// free-space reading that decides whether a full copy may start.
+struct MigrationIo {
+	hard_link: fn(&Path, &Path) -> std::io::Result<()>,
+	available_space: fn(&Path) -> std::io::Result<u64>,
+}
+
+impl MigrationIo {
+	const REAL: MigrationIo = MigrationIo {
+		hard_link: |source, link| std::fs::hard_link(source, link),
+		available_space: |dir| fs4::available_space(dir),
+	};
+}
+
+/// Scratch room a migration copy leaves free beyond the model itself,
+/// so filling the volume to the last byte never starves the app's own
+/// writes (its database lives on the same disk in the default layout).
+const MIGRATION_SPACE_MARGIN: u64 = 64 * 1024 * 1024;
+
+fn migrate_one_with(models_dir: &Path, cache: &Path, spec: &ModelSpec, io: &MigrationIo) {
 	let app_file = models_dir.join(spec.filename);
 	let blob = hf_blob_path(cache, spec);
 
@@ -288,6 +448,51 @@ fn migrate_one(models_dir: &Path, cache: &Path, spec: &ModelSpec) {
 				return;
 			}
 		};
+		let Some(blobs_dir) = blob.parent() else {
+			return;
+		};
+		if let Err(e) = std::fs::create_dir_all(blobs_dir) {
+			log::warn!("could not create the cache blobs dir: {e}");
+			return;
+		}
+		// Stage under the temp name first, verify, then publish: a
+		// partial or bad copy never lands under the final name, and the
+		// app copy stays put until the blob is published.
+		//
+		// On the same volume the staging entry is a hardlink to the app
+		// copy: no second multi-GB copy, no extra disk space, and the
+		// bytes verified below ARE the staged bytes. Only when linking
+		// is impossible (another volume, a filesystem without
+		// hardlinks) is the file really copied - and only after
+		// checking that it fits, BEFORE the multi-GB hash: a copy that
+		// can only end in a full disk would otherwise be re-hashed,
+		// re-attempted and deleted again on every launch, holding back
+		// the engine load each time and starving the app's other writes
+		// while the volume is full.
+		let tmp = part_path(&blob);
+		let _ = std::fs::remove_file(&tmp);
+		// (a symlinked app copy is copied: a hardlink would link the
+		// symlink itself and dangle once the app entry is removed)
+		let app_is_regular = std::fs::symlink_metadata(&app_file)
+			.map(|meta| meta.file_type().is_file())
+			.unwrap_or(false);
+		let linked = app_is_regular && (io.hard_link)(&app_file, &tmp).is_ok();
+		if !linked {
+			let needed = app_meta.len().saturating_add(MIGRATION_SPACE_MARGIN);
+			match (io.available_space)(blobs_dir) {
+				Ok(available) if available < needed => {
+					log::warn!(
+						"leaving {} in the app models dir: the hub cache volume has {available} bytes free and the copy needs {needed}",
+						spec.id
+					);
+					return;
+				}
+				Ok(_) => {}
+				// an unreadable free-space figure is no reason to refuse:
+				// the copy itself reports a full disk
+				Err(e) => log::warn!("could not read the free space of the hub cache volume: {e}"),
+			}
+		}
 		match snapshot_file_is_pinned(&app_file, &app_meta, spec) {
 			Some(true) => {}
 			Some(false) => {
@@ -295,6 +500,7 @@ fn migrate_one(models_dir: &Path, cache: &Path, spec: &ModelSpec) {
 					"leaving {} in the app models dir: its content does not match the pinned hash",
 					spec.id
 				);
+				let _ = std::fs::remove_file(&tmp);
 				return;
 			}
 			None => {
@@ -302,36 +508,43 @@ fn migrate_one(models_dir: &Path, cache: &Path, spec: &ModelSpec) {
 					"leaving {} in the app models dir: its content could not be verified",
 					spec.id
 				);
+				let _ = std::fs::remove_file(&tmp);
 				return;
 			}
 		}
-		if let Some(parent) = blob.parent() {
-			if let Err(e) = std::fs::create_dir_all(parent) {
-				log::warn!("could not create the cache blobs dir: {e}");
+		if !linked {
+			if let Err(e) = std::fs::copy(&app_file, &tmp) {
+				log::warn!("could not copy {} into the cache: {e}", spec.id);
+				let _ = std::fs::remove_file(&tmp);
 				return;
 			}
-		}
-		// temp-copy/verify/publish on every volume: a partial or bad
-		// copy never lands under the final name, and the app copy
-		// stays put until the blob is published
-		let tmp = part_path(&blob);
-		if let Err(e) = std::fs::copy(&app_file, &tmp) {
-			log::warn!("could not copy {} into the cache: {e}", spec.id);
-			let _ = std::fs::remove_file(&tmp);
-			return;
-		}
-		// verify the staged bytes before publishing them: a faulty
-		// disk must not put unverified content under the pinned name
-		let staged = std::fs::metadata(&tmp)
-			.ok()
-			.and_then(|meta| snapshot_file_is_pinned(&tmp, &meta, spec));
-		if staged != Some(true) {
-			log::warn!(
-				"the staged copy of {} did not verify ({staged:?}); keeping the app copy",
-				spec.id
-			);
-			let _ = std::fs::remove_file(&tmp);
-			return;
+			// verify the staged bytes before publishing them: a faulty
+			// disk must not put unverified content under the pinned name
+			let staged = std::fs::metadata(&tmp)
+				.ok()
+				.and_then(|meta| snapshot_file_is_pinned(&tmp, &meta, spec));
+			if staged != Some(true) {
+				log::warn!(
+					"the staged copy of {} did not verify ({staged:?}); keeping the app copy",
+					spec.id
+				);
+				let _ = std::fs::remove_file(&tmp);
+				return;
+			}
+			// The read-back above can be answered from the page cache:
+			// make the copied bytes durable BEFORE they are published
+			// and the app copy is dropped, or a power loss in between
+			// could leave a short blob under the pinned name and no
+			// original. (A hardlinked staging entry is the app copy's
+			// own, long since written data.)
+			if let Err(e) = sync_file(&tmp) {
+				log::warn!(
+					"could not flush the staged copy of {} to disk: {e}; keeping the app copy",
+					spec.id
+				);
+				let _ = std::fs::remove_file(&tmp);
+				return;
+			}
 		}
 		// atomic publish. A unix rename replaces an existing entry;
 		// where it cannot (Windows over an existing file, or a non-file
@@ -347,6 +560,7 @@ fn migrate_one(models_dir: &Path, cache: &Path, spec: &ModelSpec) {
 			let _ = std::fs::remove_file(&tmp);
 			return;
 		}
+		sync_dir(blobs_dir);
 	}
 
 	// The blob is verified; publish the snapshot BEFORE dropping the
@@ -366,6 +580,9 @@ fn migrate_one(models_dir: &Path, cache: &Path, spec: &ModelSpec) {
 		);
 		return;
 	}
+	// the snapshot entry must be as durable as the blob before the
+	// original goes
+	sync_dir(&hf_repo_dir(cache, spec).join("snapshots").join(spec.sha256));
 	// A verified, discoverable destination exists: the app copy is now
 	// redundant. A failed removal is harmless - the next launch
 	// retries it through the verified-blob path above.
@@ -383,9 +600,14 @@ fn migrate_one(models_dir: &Path, cache: &Path, spec: &ModelSpec) {
 /// scan that actually completed. An unreadable directory or entry is
 /// returned as `Err` - uncertainty, never absence: the caller must
 /// retain the blob rather than prune it on a failed scan. A broken
-/// symlink references nothing. A non-symlink entry (hardlink or
-/// copied fallback, e.g. on Windows) hides its target, so it counts
-/// as referencing - never prune what might be in use.
+/// symlink references nothing. Neither does a non-symlink entry (the
+/// hardlink or copy fallback, e.g. on Windows without the symlink
+/// privilege): it holds its bytes itself - a hardlink keeps the data
+/// alive after the `blobs/<sha>` name goes, a copy never shared it -
+/// so pruning the blob cannot break it. Counting such entries as
+/// references kept every blob of a repo with several models (or of a
+/// multi-file model) forever, because some unrelated regular file was
+/// always present.
 fn blob_referenced(snapshots_dir: &Path, sha: &str) -> Result<bool, String> {
 	let revs = std::fs::read_dir(snapshots_dir)
 		.map_err(|e| format!("cannot scan {}: {e}", snapshots_dir.display()))?;
@@ -416,11 +638,9 @@ fn blob_referenced(snapshots_dir: &Path, sha: &str) -> Result<bool, String> {
 					}
 					Err(_) => return Ok(true), // unreadable link: conservatively in use
 				}
-			} else if !file_type.is_dir() {
-				// not a symlink: a hardlink or copied fallback entry
-				// hides its target - conservatively in use
-				return Ok(true);
 			}
+			// not a symlink: a hardlink or copied fallback entry depends
+			// on no blob name (see above)
 		}
 	}
 	Ok(false)
@@ -612,48 +832,202 @@ mod hf_cache_tests {
 	}
 
 	#[test]
-	fn other_model_downloads_still_use_main() {
+	fn every_download_url_names_the_pinned_commit() {
+		// size and sha256 are pinned, so the URL must name the commit
+		// that holds those bytes: `resolve/main/` breaks every shipped
+		// build the day upstream re-uploads the file
 		let endpoint = "https://hf.example";
 		for spec in LLM_MODELS.iter().chain(STT_MODELS.iter()) {
-			if spec.id != "parakeet-tdt-0.6b-v3" {
+			for file in spec.all_file_specs() {
+				assert!(
+					file.revision.len() == 40
+						&& file.revision.chars().all(|c| c.is_ascii_hexdigit()),
+					"{} ({}) is not pinned to a commit: {}",
+					spec.id,
+					file.filename,
+					file.revision
+				);
 				assert_eq!(
-					model_url(spec, endpoint),
-					format!("{endpoint}/{}/resolve/main/{}", spec.repo, spec.filename)
+					model_url(&file, endpoint),
+					format!(
+						"{endpoint}/{}/resolve/{}/{}",
+						file.repo, file.revision, file.filename
+					)
 				);
 			}
 		}
 	}
 
+	/// A catalog-shaped fixture whose pinned sha and size match `content`.
+	fn spec_for(content: &[u8]) -> super::ModelSpec {
+		use sha2::{Digest, Sha256};
+		let mut spec = LLM_MODELS[0].clone();
+		let hex: String = Sha256::digest(content)
+			.iter()
+			.map(|b| format!("{b:02x}"))
+			.collect();
+		spec.sha256 = Box::leak(hex.into_boxed_str());
+		spec.size_bytes = content.len() as u64;
+		spec
+	}
+
+	/// Set a snapshot revision directory's mtime (what "newest" reads).
+	#[cfg(target_family = "unix")]
+	fn set_dir_age(dir: &std::path::Path, age: std::time::Duration) {
+		std::fs::File::open(dir)
+			.expect("open dir")
+			.set_modified(std::time::SystemTime::now() - age)
+			.expect("set dir mtime");
+	}
+
+	#[cfg(target_family = "unix")]
 	#[test]
 	fn hf_cache_layout_resolves_and_picks_the_newest_snapshot() {
 		let dir = tempfile::tempdir().expect("tempdir");
-		let spec = &LLM_MODELS[0];
+		let content = b"pinned model bytes";
+		let spec = spec_for(content);
 		let repo_dir = dir
 			.path()
 			.join(format!("models--{}", spec.repo.replace('/', "--")))
 			.join("snapshots");
 
-		// two snapshot revisions; only one carries the file
-		let old_rev = repo_dir.join("aaaa");
-		let new_rev = repo_dir.join("bbbb");
-		std::fs::create_dir_all(&old_rev).unwrap();
-		std::fs::create_dir_all(&new_rev).unwrap();
-		std::fs::write(old_rev.join(spec.filename), b"old").unwrap();
-		std::fs::write(new_rev.join(spec.filename), b"new").unwrap();
-		// only one revision has the file: deterministic resolution
-		std::fs::remove_file(old_rev.join(spec.filename)).unwrap();
-
-		let found = hf_cache_model_path(dir.path(), spec).expect("resolved");
-		assert_eq!(found, new_rev.join(spec.filename));
-
-		// (the empty old_rev snapshot exercises the skip path already)
+		// two snapshot revisions BOTH carry a regular file of the pinned
+		// length (the hardlink/copy layout): the newer revision wins,
+		// whichever order the directory lists them in
+		let rev_a = repo_dir.join("aaaa");
+		let rev_b = repo_dir.join("bbbb");
+		for rev in [&rev_a, &rev_b] {
+			std::fs::create_dir_all(rev).unwrap();
+			std::fs::write(rev.join(spec.filename), content).unwrap();
+		}
+		let hour = std::time::Duration::from_secs(3600);
+		set_dir_age(&rev_a, hour * 2);
+		set_dir_age(&rev_b, hour);
 		assert_eq!(
-			hf_cache_model_path(dir.path(), spec),
-			Some(new_rev.join(spec.filename))
+			hf_cache_model_path(dir.path(), &spec),
+			Some(rev_b.join(spec.filename)),
+			"the newer snapshot wins"
+		);
+		// swap the ages: the answer follows the mtime, not the name
+		set_dir_age(&rev_a, hour);
+		set_dir_age(&rev_b, hour * 2);
+		assert_eq!(
+			hf_cache_model_path(dir.path(), &spec),
+			Some(rev_a.join(spec.filename)),
+			"the newer snapshot wins regardless of listing order"
+		);
+
+		// a snapshot without the file is skipped
+		std::fs::remove_file(rev_a.join(spec.filename)).unwrap();
+		assert_eq!(
+			hf_cache_model_path(dir.path(), &spec),
+			Some(rev_b.join(spec.filename))
 		);
 		// no snapshot with the file -> None
-		std::fs::remove_file(new_rev.join(spec.filename)).unwrap();
-		assert_eq!(hf_cache_model_path(dir.path(), spec), None);
+		std::fs::remove_file(rev_b.join(spec.filename)).unwrap();
+		assert_eq!(hf_cache_model_path(dir.path(), &spec), None);
+	}
+
+	#[cfg(target_family = "unix")]
+	#[test]
+	fn the_pinned_snapshot_wins_over_a_newer_foreign_revision() {
+		// `hf download` of a newer upstream revision for another tool
+		// leaves a newer snapshot with the same filename: it is not
+		// the pinned model and must never shadow (or stand in for) it
+		let dir = tempfile::tempdir().expect("tempdir");
+		let content = b"pinned model bytes";
+		let spec = spec_for(content);
+		let blob = super::hf_blob_path(dir.path(), &spec);
+		std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+		std::fs::write(&blob, content).unwrap();
+		super::materialize_snapshot(dir.path(), &spec).expect("publish");
+		let snapshots = blob.parent().unwrap().parent().unwrap().join("snapshots");
+		let pinned = snapshots.join(spec.sha256);
+		let foreign = snapshots.join("0123456789abcdef0123456789abcdef01234567");
+		std::fs::create_dir_all(&foreign).unwrap();
+		std::fs::write(
+			foreign.join(spec.filename),
+			b"a newer upstream revision, other bytes",
+		)
+		.unwrap();
+		set_dir_age(&pinned, std::time::Duration::from_secs(7200));
+
+		assert_eq!(
+			hf_cache_model_path(dir.path(), &spec),
+			Some(pinned.join(spec.filename)),
+			"the link to blobs/<pinned sha> wins over a newer snapshot"
+		);
+
+		// with the pinned entry gone, the foreign revision does not
+		// count as the model: nothing resolves, so the app offers a
+		// download instead of loading unpinned bytes
+		std::fs::remove_file(pinned.join(spec.filename)).unwrap();
+		assert_eq!(hf_cache_model_path(dir.path(), &spec), None);
+	}
+
+	#[test]
+	fn cache_candidates_ignore_blank_and_relative_values_and_expand_the_home() {
+		use super::hub_cache_candidates_from;
+		use std::path::PathBuf;
+		let home = std::env::temp_dir().join("home-fixture");
+		let default = home.join(".cache").join("huggingface").join("hub");
+		let candidates = |vars: &[(&str, &str)]| {
+			let vars: Vec<(String, String)> = vars
+				.iter()
+				.map(|(k, v)| (k.to_string(), v.to_string()))
+				.collect();
+			hub_cache_candidates_from(
+				move |name| {
+					vars.iter()
+						.find(|(key, _)| key == name)
+						.map(|(_, value)| value.clone())
+				},
+				Some(home.clone()),
+			)
+		};
+
+		// An empty HF_HOME / XDG_CACHE_HOME is "unset" (the XDG spec
+		// says so): joining `hub` onto it gave the RELATIVE path `hub`,
+		// which then beat the default and put multi-GB models under
+		// whatever directory the app was launched from.
+		assert_eq!(
+			candidates(&[
+				("HF_HUB_CACHE", ""),
+				("HUGGINGFACE_HUB_CACHE", "   "),
+				("HF_HOME", ""),
+				("XDG_CACHE_HOME", " "),
+			]),
+			vec![default.clone()]
+		);
+		// relative values are ignored for the same reason
+		assert_eq!(
+			candidates(&[("HF_HOME", "hf"), ("XDG_CACHE_HOME", "cache/dir")]),
+			vec![default.clone()]
+		);
+		// a leading `~` is the home directory, as huggingface_hub reads it
+		assert_eq!(
+			candidates(&[("HF_HOME", "~/hf"), ("HF_HUB_CACHE", "~")]),
+			vec![home.clone(), home.join("hf").join("hub"), default.clone()]
+		);
+		// precedence, trimming and de-duplication of absolute values
+		let abs = |name: &str| -> PathBuf { std::env::temp_dir().join(name) };
+		let as_str = |path: &PathBuf| path.to_string_lossy().into_owned();
+		assert_eq!(
+			candidates(&[
+				("XDG_CACHE_HOME", &as_str(&abs("xdg"))),
+				("HF_HOME", &as_str(&abs("hfhome"))),
+				("HUGGINGFACE_HUB_CACHE", &as_str(&abs("hubcache"))),
+				("HF_HUB_CACHE", &format!("  {}  ", as_str(&abs("hubcache")))),
+			]),
+			vec![
+				abs("hubcache"),
+				abs("hfhome").join("hub"),
+				abs("xdg").join("huggingface").join("hub"),
+				default,
+			]
+		);
+		// no home directory and nothing configured: no candidate at all
+		assert!(hub_cache_candidates_from(|_| None, None).is_empty());
 	}
 
 	#[test]
@@ -712,6 +1086,34 @@ mod cache_storage_tests {
 	/// the point of the test (content identification).
 	fn pinned_spec(content: &[u8]) -> super::ModelSpec {
 		spec_for(content)
+	}
+
+	/// Set unix permission bits on `path`.
+	#[cfg(target_family = "unix")]
+	fn chmod(path: &std::path::Path, mode: u32) {
+		use std::os::unix::fs::PermissionsExt;
+		let mut perms = std::fs::metadata(path).unwrap().permissions();
+		perms.set_mode(mode);
+		std::fs::set_permissions(path, perms).unwrap();
+	}
+
+	/// Whether permission bits bind this process. They do not for root
+	/// (a container, some CI jobs): a mode-000 file stays readable and
+	/// a mode-555 directory writable, so a test that injects a failure
+	/// through chmod cannot inject anything there and has to skip - it
+	/// would otherwise fail on correct code.
+	#[cfg(target_family = "unix")]
+	fn permissions_are_enforced() -> bool {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let probe = dir.path().join("probe");
+		std::fs::write(&probe, b"x").unwrap();
+		chmod(&probe, 0o000);
+		let enforced = std::fs::File::open(&probe).is_err();
+		chmod(&probe, 0o644);
+		if !enforced {
+			eprintln!("skipped: permission bits are not enforced for this user (root?)");
+		}
+		enforced
 	}
 
 	#[test]
@@ -872,6 +1274,9 @@ mod cache_storage_tests {
 	#[cfg(target_family = "unix")]
 	#[test]
 	fn an_unverifiable_blob_never_deletes_the_app_copy() {
+		if !permissions_are_enforced() {
+			return;
+		}
 		// a blob that cannot be READ is uncertainty, not validity: the
 		// app copy is the only provably-good copy and must survive
 		use std::os::unix::fs::PermissionsExt;
@@ -1106,6 +1511,9 @@ mod cache_storage_tests {
 	#[cfg(target_family = "unix")]
 	#[test]
 	fn migration_survives_a_readonly_blobs_dir() {
+		if !permissions_are_enforced() {
+			return;
+		}
 		// a copy that cannot even start leaves the original untouched
 		use std::os::unix::fs::PermissionsExt;
 		let (_dir, models, cache) = migration_fixture("ro");
@@ -1404,6 +1812,9 @@ mod cache_storage_tests {
 	#[cfg(target_family = "unix")]
 	#[test]
 	fn an_unreadable_snapshots_dir_skips_removal_and_retains_the_blob() {
+		if !permissions_are_enforced() {
+			return;
+		}
 		use std::os::unix::fs::PermissionsExt;
 		let cache = tempfile::tempdir().expect("tempdir");
 		let content = b"pinned model bytes";
@@ -1442,6 +1853,9 @@ mod cache_storage_tests {
 	#[cfg(target_family = "unix")]
 	#[test]
 	fn an_unreadable_revision_dir_retains_the_blob() {
+		if !permissions_are_enforced() {
+			return;
+		}
 		use std::os::unix::fs::PermissionsExt;
 		let cache = tempfile::tempdir().expect("tempdir");
 		let content = b"pinned model bytes";
@@ -1471,5 +1885,276 @@ mod cache_storage_tests {
 			blob.is_file(),
 			"an unreadable revision is uncertainty, not absence: the blob must not be pruned"
 		);
+	}
+
+	/// Publish `spec`'s blob the way a host without symlinks does: a
+	/// REGULAR file (hardlink) under `snapshots/<snapshot>/`.
+	fn publish_as_regular_file(
+		cache: &std::path::Path,
+		spec: &super::ModelSpec,
+		snapshot: &str,
+		content: &[u8],
+	) -> std::path::PathBuf {
+		let blob = hf_blob_path(cache, spec);
+		std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+		std::fs::write(&blob, content).unwrap();
+		let dir = blob
+			.parent()
+			.unwrap()
+			.parent()
+			.unwrap()
+			.join("snapshots")
+			.join(snapshot);
+		std::fs::create_dir_all(&dir).unwrap();
+		let entry = dir.join(spec.filename);
+		std::fs::hard_link(&blob, &entry).unwrap();
+		entry
+	}
+
+	#[test]
+	fn deleting_one_model_of_a_shared_repo_frees_its_blob_in_the_hardlink_layout() {
+		// Windows without the symlink privilege publishes hardlinks.
+		// Several catalog models share one repo (six whisper models in
+		// ggerganov/whisper.cpp), and a multi-file model keeps all its
+		// files in one snapshot folder - so some OTHER regular file is
+		// always present. It must not count as a reference to the blob
+		// being deleted: the delete reported success while keeping the
+		// multi-GB blob, and the next launch re-published the model.
+		let cache = tempfile::tempdir().expect("tempdir");
+		let kept_content = b"the model that stays";
+		let gone_content = b"the model the user deletes";
+		let mut kept = pinned_spec(kept_content);
+		kept.filename = "ggml-base.bin";
+		let mut gone = pinned_spec(gone_content);
+		gone.filename = "ggml-large-v3-turbo.bin";
+		let kept_entry = publish_as_regular_file(cache.path(), &kept, kept.sha256, kept_content);
+		let gone_entry = publish_as_regular_file(cache.path(), &gone, gone.sha256, gone_content);
+		// a companion-style neighbour in the deleted model's own folder
+		std::fs::write(gone_entry.parent().unwrap().join("vocab.txt"), b"tokens").unwrap();
+
+		assert!(remove_cached_model(cache.path(), &gone, &Default::default()).expect("remove"));
+
+		assert!(!gone_entry.exists(), "the snapshot entry is removed");
+		assert!(
+			!hf_blob_path(cache.path(), &gone).exists(),
+			"the blob is freed: no snapshot LINKS to it"
+		);
+		assert!(kept_entry.is_file(), "the other model is untouched");
+		assert!(hf_blob_path(cache.path(), &kept).is_file());
+
+		// and startup migration has nothing left to re-publish
+		let models = cache.path().join("no-app-models");
+		std::fs::create_dir_all(&models).unwrap();
+		migrate_one(&models, cache.path(), &gone);
+		assert!(
+			hf_cache_model_path(cache.path(), &gone).is_none(),
+			"a deleted model must not come back on the next launch"
+		);
+	}
+
+	#[test]
+	fn a_snapshot_entry_falls_back_to_a_hardlink_and_then_a_copy() {
+		use super::publish_snapshot_entry;
+		let dir = tempfile::tempdir().expect("tempdir");
+		let blob = dir.path().join("blob");
+		std::fs::write(&blob, b"model bytes").unwrap();
+		let no_symlinks = |_: &std::path::Path| -> std::io::Result<()> {
+			Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+		};
+
+		// a filesystem (exFAT) or an account (Windows without Developer
+		// Mode) that refuses symlinks: on EVERY platform the entry is
+		// still published, instead of failing a finished multi-GB
+		// download at its very last step
+		let link = dir.path().join("entry.gguf");
+		publish_snapshot_entry(&blob, &link, no_symlinks).expect("published without a symlink");
+		assert!(
+			link.symlink_metadata().unwrap().file_type().is_file(),
+			"a regular file stands in for the link"
+		);
+		assert_eq!(std::fs::read(&link).unwrap(), b"model bytes");
+
+		// a symlink that is created but does not resolve counts as a
+		// failed symlink, not as a published entry
+		#[cfg(target_family = "unix")]
+		{
+			let dead = dir.path().join("dead.gguf");
+			publish_snapshot_entry(&blob, &dead, |link| {
+				std::os::unix::fs::symlink("missing-target", link)
+			})
+			.expect("published");
+			assert_eq!(std::fs::read(&dead).unwrap(), b"model bytes");
+		}
+
+		// nothing to link or copy: the failure is reported and no
+		// partial entry or staging file is left under the snapshot
+		let missing = dir.path().join("no-such-blob");
+		let failed = dir.path().join("failed.gguf");
+		publish_snapshot_entry(&missing, &failed, no_symlinks).expect_err("no source");
+		assert!(failed.symlink_metadata().is_err());
+		assert!(part_path(&failed).symlink_metadata().is_err());
+	}
+
+	#[test]
+	fn materialize_replaces_a_truncated_copy_of_the_blob() {
+		// the copy fallback was cut short (a full disk, a crash): the
+		// leftover has the right name and the wrong length. Accepting it
+		// as "already published" got the app copy deleted by the
+		// migration and a re-download reported done for a file that
+		// cannot load.
+		let cache = tempfile::tempdir().expect("tempdir");
+		let content = b"complete model bytes";
+		let spec = spec_for(content);
+		let blob = hf_blob_path(cache.path(), &spec);
+		std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+		std::fs::write(&blob, content).unwrap();
+		let snapshot = blob
+			.parent()
+			.unwrap()
+			.parent()
+			.unwrap()
+			.join("snapshots")
+			.join(spec.sha256);
+		std::fs::create_dir_all(&snapshot).unwrap();
+		let entry = snapshot.join(spec.filename);
+		std::fs::write(&entry, &content[..7]).unwrap();
+
+		materialize_snapshot(cache.path(), &spec).expect("materialize");
+
+		assert_eq!(
+			std::fs::read(&entry).unwrap(),
+			content.to_vec(),
+			"the truncated entry is replaced by the whole blob"
+		);
+		assert_eq!(
+			hf_cache_model_path(cache.path(), &spec),
+			Some(entry.clone())
+		);
+
+		// a full-length regular entry (the intact hardlink/copy layout)
+		// is left exactly as it is
+		std::fs::remove_file(&entry).unwrap();
+		std::fs::write(&entry, content).unwrap();
+		materialize_snapshot(cache.path(), &spec).expect("materialize again");
+		assert!(entry.symlink_metadata().unwrap().file_type().is_file());
+	}
+
+	#[test]
+	fn a_truncated_snapshot_entry_never_stands_in_for_the_model() {
+		// same name, wrong length, and no blob to repair it from: it is
+		// not the pinned file, so the migration keeps the app copy
+		// until a real destination exists
+		let (_dir, models, cache) = migration_fixture("truncated-entry");
+		let good = b"good model content";
+		let spec = pinned_spec(good);
+		let snapshot = cache
+			.join(format!("models--{}", spec.repo.replace('/', "--")))
+			.join("snapshots")
+			.join("some-revision");
+		std::fs::create_dir_all(&snapshot).unwrap();
+		std::fs::write(snapshot.join(spec.filename), &good[..5]).unwrap();
+		assert_eq!(hf_cache_model_path(&cache, &spec), None);
+
+		let app = models.join(spec.filename);
+		std::fs::write(&app, good).unwrap();
+		migrate_one(&models, &cache, &spec);
+		let found = hf_cache_model_path(&cache, &spec).expect("migrated");
+		assert_eq!(std::fs::read(found).unwrap(), good.to_vec());
+		assert!(!app.exists());
+	}
+
+	fn no_hard_links(_: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
+		Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+	}
+
+	#[test]
+	fn a_migration_that_cannot_fit_never_starts_and_keeps_the_app_copy() {
+		// another volume (no hardlink) without room for a second copy:
+		// the copy is not attempted at all - it could only fill the
+		// disk, fail, be cleaned up and repeat on every launch
+		let (_dir, models, cache) = migration_fixture("no-room");
+		let good = b"good model content";
+		let spec = pinned_spec(good);
+		let app = models.join(spec.filename);
+		std::fs::write(&app, good).unwrap();
+		let io = super::MigrationIo {
+			hard_link: no_hard_links,
+			// one byte short of the model plus the scratch margin
+			available_space: |_| Ok(18 + super::MIGRATION_SPACE_MARGIN - 1),
+		};
+		assert_eq!(good.len(), 18);
+
+		super::migrate_one_with(&models, &cache, &spec, &io);
+
+		assert_eq!(std::fs::read(&app).unwrap(), good.to_vec());
+		let blob = hf_blob_path(&cache, &spec);
+		assert!(!blob.exists(), "nothing was copied");
+		assert!(!part_path(&blob).exists(), "no staging file was started");
+		assert!(hf_cache_model_path(&cache, &spec).is_none());
+
+		// with exactly enough room the copy path runs to completion
+		let io = super::MigrationIo {
+			hard_link: no_hard_links,
+			available_space: |_| Ok(18 + super::MIGRATION_SPACE_MARGIN),
+		};
+		super::migrate_one_with(&models, &cache, &spec, &io);
+		assert!(!app.exists(), "the app copy is retired");
+		assert_eq!(std::fs::read(&blob).unwrap(), good.to_vec());
+		assert!(hf_cache_model_path(&cache, &spec).is_some());
+	}
+
+	#[cfg(target_family = "unix")]
+	#[test]
+	fn a_same_volume_migration_links_instead_of_copying() {
+		// the staged entry is a hardlink of the app copy: the blob IS
+		// the original file (same inode), so no second multi-GB copy is
+		// written and no free space is needed
+		use std::os::unix::fs::MetadataExt;
+		let (_dir, models, cache) = migration_fixture("link");
+		let good = b"good model content";
+		let spec = pinned_spec(good);
+		let app = models.join(spec.filename);
+		std::fs::write(&app, good).unwrap();
+		let inode = std::fs::metadata(&app).unwrap().ino();
+		let io = super::MigrationIo {
+			hard_link: |source, link| std::fs::hard_link(source, link),
+			// not a byte free: a copy would be refused
+			available_space: |_| Ok(0),
+		};
+
+		super::migrate_one_with(&models, &cache, &spec, &io);
+
+		assert!(!app.exists(), "the app copy is retired");
+		let blob = hf_blob_path(&cache, &spec);
+		assert_eq!(std::fs::metadata(&blob).unwrap().ino(), inode);
+		assert_eq!(
+			std::fs::read(hf_cache_model_path(&cache, &spec).expect("resolves")).unwrap(),
+			good.to_vec()
+		);
+		assert!(!part_path(&blob).exists());
+	}
+
+	#[cfg(target_family = "unix")]
+	#[test]
+	fn a_symlinked_app_copy_is_copied_not_linked() {
+		// hardlinking a symlink would publish the LINK as the blob,
+		// which dangles the moment the app entry is removed
+		let (dir, models, cache) = migration_fixture("symlinked-app");
+		let good = b"good model content";
+		let spec = pinned_spec(good);
+		let elsewhere = dir.path().join("elsewhere.gguf");
+		std::fs::write(&elsewhere, good).unwrap();
+		let app = models.join(spec.filename);
+		std::os::unix::fs::symlink(&elsewhere, &app).unwrap();
+
+		migrate_one(&models, &cache, &spec);
+
+		let blob = hf_blob_path(&cache, &spec);
+		assert!(
+			blob.symlink_metadata().unwrap().file_type().is_file(),
+			"the blob holds the bytes itself"
+		);
+		assert_eq!(std::fs::read(&blob).unwrap(), good.to_vec());
+		assert!(app.symlink_metadata().is_err(), "the app entry is retired");
 	}
 }
