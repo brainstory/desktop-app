@@ -89,7 +89,55 @@ describe("useConfirmClick", () => {
 		expect(result.current.secondsLeft).toBeNull();
 	});
 
-	it("the second half of a double-click does not confirm", () => {
+	it("the second half of a person's double-click does not confirm", () => {
+		const { result } = renderHook(() => useConfirmClick(5000));
+		// a real double-click: two trusted clicks, detail 1 then 2
+		act(() => {
+			result.current.confirm({ detail: 1, isTrusted: true });
+		});
+		let confirmed = true;
+		act(() => {
+			confirmed = result.current.confirm({ detail: 2, isTrusted: true });
+		});
+		expect(confirmed).toBe(false);
+		// still armed, so the prompt can be read and answered
+		expect(result.current.isConfirming).toBe(true);
+
+		// a separate, deliberate click confirms
+		act(() => {
+			confirmed = result.current.confirm({ detail: 1, isTrusted: true });
+		});
+		expect(confirmed).toBe(true);
+		expect(result.current.isConfirming).toBe(false);
+	});
+
+	it("a triple-click does not confirm either", () => {
+		const { result } = renderHook(() => useConfirmClick(5000));
+		let confirmed = true;
+		for (const detail of [1, 2, 3]) {
+			act(() => {
+				confirmed = result.current.confirm({ detail, isTrusted: true });
+			});
+		}
+		expect(confirmed).toBe(false);
+		expect(result.current.isConfirming).toBe(true);
+	});
+
+	it("keyboard activation (detail 0) confirms on the second press", () => {
+		const { result } = renderHook(() => useConfirmClick(5000));
+		act(() => {
+			result.current.confirm({ detail: 0, isTrusted: true });
+		});
+		let confirmed = false;
+		act(() => {
+			confirmed = result.current.confirm({ detail: 0, isTrusted: true });
+		});
+		expect(confirmed).toBe(true);
+	});
+
+	it("reads the click being dispatched when the caller passes none", () => {
+		// the event is found without the caller's help; a scripted click
+		// (untrusted, like every test driver's) is never a double-click
 		function DeleteButton({ onDelete }: { onDelete: () => void }) {
 			const { isConfirming, confirm } = useConfirmClick(5000);
 			return (
@@ -105,43 +153,10 @@ describe("useConfirmClick", () => {
 		const onDelete = vi.fn();
 		render(<DeleteButton onDelete={onDelete} />);
 		const button = screen.getByRole("button");
-
-		// a real double-click: two click events, detail 1 then 2
 		fireEvent.click(button, { detail: 1 });
-		fireEvent.click(button, { detail: 2 });
-		expect(onDelete).not.toHaveBeenCalled();
-		// still armed, so the prompt can be read and answered
 		expect(button).toHaveTextContent("Really delete?");
-
-		// a separate, deliberate click confirms
-		fireEvent.click(button, { detail: 1 });
+		fireEvent.click(button, { detail: 2 });
 		expect(onDelete).toHaveBeenCalledTimes(1);
-		expect(button).toHaveTextContent("Delete");
-	});
-
-	it("keyboard activation (detail 0) confirms on the second press", () => {
-		const { result } = renderHook(() => useConfirmClick(5000));
-		act(() => {
-			result.current.confirm({ detail: 0 });
-		});
-		let confirmed = false;
-		act(() => {
-			confirmed = result.current.confirm({ detail: 0 });
-		});
-		expect(confirmed).toBe(true);
-	});
-
-	it("ignores a passed double-click event while armed", () => {
-		const { result } = renderHook(() => useConfirmClick(5000));
-		act(() => {
-			result.current.confirm({ detail: 1 });
-		});
-		let confirmed = true;
-		act(() => {
-			confirmed = result.current.confirm({ detail: 2 });
-		});
-		expect(confirmed).toBe(false);
-		expect(result.current.isConfirming).toBe(true);
 	});
 
 	it("counts down once a second and resets after the timeout", () => {

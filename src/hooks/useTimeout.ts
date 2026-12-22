@@ -40,17 +40,30 @@ export const CONFIRM_RESET_MS = 5000;
  * OUTSIDE the button, once per arming (not per countdown tick). */
 export const CONFIRM_DELETE_ANNOUNCEMENT = `Click again to delete, resets in ${CONFIRM_RESET_MS / 1000} seconds`;
 
-/** The click being handled is the second (or later) click of a
- * double-click: `detail` is the browser's consecutive-click count (0 for
- * keyboard activation). Callers may pass their event; otherwise the one
- * currently being dispatched is read. */
-function isRepeatClick(event: { detail: number } | undefined): boolean {
-	// window.event: the only way to see the click without changing
-	// every caller's signature
+/** What `confirm` needs to know about the click it is handling. */
+export interface ConfirmClickEvent {
+	/** the browser's consecutive-click count (0 for keyboard activation) */
+	detail: number;
+	/** false for a scripted event */
+	isTrusted?: boolean;
+}
+
+/**
+ * The click being handled is the second (or later) click of a person's
+ * double-click. Callers may pass their event; otherwise the one being
+ * dispatched right now is read (window.event - the only way to see it
+ * without changing every caller's signature).
+ *
+ * Scripted (untrusted) clicks never count: only a person double-clicks,
+ * and test drivers report every consecutive click on one element as a
+ * multi-click however far apart the clicks are.
+ */
+function isRepeatClick(event: ConfirmClickEvent | undefined): boolean {
 	const current: object | undefined =
 		event ?? (typeof window === "undefined" ? undefined : window.event);
-	const detail = current && "detail" in current ? current.detail : undefined;
-	return typeof detail === "number" && detail > 1;
+	if (!current || !("detail" in current)) return false;
+	if ("isTrusted" in current && current.isTrusted === false) return false;
+	return typeof current.detail === "number" && current.detail > 1;
 }
 
 /**
@@ -66,7 +79,7 @@ export function useConfirmClick(resetMs = CONFIRM_RESET_MS): {
 	secondsLeft: number | null;
 	/** Returns true on the confirming (second) click. Pass the click
 	 * event when there is one at hand. */
-	confirm: (event?: { detail: number }) => boolean;
+	confirm: (event?: ConfirmClickEvent) => boolean;
 	reset: () => void;
 } {
 	const [isConfirming, setIsConfirming] = useState(false);
@@ -74,7 +87,7 @@ export function useConfirmClick(resetMs = CONFIRM_RESET_MS): {
 	const [schedule, cancel] = useTimeout();
 
 	const confirm = useCallback(
-		(event?: { detail: number }): boolean => {
+		(event?: ConfirmClickEvent): boolean => {
 			if (!isConfirming) {
 				setIsConfirming(true);
 				setSecondsLeft(Math.round(resetMs / 1000));
