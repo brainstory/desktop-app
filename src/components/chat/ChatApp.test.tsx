@@ -197,6 +197,44 @@ describe("draft link lookups", () => {
 	});
 });
 
+describe("a draft opened by its id alone", () => {
+	beforeEach(() => localStorage.clear());
+	afterEach(() => {
+		window.history.replaceState(null, "", "/");
+		cleanup();
+		cleanStores($aiStatus);
+	});
+
+	it("resumes a daily-intent draft as a daily intent, not as an ordinary story", async () => {
+		// the library grid links every non-feedback draft as /chat?id=
+		window.history.replaceState(null, "", "/chat?id=intent-draft");
+		mockInvoke({
+			get_runtime_status: () => ({ llm: { state: "ready" }, stt: { state: "ready" } }),
+			get_idea: () => ({
+				id: "intent-draft",
+				type: "daily_intent",
+				transcript: [
+					{ role: "assistant", content: "Walk me through your day." },
+					{ role: "user", content: "so far so good" },
+					{ role: "assistant", content: "What is next?" }
+				]
+			}),
+			generate_streaming_response: () => ({ response: "And after that?" }),
+			update_idea: () => ({ id: "intent-draft" })
+		});
+		render(<ChatApp />);
+		expect(await screen.findByText("What is next?")).toBeInTheDocument();
+		const user = userEvent.setup();
+		// (the recorder mounted while its mic was blocked, so it is
+		// already in typing mode)
+		await user.type(screen.getByLabelText("Type your response"), "a walk{Enter}");
+		await screen.findByText("And after that?");
+		expect(calls("generate_streaming_response").at(-1)?.[1]).toMatchObject({
+			chatType: "daily_intent"
+		});
+	});
+});
+
 describe("ChatApp daily intent log handling", () => {
 	beforeEach(() => {
 		localStorage.clear();
@@ -315,5 +353,99 @@ describe("ChatApp daily intent log handling", () => {
 			ideaId: "idea-1",
 			logId: "log-1"
 		});
+	});
+
+	it("does not claim the session won't count without the log", async () => {
+		mockDaily({ get_daily_status: () => ({ log_id: null, streak: 0 }) });
+		window.history.replaceState(null, "", "/chat?dailyIntent=true");
+		render(<ChatApp />);
+		await act(async () => {
+			(await screen.findByRole("dialog", { name: "Daily Intent Log" })).dispatchEvent(
+				new Event("cancel", { cancelable: true })
+			);
+		});
+		// the day counts as soon as the session's idea exists
+		const strip = await screen.findByText(/daily log isn.t filled in yet/i);
+		expect(strip).not.toHaveTextContent(/streak/i);
+	});
+
+	it("says so, with a retry, when the submitted log can't be linked", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		let failLink = true;
+		mockDaily({
+			get_daily_status: () => ({ log_id: null, streak: 0 }),
+			get_idea: () => ({
+				id: "idea-1",
+				transcript: [
+					{ role: "assistant", content: "Walk me through your day." },
+					{ role: "user", content: "so far so good" },
+					{ role: "assistant", content: "What is next?" }
+				]
+			}),
+			link_idea_log: () => {
+				if (failLink) throw "database is locked";
+				return null;
+			}
+		});
+		window.history.replaceState(null, "", "/chat?dailyIntent=true&id=idea-1");
+		render(<ChatApp />);
+		await userEvent.click(await screen.findByRole("button", { name: "Submit" }));
+
+		const alert = await screen.findByText(/couldn.t be linked to this session/);
+		expect(alert.closest("[role='alert']")).toBeInTheDocument();
+		failLink = false;
+		await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+		await waitFor(() => expect(calls("link_idea_log")).toHaveLength(2));
+		await waitFor(() =>
+			expect(screen.queryByText(/couldn.t be linked to this session/)).not.toBeInTheDocument()
+		);
+		vi.mocked(console.error).mockRestore();
+	});
+
+	it("keeps the running chat when a late status retry reports its own idea", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		let statusReads = 0;
+		mockDaily({
+			get_daily_status: () => {
+				statusReads += 1;
+				if (statusReads === 1) throw "database is locked";
+				// by now the session's own idea is today's intent
+				return { log_id: "log-9", streak: 1, intent_idea_id: "idea-1" };
+			},
+			get_idea: () => {
+				throw new Error("the running chat must not be reloaded");
+			}
+		});
+		window.history.replaceState(null, "", "/chat?dailyIntent=true");
+		render(<ChatApp />);
+		expect(
+			await screen.findByText(/Couldn.t load today.s daily intent status/)
+		).toBeInTheDocument();
+
+		// the user keeps talking: the idea is created by this session
+		const user = userEvent.setup();
+		// (the recorder mounted while its mic was blocked, so it is
+		// already in typing mode)
+		const box = screen.getByLabelText("Type your response");
+		await user.type(box, "a calm day{Enter}");
+		expect(await screen.findByText("and then?")).toBeInTheDocument();
+		await waitFor(() =>
+			expect(new URLSearchParams(window.location.search).get("id")).toBe("idea-1")
+		);
+		await user.type(box, "half a thought");
+
+		await user.click(screen.getByRole("button", { name: "Try again" }));
+		await waitFor(() => expect(statusReads).toBe(2));
+		await waitFor(() =>
+			expect(
+				screen.queryByText(/Couldn.t load today.s daily intent status/)
+			).not.toBeInTheDocument()
+		);
+		// same chat instance: the reply, the composer text, no reload
+		expect(screen.getByText("and then?")).toBeInTheDocument();
+		expect(screen.getByLabelText("Type your response")).toHaveValue("half a thought");
+		expect(calls("get_idea")).toHaveLength(0);
+		expect(screen.queryByText("Draft idea not found")).not.toBeInTheDocument();
+		vi.mocked(console.error).mockRestore();
 	});
 });

@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 
 import { getUserDailyStatusApi } from "@helpers/api/user";
 import { getIdeaApi, linkIdeaLogApi } from "@helpers/api/idea";
@@ -34,13 +34,13 @@ export default function ChatApp() {
 	const urlChatType = chatTypeFromParams();
 	const urlParentId = getQueryParam(QUERY_PARAMS.parentId);
 	const initialDraftId = getQueryParam(QUERY_PARAMS.id);
-	// Only a continuation draft link without its parent (the library card
-	// knows the draft but not the parent) needs the stored type and
-	// parent before the chat mounts; every other link carries them, and
-	// the draft loader fetches the draft itself.
-	const needsDraftLookup = Boolean(
-		initialDraftId && urlChatType === CHAT_TYPE.CONTINUATION && !urlParentId
-	);
+	// A draft link that names only the draft (the library card links a
+	// continuation without its parent, and every other non-feedback draft
+	// - daily-intent ones included - as a bare /chat?id=) needs the
+	// stored type and parent before the chat mounts: the type picks the
+	// coach's prompt, the minimum length and the kind of summary. Links
+	// that carry ?dailyIntent or ?parentId already say what they are.
+	const needsDraftLookup = Boolean(initialDraftId && !isDailyIntent && !urlParentId);
 	const [draftMode, setDraftMode] = useState<{ type: ChatType; parentId: string | null } | null>(
 		null
 	);
@@ -78,6 +78,12 @@ export default function ChatApp() {
 	 * silently leaving the session unlinked from today's log */
 	const [dailyStatusError, setDailyStatusError] = useState(false);
 	const [statusAttempt, setStatusAttempt] = useState(0);
+	/** the mounted chat holds an answer or an idea of its own */
+	const sessionStartedRef = useRef(false);
+	/** linking a submitted log to the session's idea failed */
+	const [logLinkError, setLogLinkError] = useState<{ ideaId: string; logId: string } | null>(
+		null
+	);
 
 	useEffect(() => {
 		if (isDailyIntent) {
@@ -90,14 +96,26 @@ export default function ChatApp() {
 						setIsLogModalOpen(true);
 					}
 					setLogId(resp.logId);
-					if (resp.intentIdeaId) {
+					// Today's intent draft is adopted only by a chat that has
+					// nothing of its own yet. After a failed first read the
+					// user may already be talking (and that session's idea IS
+					// today's intent once created): a late "Try again" must
+					// only pick up the log id, not remount the chat under a
+					// recording or a reply in flight.
+					if (
+						resp.intentIdeaId &&
+						resp.intentIdeaId !== getQueryParam(QUERY_PARAMS.id) &&
+						!sessionStartedRef.current
+					) {
 						// intent idea draft is found
 						const url = new URL(window.location.href);
 						const params = new URLSearchParams(url.search);
 						params.set(QUERY_PARAMS.id, resp.intentIdeaId);
 						// replace, not push: Back must leave the chat, not open a
-						// fresh session at /chat with no id
-						history.replaceState(null, "", "?" + params.toString());
+						// fresh session at /chat with no id. The entry's state is
+						// kept: the client router ignores Back/Forward to an
+						// entry without one.
+						history.replaceState(history.state, "", "?" + params.toString());
 						setDraftId(resp.intentIdeaId);
 					}
 				})
@@ -115,17 +133,23 @@ export default function ChatApp() {
 		}
 	}, [isDailyIntent, statusAttempt]);
 
+	const linkLog = (ideaId: string, submittedLogId: string): void => {
+		setLogLinkError(null);
+		linkIdeaLogApi(ideaId, submittedLogId).catch((err) => {
+			console.error("failed to link the daily log to this session", err);
+			setLogLinkError({ ideaId, logId: submittedLogId });
+		});
+	};
+
 	/** A log submitted after the session's idea exists must link back to
-	 * it (the idea was created while no log was known). */
+	 * it (the idea was created while no log was known). Without an idea
+	 * yet, the create carries the log id - and a create already in
+	 * flight links it when it lands (useIdeaPersistence). */
 	const handleLogSubmit = (submittedLogId: string | null) => {
 		setLogId(submittedLogId);
 		if (typeof submittedLogId === "string") {
 			const ideaId = getQueryParam(QUERY_PARAMS.id);
-			if (ideaId) {
-				linkIdeaLogApi(ideaId, submittedLogId).catch((err) =>
-					console.error("failed to link the daily log to this session", err)
-				);
-			}
+			if (ideaId) linkLog(ideaId, submittedLogId);
 		}
 	};
 
@@ -158,15 +182,28 @@ export default function ChatApp() {
 					role="status"
 					className="flex items-center justify-center gap-3 border border-amber-300 bg-amber-50 text-amber-900 rounded-lg p-3 m-4 text-sm"
 				>
-					<span>
-						Today&rsquo;s daily log isn&rsquo;t filled in yet &mdash; this session
-						won&rsquo;t count toward your streak until it is.
-					</span>
+					<span>Today&rsquo;s daily log isn&rsquo;t filled in yet.</span>
 					<button
 						className="underline font-semibold whitespace-nowrap"
 						onClick={() => setIsLogModalOpen(true)}
 					>
 						Fill it in
+					</button>
+				</div>
+			)}
+			{logLinkError && (
+				<div
+					role="alert"
+					className="flex items-center justify-between gap-4 border border-amber-300 bg-amber-50 text-amber-900 rounded-lg p-4 m-4 text-sm"
+				>
+					<span>
+						Your daily log is saved, but it couldn&rsquo;t be linked to this session.
+					</span>
+					<button
+						className="underline font-semibold whitespace-nowrap"
+						onClick={() => linkLog(logLinkError.ideaId, logLinkError.logId)}
+					>
+						Try again
 					</button>
 				</div>
 			)}
@@ -200,6 +237,9 @@ export default function ChatApp() {
 						chatType={chatType}
 						parentIdParam={parentId}
 						fromGuideParam={isFromGuide}
+						onSessionStarted={() => {
+							sessionStartedRef.current = true;
+						}}
 						conversationEndCallbacks={() => {
 							// end-of-session survey intentionally not part of the desktop app
 						}}
