@@ -571,6 +571,19 @@ describe("what's being used right now", () => {
 		expect(screen.queryByText(/\(ready\)/)).not.toBeInTheDocument();
 	});
 
+	it("does not call a load the user cancelled a failure", async () => {
+		mockBackend();
+		act(() => {
+			$aiStatus.set({
+				llm: { state: "error", model_id: "gemma", error: "model load cancelled" },
+				stt: { state: "ready", model_id: "whisper-tiny-en" }
+			});
+		});
+		renderCard();
+		expect(await screen.findByText("Local Gemma (light) (not loaded)")).toBeInTheDocument();
+		expect(screen.queryByText(/failed to load/)).not.toBeInTheDocument();
+	});
+
 	it("reads nothing as missing before the engines reported in", async () => {
 		// the status read never answers: the store keeps its placeholders
 		mockBackend({ get_runtime_status: () => new Promise(() => {}) });

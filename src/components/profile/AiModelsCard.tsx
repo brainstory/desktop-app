@@ -7,6 +7,7 @@ import { SttEngineSection } from "./ai-models/SttEngineSection";
 import { ModelDownloadsSection } from "./ai-models/ModelDownloadsSection";
 
 import Button from "@ds/Button";
+import { describeError } from "@helpers/describeError";
 import ErrorSection from "@components/error/ErrorSection";
 
 export function AiModelsCard() {
@@ -131,12 +132,15 @@ export function AiModelsCard() {
 		if (!active) return "Local model (none selected)";
 		if (!active.downloaded) return `Local ${active.label} (not downloaded yet)`;
 		if (statusPending) return `Local ${active.label} (checking…)`;
+		// a load the user stopped is reported as an error, but nothing is
+		// broken (the section's badge says "Not loaded" as well)
+		const cancelled = !!status.error && describeError(status.error).kind === "load-cancelled";
 		const suffix =
 			status.state === "ready"
 				? "ready"
 				: status.state === "loading"
 					? "loading…"
-					: status.state === "error"
+					: status.state === "error" && !cancelled
 						? "failed to load"
 						: "not loaded";
 		return `Local ${active.label} (${suffix})`;
