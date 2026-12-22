@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Manager, State};
 
+use crate::db::sections::doc_lines;
 use crate::llm::{ExternalLlm, GenerationOutcome, GenerationResult, StopReason};
 use crate::models::{AiSettings, AppState};
 use crate::prompts::{ChatType, PromptRequest};
@@ -1498,10 +1499,10 @@ fn extract_feedback_document(text: &str) -> Option<serde_json::Value> {
 }
 
 /// The `## ` section heading texts of an idea document, in order (the
-/// `#` title is not counted).
+/// `#` title is not counted, nor is a `## ` line inside a code block).
 fn oid_heading_texts(oid: &str) -> Vec<String> {
-	oid.lines()
-		.filter_map(|line| line.trim_start().strip_prefix("## "))
+	doc_lines(oid)
+		.filter_map(|line| line.heading?.strip_prefix("## "))
 		.map(str::trim)
 		.filter(|heading| !heading.is_empty())
 		.map(str::to_string)
@@ -1510,8 +1511,8 @@ fn oid_heading_texts(oid: &str) -> Vec<String> {
 
 /// The text of an idea document's `# ` title, when it has one.
 fn oid_title_text(oid: &str) -> Option<String> {
-	oid.lines()
-		.filter_map(|line| line.trim_start().strip_prefix("# "))
+	doc_lines(oid)
+		.filter_map(|line| line.heading?.strip_prefix("# "))
 		.map(str::trim)
 		.find(|title| !title.is_empty())
 		.map(str::to_string)
@@ -1987,6 +1988,12 @@ mod feedback_heading_tests {
 	fn heading_texts_are_the_sections_in_order() {
 		let oid = "# Title\n\n## Alpha\nbody\n\n## Beta\n\n# not a section\n\n## Gamma\n";
 		assert_eq!(oid_heading_texts(oid), vec!["Alpha", "Beta", "Gamma"]);
+		// the sections the idea page shows, so a comment in a code block
+		// is not one of them
+		let fenced = "# T\n\n## Setup\n\n```sh\n# title?\n## install deps\n```\n\n## Run\n";
+		assert_eq!(oid_heading_texts(fenced), vec!["Setup", "Run"]);
+		assert_eq!(super::oid_title_text(fenced).as_deref(), Some("T"));
+		assert_eq!(super::oid_title_text("```\n# no\n```\n"), None);
 	}
 
 	#[test]

@@ -700,21 +700,26 @@ fn draft_title(transcript: &[crate::types::ChatMessage]) -> String {
 		.unwrap_or_default()
 }
 
+/// The title of a finished document: its first section heading (the same
+/// headings the idea page splits on, so never a `# comment` inside a
+/// code block), else its first line.
 fn title_from_result(result: &str) -> String {
-	for line in result.lines() {
-		let trimmed = line.trim();
-		if let Some(stripped) = trimmed.strip_prefix("#") {
-			let title = stripped.trim_start_matches('#').trim();
-			if !title.is_empty() {
-				// a heading can be a whole paragraph; a title cannot
-				return cap_title(title);
-			}
-		}
+	let heading = crate::db::sections::doc_lines(result)
+		.filter_map(|line| line.heading)
+		.map(|heading| heading.trim_start_matches('#').trim())
+		.find(|title| !title.is_empty());
+	if let Some(title) = heading {
+		// a heading can be a whole paragraph; a title cannot
+		return cap_title(title);
 	}
 	result
 		.lines()
 		.next()
 		.unwrap_or("")
+		.trim()
+		// a deeper heading ("### Notes") is not a section, but its
+		// markers are no part of a title either
+		.trim_start_matches('#')
 		.trim()
 		.chars()
 		.take(60)
@@ -827,6 +832,12 @@ mod tests {
 			"first heading wins"
 		);
 		assert_eq!(title_from_result("no heading\nsecond line"), "no heading");
+		assert_eq!(title_from_result("### Deep\n\nbody"), "Deep");
+		assert_eq!(
+			title_from_result("```sh\n# install deps\n```\n\n## Setup\n"),
+			"Setup",
+			"a comment in a code block is not a heading"
+		);
 		let sixty_a = "a".repeat(80);
 		let title = title_from_result(&sixty_a);
 		assert_eq!(title.chars().count(), 60, "first line capped at 60 chars");
