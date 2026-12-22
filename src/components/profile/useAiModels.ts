@@ -128,9 +128,10 @@ export function useAiModels() {
 	useEffect(() => {
 		savedSettingsRef.current = savedSettings;
 	}, [savedSettings]);
-	/** per settings key: the newest immediate save started / confirmed */
+	/** per settings key: the immediate saves in flight / the newest one
+	 * confirmed */
 	const saveSeqRef = useRef(0);
-	const latestSaveRef = useRef<Partial<Record<keyof AiSettingsResponse, number>>>({});
+	const pendingSavesRef = useRef<Partial<Record<keyof AiSettingsResponse, number>>>({});
 	const confirmedSaveRef = useRef<Partial<Record<keyof AiSettingsResponse, number>>>({});
 	/** download events seen so far, and the count at each model's last
 	 * one: a listing requested before a model's last event is older than
@@ -337,17 +338,19 @@ export function useAiModels() {
 	 * receives, so spreading the whole form persisted half-typed endpoint
 	 * fields and let one stale stored value fail every save.
 	 *
-	 * Saves can overlap (two quick picks in a select). Each key remembers
-	 * its newest save: a failure puts a key back to its last CONFIRMED
-	 * value - never to an optimistic one that was not stored - and only
-	 * when no newer save for that key has been started since; a late
-	 * answer to an older save never overrides a newer confirmed one.
+	 * Saves can overlap (two quick picks in a select). A key stays
+	 * optimistic while any save for it is in flight, then settles on its
+	 * last CONFIRMED value - never on an optimistic one that was not
+	 * stored - in whatever order the answers came; a late answer to an
+	 * older save never overrides a newer confirmed one.
 	 */
 	const save = (updates: Partial<AiSettingsResponse>): void => {
 		if (!settings) return;
 		const keys = Object.keys(updates) as (keyof AiSettingsResponse)[];
 		const seq = ++saveSeqRef.current;
-		for (const key of keys) latestSaveRef.current[key] = seq;
+		for (const key of keys) {
+			pendingSavesRef.current[key] = (pendingSavesRef.current[key] ?? 0) + 1;
+		}
 		const pick = (source: Partial<AiSettingsResponse>, wanted: (keyof AiSettingsResponse)[]) =>
 			Object.fromEntries(
 				wanted.map((key) => [key, source[key]])
@@ -358,18 +361,26 @@ export function useAiModels() {
 				const newest = keys.filter((key) => seq > (confirmedSaveRef.current[key] ?? 0));
 				for (const key of newest) confirmedSaveRef.current[key] = seq;
 				const confirmed = pick(updates, newest);
+				// at once, not with the next render: settling reads it below
+				if (savedSettingsRef.current) {
+					savedSettingsRef.current = { ...savedSettingsRef.current, ...confirmed };
+				}
 				setSavedSettings((prev) => (prev ? { ...prev, ...confirmed } : prev));
 				// mode/engine changes move the active flags
 				refreshModels();
 			})
-			.catch((e) => {
+			.catch((e) => openSnackbar(false, normalizeApiError(e)))
+			.finally(() => {
+				const settled = keys.filter((key) => {
+					const left = (pendingSavesRef.current[key] ?? 1) - 1;
+					pendingSavesRef.current[key] = left;
+					return left === 0;
+				});
 				const stored = savedSettingsRef.current;
-				const unsuperseded = keys.filter((key) => latestSaveRef.current[key] === seq);
-				if (stored && unsuperseded.length > 0) {
-					const restored = pick(stored, unsuperseded);
-					setSettings((prev) => (prev ? { ...prev, ...restored } : prev));
+				if (stored && settled.length > 0) {
+					const values = pick(stored, settled);
+					setSettings((prev) => (prev ? { ...prev, ...values } : prev));
 				}
-				openSnackbar(false, normalizeApiError(e));
 			});
 	};
 

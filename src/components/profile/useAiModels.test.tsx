@@ -644,6 +644,20 @@ describe("useAiModels.save with overlapping saves", () => {
 		// an unrelated key is untouched by the revert
 		expect(result.current.settings?.sttEngine).toBe("whisper");
 	});
+
+	it("an older save landing after the newer one failed is what shows", async () => {
+		const first = deferred<undefined>();
+		const second = deferred<undefined>();
+		const result = await setup([first, second]);
+		act(() => result.current.save({ llmCtxTokens: 32768 }));
+		act(() => result.current.save({ llmCtxTokens: 65536 }));
+		await act(async () => second.reject(new Error("second failed")));
+		await act(async () => first.resolve(undefined));
+
+		// the backend has the older choice, and the select says so
+		expect(result.current.settings?.llmCtxTokens).toBe(32768);
+		expect(result.current.savedSettings?.llmCtxTokens).toBe(32768);
+	});
 });
 
 describe("a model listing that is older than the last download event", () => {
