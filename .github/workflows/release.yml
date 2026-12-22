@@ -169,6 +169,27 @@ jobs:
         shell: bash
         run: bash scripts/tauri-build.sh --bundles deb rpm appimage --no-sign
 
+      # The README promises Linux users glibc 2.38 (Ubuntu 24.04, Debian
+      # 13, Fedora 40). The loader refuses to start the app on anything
+      # older than the newest glibc symbol version the binary REQUIRES
+      # (weak references, e.g. std's pidfd probes, do not count), and that
+      # rises silently with the runner image or a dependency. Fail here so
+      # the README - and the deb/rpm glibc dependency - are raised with it.
+      - name: Check the glibc floor (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          floor=2.38
+          need="$(objdump -T src-tauri/target/release/brainstory \
+            | awk '/\*UND\*/ && $2 != "w"' \
+            | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -1)"
+          [ -n "$need" ] || { echo "::error::found no GLIBC symbol versions in the binary"; exit 1; }
+          echo "binary requires glibc $need (documented floor: $floor)"
+          if [ "$(printf '%s\n' "$floor" "$need" | sort -V | tail -1)" != "$floor" ]; then
+            echo "::error::the binary now requires glibc $need, above the documented $floor - update the README's Linux requirements and the deb/rpm glibc dependency, then this floor"
+            exit 1
+          fi
+
       - name: Upload updater artifacts (macOS)
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
