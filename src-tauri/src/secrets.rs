@@ -39,10 +39,30 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use crate::db::Db;
 
-const SERVICE: &str = "ai.brainstory.desktop";
+/// The keychain service name: the app identifier of this build, so a
+/// nightly build (its own identifier, see tauri.nightly.conf.json) keeps
+/// its own secrets instead of reading and overwriting the stable app's.
+/// The stable identifier is what every release so far has used; it also
+/// stands in until [`init_service`] ran.
+const STABLE_SERVICE: &str = "ai.brainstory.desktop";
+static SERVICE: OnceLock<String> = OnceLock::new();
+
+/// Name the keychain service after the running build's identifier. Called
+/// once at startup, before any secret is read.
+pub(crate) fn init_service(identifier: &str) {
+	let service = SERVICE.get_or_init(|| identifier.to_owned());
+	if service != identifier {
+		log::warn!("keychain service is already {service}; ignoring {identifier}");
+	}
+}
+
+fn service() -> &'static str {
+	SERVICE.get().map_or(STABLE_SERVICE, String::as_str)
+}
 
 const USE_KEYCHAIN: bool = !cfg!(debug_assertions);
 
@@ -134,10 +154,10 @@ thread_local! {
 /// (the keychain state could not be verified either way).
 fn real_keychain() -> KeychainBackend {
 	fn entry(account: &str) -> Result<keyring::Entry, String> {
-		keyring::Entry::new(SERVICE, account).map_err(|e| format!("keychain unavailable: {e}"))
+		keyring::Entry::new(service(), account).map_err(|e| format!("keychain unavailable: {e}"))
 	}
 	KeychainBackend {
-		available: Box::new(|account| keyring::Entry::new(SERVICE, account).is_ok()),
+		available: Box::new(|account| keyring::Entry::new(service(), account).is_ok()),
 		get: Box::new(|account| match entry(account)?.get_password() {
 			Ok(value) => Ok(Some(value)),
 			Err(keyring::Error::NoEntry) => Ok(None),
@@ -482,6 +502,27 @@ mod tests {
 		std::collections::{HashMap, HashSet},
 		std::rc::Rc,
 	};
+
+	/// Existing installs keep their entries only while the stable app's
+	/// identifier is the service name earlier releases used, and nightly
+	/// and dev builds stay apart only while theirs differ from it.
+	#[test]
+	fn only_the_stable_app_uses_the_stable_identity() {
+		let identifier = |config: &str| {
+			let config: serde_json::Value = serde_json::from_str(config).expect("valid JSON");
+			config["identifier"]
+				.as_str()
+				.expect("identifier")
+				.to_owned()
+		};
+		let stable = identifier(include_str!("../tauri.conf.json"));
+		let nightly = identifier(include_str!("../tauri.nightly.conf.json"));
+		let dev = identifier(include_str!("../tauri.dev.conf.json"));
+		assert_eq!(stable, super::STABLE_SERVICE);
+		assert_ne!(nightly, stable);
+		assert_ne!(dev, stable);
+		assert_ne!(dev, nightly);
+	}
 
 	#[cfg(debug_assertions)]
 	fn temp_db(name: &str) -> (Db, tempfile::TempDir) {

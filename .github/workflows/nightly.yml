@@ -141,7 +141,9 @@ jobs:
 
       # Nightly artifacts are never published to the update feed, so they
       # are not signed at all: src-tauri/tauri.nightly.conf.json turns off
-      # updater artifacts. A file, not inline JSON, because pwsh (the
+      # updater artifacts. It also gives the nightly its own name, binary
+      # and identifier, so it installs next to the stable app and never
+      # opens (or migrates) its library. A file, not inline JSON, because pwsh (the
       # Windows default shell) can strip the quotes from a JSON argument.
       - name: Build (macOS)
         if: runner.os == 'macOS'
@@ -150,7 +152,7 @@ jobs:
 
       - name: Package DMG (macOS)
         if: runner.os == 'macOS'
-        run: bash scripts/make-dmg.sh
+        run: bash scripts/make-dmg.sh "Brainstory Nightly"
 
       - name: Build (Windows)
         if: runner.os == 'Windows'

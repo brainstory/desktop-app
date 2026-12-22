@@ -14,7 +14,7 @@
 		"preview": "astro preview",
 		"astro": "astro",
 		"tauri": "tauri",
-		"tauri:dev": "tauri dev",
+		"tauri:dev": "tauri dev --config src-tauri/tauri.dev.conf.json",
 		"tauri:build": "tauri build --bundles app --no-sign && bash scripts/make-dmg.sh",
 		"vendor": "node scripts/vendor-assets.mjs",
 		"vendor:check": "node scripts/vendor-assets.mjs --check",

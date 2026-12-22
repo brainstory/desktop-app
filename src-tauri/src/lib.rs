@@ -92,6 +92,7 @@ fn announce_quarantine(app: &tauri::App, quarantined: std::path::PathBuf) {
 /// rustfmt covers the body (it silently skips oversized closures).
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 	let data_dir = match app.path().app_data_dir() {
+	secrets::init_service(&app.config().identifier);
 		Ok(dir) => dir,
 		Err(e) => {
 			// Without the data dir there is nowhere to open (or

@@ -246,7 +246,10 @@ cargo test --release --test model_gated speech_pipeline
 ```sh
 pnpm install          # installs frontend deps + the tauri CLI
 
-pnpm tauri:dev        # dev: astro dev server + debug build
+pnpm tauri:dev        # dev: astro dev server + debug build. Has its own app
+                      # identifier (tauri.dev.conf.json), so its library lives
+                      # in ai.brainstory.desktop.dev and it runs next to an
+                      # installed Brainstory
 pnpm tauri:build      # release build + .app + DMG (via scripts/make-dmg.sh,
                       # using plain hdiutil - tauri's own dmg bundler needs
                       # AppleScript control of Finder and fails headless).
@@ -304,6 +307,12 @@ happens via the nightly/release Windows CI builds.
    the root `package.json` (`e2e/package.json` carries no version):
 
    ```sh
+Nightly builds (workflow artifacts of `nightly.yml`) are a separate app, "Brainstory
+Nightly", with the identifier `ai.brainstory.desktop.nightly`: they install next to the
+stable app and keep their own library, settings, keyring entries and logs, so a newer
+database schema never locks the stable app out of its data. They do not check for
+updates.
+
    node scripts/bump-version.mjs 0.3.0   # semver; a pre-release like 0.3.0-rc.1 works too
    ```
 

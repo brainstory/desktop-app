@@ -1,5 +1,13 @@
 {
+	"productName": "Brainstory Nightly",
+	"mainBinaryName": "brainstory-nightly",
+	"identifier": "ai.brainstory.desktop.nightly",
 	"bundle": {
 		"createUpdaterArtifacts": false
+	},
+	"plugins": {
+		"updater": {
+			"endpoints": []
+		}
 	}
 }
