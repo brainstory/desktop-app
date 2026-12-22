@@ -958,33 +958,6 @@ fn discard_published_files(cache: &std::path::Path, spec: &crate::models::ModelS
 	}
 }
 
-/// Why `spec` cannot be deleted right now, if anything: its download
-/// is still running, or just finished and is about to auto-load (the
-/// cancel entry holds the slot until that load is done). Download
-/// bookkeeping only - a load of the engine kind is NOT checked here:
-/// the delete runs under the engine slot claim, which waits out or
-/// times out on loads, and the claim itself holds the very flag a
-/// loading check would read as busy.
-fn delete_blocked(state: &AppState, spec: &crate::models::ModelSpec) -> Option<&'static str> {
-	if state
-		.download_progress
-		.lock()
-		.unwrap_or_else(|e| e.into_inner())
-		.contains_key(spec.id)
-	{
-		return Some("model is currently downloading");
-	}
-	if state
-		.download_cancels
-		.lock()
-		.unwrap_or_else(|e| e.into_inner())
-		.contains_key(spec.id)
-	{
-		return Some("model is still being set up - try again in a moment");
-	}
-	None
-}
-
 /// How long a delete waits for an in-flight load of the model's engine
 /// kind before reporting busy (a load that long is wedged).
 const DELETE_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
@@ -1062,7 +1035,10 @@ fn delete_model_events(
 		}
 		Ok(deleted)
 	};
-	let blocked = || delete_blocked(state, spec);
+	// Download bookkeeping only - a load of the engine kind is NOT part
+	// of the guard: the delete runs under the engine slot claim, which
+	// waits out or times out on loads.
+	let blocked = || state.delete_blocked_by_download(spec);
 	state.delete_model_kind_events(events, spec, &blocked, &delete_files, slot_wait)
 }
 
@@ -1346,10 +1322,13 @@ mod tests {
 		let (state, _dir) = temp_state("blocked");
 		let spec = crate::models::find_model("whisper-tiny-en", crate::models::ModelKind::Stt)
 			.expect("catalog model");
-		assert_eq!(super::delete_blocked(&state, spec), None);
+		assert_eq!(state.delete_blocked_by_download(spec), None);
 
 		register_download(&state, spec.id).expect("register");
-		assert!(super::delete_blocked(&state, spec).is_some(), "downloading");
+		assert!(
+			state.delete_blocked_by_download(spec).is_some(),
+			"downloading"
+		);
 		unregister_download(&state, spec.id);
 
 		// A load of this kind is not a guard arm: the delete holds the
@@ -1358,13 +1337,13 @@ mod tests {
 		// every claimed delete. Load exclusivity is the claim's job.
 		state.stt_loading.store(true, Ordering::SeqCst);
 		assert_eq!(
-			super::delete_blocked(&state, spec),
+			state.delete_blocked_by_download(spec),
 			None,
 			"load exclusivity is the slot claim's job, not this guard's"
 		);
 		state.stt_loading.store(false, Ordering::SeqCst);
 		state.llm_loading.store(true, Ordering::SeqCst);
-		assert_eq!(super::delete_blocked(&state, spec), None);
+		assert_eq!(state.delete_blocked_by_download(spec), None);
 	}
 
 	#[test]
@@ -1383,7 +1362,7 @@ mod tests {
 		// ...but until the auto-load has claimed the engine slot, a delete
 		// would remove the file the load is about to open
 		assert!(
-			super::delete_blocked(&state, spec).is_some(),
+			state.delete_blocked_by_download(spec).is_some(),
 			"delete slipped in between the download and its auto-load"
 		);
 		assert!(
@@ -1392,7 +1371,7 @@ mod tests {
 		);
 		// the guard's cleanup (after the auto-load) frees everything
 		unregister_download(&state, spec.id);
-		assert_eq!(super::delete_blocked(&state, spec), None);
+		assert_eq!(state.delete_blocked_by_download(spec), None);
 	}
 
 	#[test]
