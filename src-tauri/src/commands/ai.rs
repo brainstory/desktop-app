@@ -1610,7 +1610,7 @@ fn heading_key(heading: &str) -> String {
 /// are then assigned to, or no section at all: then they are anchored
 /// to `title` (stored as `0##<title>`, which the frontend places on the
 /// title by its text), and kept as produced when there is no title
-/// either. Pure, for tests. The stored format is unchanged, so
+/// either. Elements that are not objects are always dropped. Pure, for tests. The stored format is unchanged, so
 /// import/export and the frontend's heading resolver keep working.
 pub(crate) fn normalize_feedback_headings(
 	items: &mut Vec<serde_json::Value>,
@@ -1619,6 +1619,11 @@ pub(crate) fn normalize_feedback_headings(
 ) {
 	let section_keys: Vec<String> = sections.iter().map(|s| heading_key(s)).collect();
 	let normalize = |item: &mut serde_json::Value| -> bool {
+		// a bare string or number carries no feedback, and assigning a
+		// member to it below would panic
+		if !item.is_object() {
+			return false;
+		}
 		if sections.is_empty() {
 			// nothing to pin the comment to but the document itself
 			if let Some(title) = title {
@@ -2254,6 +2259,30 @@ mod feedback_json_tests {
 		let items = v["feedback_items"].as_array().unwrap();
 		assert_eq!(items.len(), 2);
 		assert_eq!(items[0]["oid_heading_text"], "0##Trip");
+	}
+
+	/// The model may list plain values instead of objects; they are
+	/// dropped whatever the parent document looks like.
+	#[test]
+	fn items_that_are_not_objects_are_dropped() {
+		for oid in [
+			"# Trip\n\nNo sections here.",
+			"No title either.",
+			"# Trip\n\n## Only\n\na",
+			"# Trip\n\n## One\n\na\n\n## Two\n\nb",
+		] {
+			let v = extract_feedback_json(
+				r#"{"feedback_items": [
+					"I like the plan", 7, true, null, ["x"],
+					{"oid_heading_text": "1## One", "feedback_text": "book early"}
+				]}"#,
+				Some(oid),
+			)
+			.expect("valid");
+			let items = v["feedback_items"].as_array().unwrap();
+			assert_eq!(items.len(), 1, "{oid:?}: {items:?}");
+			assert_eq!(items[0]["feedback_text"], "book early");
+		}
 	}
 
 	/// Brackets in the prose around the document, or a stray JSON value
