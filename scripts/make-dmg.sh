@@ -18,6 +18,22 @@ trap 'rm -rf "$STAGING"' EXIT
 cp -R "$APP" "$STAGING/"
 ln -sf /Applications "$STAGING/Applications"
 
+# Seal the bundle with an ad-hoc signature when the build did not sign it
+# (no signing identity is configured, and release builds pass --no-sign).
+# Rust's linker only signs the bare executable: the bundle then has no
+# _CodeSignature, nothing binds Info.plist or the resources, and on Apple
+# Silicon a quarantined (downloaded) copy is reported as "damaged", a
+# dialog with no "Open Anyway" route. An ad-hoc seal is still not a
+# Developer ID signature - Gatekeeper keeps warning on first launch - but
+# the bundle validates, so the warning is the one that can be overridden in
+# System Settings. Only the staged copy is signed: the .app the updater
+# archive was made from stays exactly as built.
+STAGED_APP="$STAGING/$(basename "$APP")"
+if [ ! -f "$STAGED_APP/Contents/_CodeSignature/CodeResources" ]; then
+  codesign --force --deep --sign - "$STAGED_APP"
+  codesign --verify --deep --strict "$STAGED_APP"
+fi
+
 OUT="$OUT_DIR/Brainstory_${VERSION}_aarch64.dmg"
 rm -f "$OUT"
 hdiutil create -volname "Brainstory" -srcfolder "$STAGING" -ov -format UDZO "$OUT"
