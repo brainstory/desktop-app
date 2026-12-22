@@ -18,7 +18,7 @@ pub mod vad;
 pub mod voice;
 
 use jiff::Timestamp;
-use tauri::{Manager, WindowEvent, Wry};
+use tauri::{Listener, Manager, WindowEvent, Wry};
 
 use models::loader::{
 	notify_llm, notify_stt, plan_model_load, spawn_migration_and_model_loader, spawn_model_loader,
@@ -33,6 +33,60 @@ use app::{
 	setup_tray, shutdown_and_exit, sync_tray_reminder_check, QUICK_CAPTURE_SHORTCUT,
 };
 
+/// Tell the user why the app cannot start, then end the process.
+///
+/// Not `blocking_show()`: setup runs on the main thread, and on Linux
+/// the dialog is drawn by the very event loop a blocking call would
+/// stall - the app hung on a blank window instead of explaining itself.
+/// The dialog is shown asynchronously and the process exits from its
+/// callback; setup returns Ok so the event loop keeps running for it.
+/// Nothing else has started at that point (no managed state, no tray),
+/// which is why the window and exit handlers tolerate a missing
+/// AppState.
+fn fail_startup(app: &tauri::App, message: String) {
+	use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+	// the page behind the dialog has no backend to talk to
+	for window in app.webview_windows().values() {
+		window.hide().ok();
+	}
+	app.dialog()
+		.message(message)
+		.title("Brainstory")
+		.kind(MessageDialogKind::Error)
+		.show(|_| {
+			log::logger().flush();
+			// _exit, like every other way out (see shutdown_and_exit)
+			unsafe { libc::_exit(1) }
+		});
+}
+
+/// Tell the user that the library they are looking at is new because
+/// the old file was damaged, and where the old file went. Without this
+/// the recovery looked exactly like data loss.
+fn announce_quarantine(app: &tauri::App, quarantined: std::path::PathBuf) {
+	use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+	let handle = app.handle().clone();
+	app.dialog()
+		.message(format!(
+			"Brainstory's library file was damaged and could not be opened, so a new, empty library was started.\n\nYour previous data was not deleted. It was set aside as:\n{}",
+			quarantined.display()
+		))
+		.title("Brainstory")
+		.kind(MessageDialogKind::Warning)
+		.buttons(MessageDialogButtons::OkCancelCustom(
+			"Show file".into(),
+			"OK".into(),
+		))
+		.show(move |show_file| {
+			if show_file {
+				use tauri_plugin_opener::OpenerExt;
+				if let Err(e) = handle.opener().reveal_item_in_dir(&quarantined) {
+					log::warn!("failed to reveal the quarantined database: {e}");
+				}
+			}
+		});
+}
+
 /// One-time app setup: data dir, database, managed state, tray,
 /// reminders and the startup model load. Split out of [`run`] so
 /// rustfmt covers the body (it silently skips oversized closures).
@@ -44,17 +98,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 			// quarantine) the database; tell the user instead of
 			// panicking invisibly behind a GUI launch.
 			log::error!("failed to resolve app data dir: {e}");
-			{
-				use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-				app.dialog()
-					.message(format!(
-						"Brainstory could not locate its data directory and cannot start.\n\n{e}"
-					))
-					.title("Brainstory")
-					.kind(MessageDialogKind::Error)
-					.blocking_show();
-			}
-			return Err(format!("failed to resolve app data dir: {e}").into());
+			fail_startup(
+				app,
+				format!("Brainstory could not locate its data directory and cannot start.\n\n{e}"),
+			);
+			return Ok(());
 		}
 	};
 	std::fs::create_dir_all(data_dir.join("models")).ok();
@@ -71,29 +119,26 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 	prompts::init_overrides(&data_dir);
 	llm::sampling::init_overrides(&data_dir);
 
-	let db = match open_database(&data_dir) {
-		Ok(db) => db,
+	// before the first engine load, so its diagnostics reach the log
+	native_log::install();
+
+	let (db, quarantined) = match open_database(&data_dir) {
+		Ok(opened) => opened,
 		Err(message) => {
 			// The app cannot start without its data store; a native
 			// dialog is the only way to tell the user why nothing
-			// launched. setup() returning Err aborts the launch.
+			// launched.
 			log::error!("{message}");
-			{
-				use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-				app.dialog()
-							.message(format!(
-								"Brainstory could not open its data store and cannot start.\n\n{message}\n\nYour data directory:\n{}",
-								data_dir.display()
-							))
-							.title("Brainstory")
-							.kind(MessageDialogKind::Error)
-							.blocking_show();
-			}
-			return Err(message.into());
+			fail_startup(
+				app,
+				format!(
+					"Brainstory could not open its data store and cannot start.\n\n{message}\n\nYour data directory:\n{}",
+					data_dir.display()
+				),
+			);
+			return Ok(());
 		}
 	};
-	// Move any plaintext secrets from early builds into the keychain.
-	secrets::migrate_from_db(&db);
 	// Persist the speech-engine default for fresh installs once,
 	// here: resolving a settings *read* must never write.
 	if db.get_setting(keys::setting::AI_STT_ENGINE).is_none() {
@@ -111,6 +156,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 	}
 
 	app.manage(AppState::new(db, data_dir));
+	if let Some(quarantined) = quarantined {
+		announce_quarantine(app, quarantined);
+	}
 
 	// the preferred microphone, read once (an unplugged device
 	// falls back to the default inside voice.rs)
@@ -173,13 +221,544 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 		.state::<AppState>()
 		.ai_settings_generation
 		.load(std::sync::atomic::Ordering::SeqCst);
-	spawn_migration_and_model_loader(
-		app.handle().clone(),
-		AiSettings::load(&app.state::<AppState>().db),
-		startup_generation,
-	);
+	let startup_app = app.handle().clone();
+	// Off the main thread: the secret migration and the settings load
+	// read the keychain, which can block on a locked keyring or an
+	// access prompt - and the window already exists, so on this thread
+	// that was a frozen blank window.
+	std::thread::spawn(move || start_models(startup_app, startup_generation));
 
 	Ok(())
+}
+
+/// Shown on a model that was loading when the previous run died.
+const INTERRUPTED_LOAD: &str = "Brainstory closed unexpectedly while loading this model last time, so it was not loaded automatically. Activate it again to retry, or choose another model.";
+
+/// The background half of startup: move legacy secrets into the
+/// keychain, read the settings and load the active models - except a
+/// model whose load the previous run did not survive (see
+/// [`load_guard`]).
+fn start_models(app: tauri::AppHandle, generation: u64) {
+	// is there anywhere to show the tray icon? (asks the session bus
+	// through a helper process, hence not on the main thread)
+	app::refresh_tray_host();
+	let state = app.state::<AppState>();
+	// Move any plaintext secrets from early builds into the keychain.
+	secrets::migrate_from_db(&state.db);
+	let settings = AiSettings::load(&state.db);
+	let plan = plan_model_load(&settings, apple::speech_available(), |spec| {
+		state.is_model_downloaded(spec)
+	});
+	let suspects = suspect_loads(&load_guard::Marker::read(&state.data_dir), &plan);
+	// from here on every load is recorded while it runs
+	let guard = std::sync::Arc::new(load_guard::Guard::new(&state.data_dir, suspects.clone()));
+	for (event, slot) in [
+		("llm-status", load_guard::Slot::Llm),
+		("stt-status", load_guard::Slot::Stt),
+	] {
+		let guard = guard.clone();
+		// listeners run inside emit(), on the loader's thread: the
+		// marker is on disk before the native load begins
+		app.listen_any(event, move |event| {
+			guard.observe(slot, load_guard::loading_model(event.payload()).as_deref());
+		});
+	}
+	if suspects.is_empty() {
+		spawn_migration_and_model_loader(app.clone(), settings, generation);
+		return;
+	}
+
+	// A native load that ends the process (an illegal instruction, a
+	// ggml abort, the OOM killer) would otherwise repeat on every
+	// launch, before the user can reach the settings that pick another
+	// model. Leave that model unloaded and say why.
+	let events = AppStatusEvents(&app);
+	if let Some(id) = &suspects.llm {
+		log::error!("not loading {id}: the previous run ended while it was loading");
+		if !state.llm_settings_stale(generation) {
+			*state.llm_status.lock().unwrap_or_else(|e| e.into_inner()) =
+				models::EngineStatus::error(Some(id), INTERRUPTED_LOAD);
+			state.emit_llm_status_events(&events);
+		}
+	}
+	if let Some(id) = &suspects.stt {
+		log::error!("not loading {id}: the previous run ended while it was loading");
+		if !state.stt_settings_stale(generation) {
+			// with Apple Speech transcribing, the skipped model was only
+			// the fallback behind it: speech-to-text still works (the
+			// status the loader itself reports for that plan)
+			let status = if plan.stt_status == Some(models::loader::SttStatusPlan::AppleReady) {
+				models::EngineStatus::ready(Some("apple-speech"))
+			} else {
+				models::EngineStatus::error(Some(id), INTERRUPTED_LOAD)
+			};
+			*state.stt_status.lock().unwrap_or_else(|e| e.into_inner()) = status;
+			state.emit_stt_status_events(&events);
+		}
+	}
+	// the rest of the normal startup path, for the slot that is fine
+	models::migrate_legacy_models(&state.models_dir(), &models::primary_hub_cache());
+	if suspects.llm.is_none() {
+		models::loader::reconcile_slot_to_current(&state, &events, models::ModelKind::Llm);
+	}
+	if suspects.stt.is_none() {
+		models::loader::reconcile_slot_to_current(&state, &events, models::ModelKind::Stt);
+	}
+}
+
+/// Which of the loads planned for this launch were still running when
+/// the previous run ended: the entries of its leftover marker that name
+/// the very model this launch would load again. A marker for a model
+/// that is no longer selected (or no longer loaded locally) is moot.
+fn suspect_loads(
+	interrupted: &load_guard::Marker,
+	plan: &models::loader::LoadPlan,
+) -> load_guard::Marker {
+	let llm = match plan.llm {
+		LlmPlan::Load(id) => interrupted.llm.as_deref().filter(|left| *left == id),
+		_ => None,
+	};
+	let stt = match plan.whisper {
+		WhisperPlan::Load(id) => interrupted.stt.as_deref().filter(|left| *left == id),
+		_ => None,
+	};
+	load_guard::Marker {
+		llm: llm.map(str::to_owned),
+		stt: stt.map(str::to_owned),
+	}
+}
+
+/// A record on disk of the native model loads in progress, so a load
+/// that takes the whole process down is known to the next launch.
+mod load_guard {
+	use std::path::{Path, PathBuf};
+	use std::sync::Mutex;
+
+	const FILE_NAME: &str = "model-load.marker";
+
+	#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+	pub(crate) enum Slot {
+		Llm,
+		Stt,
+	}
+
+	/// The model each engine slot is loading (None = not loading).
+	#[derive(Debug, Default, Clone, PartialEq, Eq)]
+	pub(crate) struct Marker {
+		pub(crate) llm: Option<String>,
+		pub(crate) stt: Option<String>,
+	}
+
+	impl Marker {
+		pub(crate) fn is_empty(&self) -> bool {
+			self.llm.is_none() && self.stt.is_none()
+		}
+
+		/// What the previous run left behind (empty when it finished or
+		/// failed its loads normally).
+		pub(crate) fn read(data_dir: &Path) -> Self {
+			std::fs::read_to_string(data_dir.join(FILE_NAME))
+				.map(|text| Self::parse(&text))
+				.unwrap_or_default()
+		}
+
+		fn parse(text: &str) -> Self {
+			let mut marker = Self::default();
+			for line in text.lines() {
+				match line.split_once('=') {
+					Some(("llm", id)) if !id.trim().is_empty() => {
+						marker.llm = Some(id.trim().into())
+					}
+					Some(("stt", id)) if !id.trim().is_empty() => {
+						marker.stt = Some(id.trim().into())
+					}
+					_ => {}
+				}
+			}
+			marker
+		}
+
+		fn render(&self) -> String {
+			let mut text = String::new();
+			for (slot, id) in [("llm", &self.llm), ("stt", &self.stt)] {
+				if let Some(id) = id {
+					text.push_str(&format!("{slot}={id}\n"));
+				}
+			}
+			text
+		}
+	}
+
+	/// The model id of a `loading` engine-status event payload, None for
+	/// any settled status.
+	pub(crate) fn loading_model(payload: &str) -> Option<String> {
+		let status: serde_json::Value = serde_json::from_str(payload).ok()?;
+		(status.get("state")?.as_str()? == "loading")
+			.then(|| status.get("model_id")?.as_str().map(str::to_owned))
+			.flatten()
+	}
+
+	struct Inner {
+		marker: Marker,
+		/// slots whose entry is a load the previous run died in: it stays
+		/// on disk until that slot starts a load again (a retry, another
+		/// model), so the model is skipped on every launch, not on every
+		/// other one
+		held_llm: bool,
+		held_stt: bool,
+	}
+
+	pub(crate) struct Guard {
+		path: PathBuf,
+		inner: Mutex<Inner>,
+	}
+
+	impl Guard {
+		/// Start recording, carrying over `suspects` (the previous run's
+		/// interrupted loads that are still selected).
+		pub(crate) fn new(data_dir: &Path, suspects: Marker) -> Self {
+			let guard = Self {
+				path: data_dir.join(FILE_NAME),
+				inner: Mutex::new(Inner {
+					held_llm: suspects.llm.is_some(),
+					held_stt: suspects.stt.is_some(),
+					marker: suspects,
+				}),
+			};
+			guard.persist(&guard.inner.lock().unwrap_or_else(|e| e.into_inner()).marker);
+			guard
+		}
+
+		/// One status change of `slot`: `loading` is the model it started
+		/// loading, None when it settled (ready, failed, unloaded).
+		pub(crate) fn observe(&self, slot: Slot, loading: Option<&str>) {
+			let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+			let inner = &mut *inner;
+			let (entry, held) = match slot {
+				Slot::Llm => (&mut inner.marker.llm, &mut inner.held_llm),
+				Slot::Stt => (&mut inner.marker.stt, &mut inner.held_stt),
+			};
+			let next = match loading {
+				Some(id) => {
+					*held = false;
+					Some(id.to_owned())
+				}
+				None if *held => return,
+				None => None,
+			};
+			// load progress repeats the same status many times a second
+			if *entry == next {
+				return;
+			}
+			*entry = next;
+			self.persist(&inner.marker);
+		}
+
+		fn persist(&self, marker: &Marker) {
+			let result = if marker.is_empty() {
+				match std::fs::remove_file(&self.path) {
+					Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+					_ => Ok(()),
+				}
+			} else {
+				std::fs::write(&self.path, marker.render())
+			};
+			if let Err(e) = result {
+				log::warn!("failed to update the model-load marker: {e}");
+			}
+		}
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::{loading_model, Guard, Marker, Slot};
+
+		fn marker(llm: Option<&str>, stt: Option<&str>) -> Marker {
+			Marker {
+				llm: llm.map(Into::into),
+				stt: stt.map(Into::into),
+			}
+		}
+
+		#[test]
+		fn the_marker_survives_a_round_trip_and_ignores_junk() {
+			for case in [
+				marker(None, None),
+				marker(Some("gemma-4-E4B"), None),
+				marker(None, Some("whisper-small")),
+				marker(Some("a"), Some("b")),
+			] {
+				assert_eq!(Marker::parse(&case.render()), case);
+			}
+			assert_eq!(
+				Marker::parse("garbage\nllm=\nother=x\nstt= tiny \n"),
+				marker(None, Some("tiny"))
+			);
+		}
+
+		#[test]
+		fn only_a_loading_status_names_a_model_in_flight() {
+			use crate::models::EngineStatus;
+			let payload = |status: EngineStatus| serde_json::to_string(&status).unwrap();
+			// the real event payloads, so a renamed field fails here
+			assert_eq!(
+				loading_model(&payload(EngineStatus::loading("gemma-4-E4B"))).as_deref(),
+				Some("gemma-4-E4B")
+			);
+			for settled in [
+				EngineStatus::ready(Some("gemma-4-E4B")),
+				EngineStatus::error(Some("gemma-4-E4B"), "boom"),
+				EngineStatus::missing(),
+				EngineStatus::external(),
+			] {
+				assert_eq!(loading_model(&payload(settled)), None);
+			}
+			assert_eq!(loading_model("not json"), None);
+		}
+
+		#[test]
+		fn a_load_is_on_disk_while_it_runs_and_gone_when_it_settles() {
+			let dir = tempfile::tempdir().expect("tempdir");
+			let guard = Guard::new(dir.path(), Marker::default());
+			assert_eq!(Marker::read(dir.path()), marker(None, None));
+
+			guard.observe(Slot::Stt, Some("whisper-small"));
+			guard.observe(Slot::Llm, Some("gemma"));
+			// what the next launch finds if the process dies right here
+			assert_eq!(
+				Marker::read(dir.path()),
+				marker(Some("gemma"), Some("whisper-small"))
+			);
+
+			guard.observe(Slot::Stt, None);
+			assert_eq!(Marker::read(dir.path()), marker(Some("gemma"), None));
+			guard.observe(Slot::Llm, None);
+			assert!(!dir.path().join(super::FILE_NAME).exists());
+		}
+
+		#[test]
+		fn an_interrupted_load_stays_recorded_until_that_slot_loads_again() {
+			let dir = tempfile::tempdir().expect("tempdir");
+			let guard = Guard::new(dir.path(), marker(Some("gemma"), None));
+			// the "not loaded automatically" error status this launch
+			// publishes must not clear the record...
+			guard.observe(Slot::Llm, None);
+			assert_eq!(Marker::read(dir.path()), marker(Some("gemma"), None));
+			// ...nor may the other slot's ordinary load
+			guard.observe(Slot::Stt, Some("whisper-small"));
+			guard.observe(Slot::Stt, None);
+			assert_eq!(Marker::read(dir.path()), marker(Some("gemma"), None));
+			// a retry that succeeds clears it
+			guard.observe(Slot::Llm, Some("gemma"));
+			guard.observe(Slot::Llm, None);
+			assert_eq!(Marker::read(dir.path()), marker(None, None));
+		}
+
+		#[test]
+		fn choosing_another_model_replaces_the_interrupted_record() {
+			let dir = tempfile::tempdir().expect("tempdir");
+			let guard = Guard::new(dir.path(), marker(Some("gemma"), None));
+			guard.observe(Slot::Llm, Some("qwen"));
+			assert_eq!(Marker::read(dir.path()), marker(Some("qwen"), None));
+			guard.observe(Slot::Llm, None);
+			assert_eq!(Marker::read(dir.path()), marker(None, None));
+		}
+	}
+}
+
+/// Forwards the native engines' own diagnostics (llama.cpp, ggml,
+/// whisper.cpp) to the app log. They print to stderr by default, which
+/// nobody sees in a GUI launch (and which does not exist in a Windows
+/// release build): a failed load then read "null result from llama cpp"
+/// with the actual reason lost.
+mod native_log {
+	use std::cell::RefCell;
+	use std::ffi::{c_char, c_void, CStr};
+
+	use llama_cpp_sys_2::ggml_log_level;
+
+	/// What one callback invocation is: the start of a message at a
+	/// level, or more text for the message before it.
+	#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+	enum Chunk {
+		/// Some(level) is forwarded; None (info, debug) is dropped - the
+		/// engines narrate every load in hundreds of info lines
+		Start(Option<log::Level>),
+		Continue,
+	}
+
+	fn chunk_for(level: ggml_log_level) -> Chunk {
+		match level {
+			llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR => Chunk::Start(Some(log::Level::Error)),
+			llama_cpp_sys_2::GGML_LOG_LEVEL_WARN => Chunk::Start(Some(log::Level::Warn)),
+			llama_cpp_sys_2::GGML_LOG_LEVEL_CONT => Chunk::Continue,
+			_ => Chunk::Start(None),
+		}
+	}
+
+	/// Longest partial line kept while waiting for its newline.
+	const MAX_PENDING: usize = 8 * 1024;
+
+	/// Reassembles lines: the engines emit a message in pieces, the
+	/// later ones at the `CONT` level, and end a line with a newline.
+	#[derive(Default)]
+	struct LineBuffer {
+		level: Option<log::Level>,
+		pending: String,
+	}
+
+	impl LineBuffer {
+		/// Feed one piece; returns the lines it completed.
+		fn push(&mut self, chunk: Chunk, text: &str) -> Vec<(log::Level, String)> {
+			let mut lines = Vec::new();
+			if let Chunk::Start(level) = chunk {
+				// a new message ends an unterminated one
+				self.flush(&mut lines);
+				self.level = level;
+			}
+			let Some(level) = self.level else {
+				return lines;
+			};
+			self.pending.push_str(text);
+			while let Some(end) = self.pending.find('\n') {
+				let line: String = self.pending.drain(..=end).collect();
+				let line = line.trim();
+				if !line.is_empty() {
+					lines.push((level, line.to_owned()));
+				}
+			}
+			if self.pending.len() > MAX_PENDING {
+				self.flush(&mut lines);
+			}
+			lines
+		}
+
+		fn flush(&mut self, lines: &mut Vec<(log::Level, String)>) {
+			let pending = std::mem::take(&mut self.pending);
+			let line = pending.trim();
+			if let (Some(level), false) = (self.level, line.is_empty()) {
+				lines.push((level, line.to_owned()));
+			}
+		}
+	}
+
+	thread_local! {
+		/// per thread: a message and its continuations come from the
+		/// thread that is logging
+		static LINES: RefCell<LineBuffer> = RefCell::new(LineBuffer::default());
+	}
+
+	/// `user_data` for the whisper.cpp hook; llama.cpp and ggml use null.
+	const WHISPER: usize = 1;
+
+	unsafe extern "C" fn forward(
+		level: ggml_log_level,
+		text: *const c_char,
+		user_data: *mut c_void,
+	) {
+		if text.is_null() {
+			return;
+		}
+		// SAFETY: the engines pass a NUL-terminated string that lives
+		// for the duration of the call.
+		let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+		let target = if user_data as usize == WHISPER {
+			"whisper.cpp"
+		} else {
+			"llama.cpp"
+		};
+		// a panic must not unwind into C
+		let _ = std::panic::catch_unwind(|| {
+			let lines = LINES
+				.try_with(|buffer| buffer.borrow_mut().push(chunk_for(level), &text))
+				.unwrap_or_default();
+			for (level, line) in lines {
+				log::log!(target: target, level, "{line}");
+			}
+		});
+	}
+
+	/// Route the engines' warnings and errors into the app log. Call
+	/// once, before the first model load.
+	pub(crate) fn install() {
+		// SAFETY: both setters only store the callback and the opaque
+		// tag; `forward` is a plain function that stays valid for the
+		// life of the process.
+		unsafe {
+			llama_cpp_sys_2::llama_log_set(Some(forward), std::ptr::null_mut());
+			whisper_rs_sys::whisper_log_set(Some(forward), WHISPER as *mut c_void);
+		}
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::{chunk_for, Chunk, LineBuffer};
+		use log::Level::{Error, Warn};
+
+		#[test]
+		fn warnings_and_errors_are_forwarded_and_chatter_is_not() {
+			assert_eq!(
+				chunk_for(llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR),
+				Chunk::Start(Some(Error))
+			);
+			assert_eq!(
+				chunk_for(llama_cpp_sys_2::GGML_LOG_LEVEL_WARN),
+				Chunk::Start(Some(Warn))
+			);
+			assert_eq!(
+				chunk_for(llama_cpp_sys_2::GGML_LOG_LEVEL_INFO),
+				Chunk::Start(None)
+			);
+			assert_eq!(
+				chunk_for(llama_cpp_sys_2::GGML_LOG_LEVEL_DEBUG),
+				Chunk::Start(None)
+			);
+			assert_eq!(
+				chunk_for(llama_cpp_sys_2::GGML_LOG_LEVEL_CONT),
+				Chunk::Continue
+			);
+		}
+
+		#[test]
+		fn a_message_split_over_continuations_becomes_one_line() {
+			let mut buffer = LineBuffer::default();
+			assert!(buffer
+				.push(
+					Chunk::Start(Some(Error)),
+					"llama_model_load: error loading model: "
+				)
+				.is_empty());
+			assert_eq!(
+				buffer.push(Chunk::Continue, "unknown architecture 'foo'\n"),
+				vec![(
+					Error,
+					"llama_model_load: error loading model: unknown architecture 'foo'".to_owned()
+				)]
+			);
+			// several lines in one piece
+			assert_eq!(
+				buffer.push(Chunk::Start(Some(Warn)), "one\ntwo\n"),
+				vec![(Warn, "one".to_owned()), (Warn, "two".to_owned())]
+			);
+		}
+
+		#[test]
+		fn dropped_levels_take_their_continuations_with_them() {
+			let mut buffer = LineBuffer::default();
+			assert!(buffer
+				.push(Chunk::Start(None), "loading tensors")
+				.is_empty());
+			assert!(buffer.push(Chunk::Continue, "...\n").is_empty());
+			// and an unterminated message is ended by the next one
+			assert!(buffer
+				.push(Chunk::Start(Some(Error)), "no newline")
+				.is_empty());
+			assert_eq!(
+				buffer.push(Chunk::Start(None), "chatter\n"),
+				vec![(Error, "no newline".to_owned())]
+			);
+		}
+	}
 }
 
 /// The plugin stack, split out of [`run`] so the builder chain stays
@@ -225,6 +804,9 @@ fn install_plugins(builder: tauri::Builder<Wry>) -> tauri::Builder<Wry> {
 		// opening folders/files in the system file manager (Rust-side
 		// only; the capability file stays narrow)
 		.plugin(tauri_plugin_opener::init())
+		// the webview only ever shows the app: external links (rendered
+		// Markdown has them) open in the system browser instead
+		.plugin(app::navigation_guard())
 		.plugin(
 			// Quick capture: the shortcut handler fires even while the
 			// window is hidden in the tray, so an idea can be started
@@ -241,7 +823,16 @@ fn install_plugins(builder: tauri::Builder<Wry>) -> tauri::Builder<Wry> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-	install_plugins(tauri::Builder::default())
+	let builder = install_plugins(tauri::Builder::default());
+	// macOS: Cmd+Q waits for the page's last autosave like the tray's
+	// Quit does (see app::app_menu)
+	#[cfg(target_os = "macos")]
+	let builder = builder.menu(app::app_menu).on_menu_event(|app, event| {
+		if event.id().as_ref() == app::APP_MENU_QUIT_ID {
+			app::quit_after_page_flush(app);
+		}
+	});
+	builder
 		.invoke_handler(tauri::generate_handler![
 			commands::data::get_user,
 			commands::data::get_daily_status,
@@ -303,6 +894,7 @@ pub fn run() {
 			commands::reactions::get_reactions,
 			commands::reactions::toggle_section_reaction,
 			commands::reactions::toggle_comment_reaction,
+			app::prepare_for_update,
 		])
 		.on_page_load(|webview, payload| {
 			match payload.event() {
@@ -335,10 +927,18 @@ pub fn run() {
 			match event {
 				WindowEvent::CloseRequested { api, .. } => {
 					let app = window.app_handle();
-					let quit_on_close = app
-						.state::<AppState>()
+					// no state: startup failed and its error dialog is up
+					let Some(state) = app.try_state::<AppState>() else {
+						return;
+					};
+					// A desktop with nowhere to show the tray icon (stock
+					// GNOME) is the tray-hidden case whatever the setting
+					// says: hiding would strand the app, running and
+					// unreachable.
+					let quit_on_close = state
 						.quit_on_close
-						.load(std::sync::atomic::Ordering::Relaxed);
+						.load(std::sync::atomic::Ordering::Relaxed)
+						|| app::tray_host_missing_now();
 					if quit_on_close {
 						// tray hidden: closing the window is the way out.
 						// The close itself is held back so the page stays
@@ -355,6 +955,10 @@ pub fn run() {
 						// buffer while the window is hidden.
 						window.hide().ok();
 						api.prevent_close();
+						// tray hosts come and go (a shell extension): keep
+						// the answer current for the next close
+						#[cfg(target_os = "linux")]
+						std::thread::spawn(app::refresh_tray_host);
 					}
 				}
 				WindowEvent::Destroyed => {
@@ -373,27 +977,50 @@ pub fn run() {
 			eprintln!("error while building brainstory: {e}");
 			std::process::exit(1);
 		})
-		.run(|app, event| {
-			// Every quit path (tray menu, Cmd+Q, dock quit, logout) funnels
-			// through here before AppKit calls exit(). _exit() skips C++
-			// static destructors, which abort on the vendored ggml teardown.
-			if let tauri::RunEvent::Exit = event {
+		.run(|app, event| match event {
+			tauri::RunEvent::ExitRequested { code, api, .. } => {
+				if code == Some(tauri::RESTART_EXIT_CODE) {
+					// "Restart to update": cannot be held back; the Exit
+					// that follows starts the app again
+					app::note_restart_requested();
+				} else if !app::quit_started() {
+					// an exit nobody routed through the quit path: give
+					// the page its chance to save first
+					api.prevent_exit();
+					app::quit_after_page_flush(app);
+				}
+			}
+			// the Dock icon of an app whose window is hidden in the menu
+			// bar: AppKit shows nothing by itself
+			#[cfg(target_os = "macos")]
+			tauri::RunEvent::Reopen { .. } => app::show_main_window(app),
+			// Every exit that reaches the event loop's end (Cmd+Q from the
+			// Dock, logout, a restart) funnels through here before AppKit
+			// calls exit(); the tray's and the menu's Quit end in the same
+			// function after waiting for the page. _exit() skips C++
+			// static destructors, which abort on the vendored ggml
+			// teardown.
+			tauri::RunEvent::Exit => {
 				// release the microphone on the way out
 				voice::abandon_capture();
 				crate::shutdown_and_exit(app);
 			}
+			_ => {}
 		});
 }
 
 /// Open the database, quarantining a *corrupt* file instead of failing to
-/// launch forever. The old file is kept for manual recovery. Any other
+/// launch forever. The old file is kept for manual recovery, and its new
+/// path is returned so the user can be told where it went. Any other
 /// open failure (permissions, disk full, ...) surfaces as Err - renaming
 /// the user's database away on a transient error would look like a
 /// factory reset.
-fn open_database(data_dir: &std::path::Path) -> Result<db::Db, String> {
+fn open_database(
+	data_dir: &std::path::Path,
+) -> Result<(db::Db, Option<std::path::PathBuf>), String> {
 	let db_path = data_dir.join("brainstory.db");
 	match db::Db::open(&db_path) {
-		Ok(db) => Ok(db),
+		Ok(db) => Ok((db, None)),
 		Err(db::OpenError::Sqlite(e)) if is_db_corruption(&e) => {
 			log::error!("database is corrupt ({e}); quarantining it and starting fresh");
 			let stamp = Timestamp::now().strftime("%Y%m%d-%H%M%S");
@@ -410,11 +1037,13 @@ fn open_database(data_dir: &std::path::Path) -> Result<db::Db, String> {
 					append_file_suffix(&corrupt, suffix),
 				);
 			}
-			db::Db::open(&db_path).map_err(|e| {
-				format!(
-					"the database was quarantined as corrupt, but a fresh database could not be created either: {e}"
-				)
-			})
+			db::Db::open(&db_path)
+				.map(|db| (db, Some(corrupt)))
+				.map_err(|e| {
+					format!(
+						"the database was quarantined as corrupt, but a fresh database could not be created either: {e}"
+					)
+				})
 		}
 		Err(e) => Err(format!("could not open the database: {e}")),
 	}
@@ -464,8 +1093,15 @@ mod tests {
 		std::fs::write(dir.join("brainstory.db-wal"), marker).unwrap();
 		std::fs::write(dir.join("brainstory.db-shm"), marker).unwrap();
 
-		let db = open_database(&dir).expect("quarantine the corrupt file and start fresh");
+		let (db, quarantined) =
+			open_database(&dir).expect("quarantine the corrupt file and start fresh");
 		drop(db);
+		// the caller is told where the old file went (it tells the user)
+		let quarantined = quarantined.expect("a quarantine must be reported");
+		assert!(quarantined.is_file(), "the reported file exists");
+		assert!(quarantined
+			.file_name()
+			.is_some_and(|n| n.to_string_lossy().starts_with("brainstory.db.corrupt-")));
 
 		// a fresh database exists at the canonical path
 		assert!(db_path.is_file(), "a fresh brainstory.db must exist");
@@ -497,6 +1133,55 @@ mod tests {
 				entry.path().display()
 			);
 		}
+	}
+
+	#[test]
+	fn a_healthy_database_reports_no_quarantine() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let (_db, quarantined) = open_database(temp.path()).expect("open a fresh database");
+		assert_eq!(quarantined, None);
+	}
+
+	#[test]
+	fn only_a_model_this_launch_would_load_again_is_suspect() {
+		use super::load_guard::Marker;
+		use crate::models::loader::{LlmPlan, LoadPlan, WhisperPlan};
+		let left = Marker {
+			llm: Some("gemma".into()),
+			stt: Some("whisper-small".into()),
+		};
+		let plan = |whisper, llm| LoadPlan {
+			whisper,
+			stt_status: None,
+			llm,
+		};
+		// the same models are about to load again: both are skipped
+		assert_eq!(
+			super::suspect_loads(
+				&left,
+				&plan(WhisperPlan::Load("whisper-small"), LlmPlan::Load("gemma"))
+			),
+			left
+		);
+		// another model, an external endpoint or nothing to load: the
+		// leftover record says nothing about this launch
+		assert!(super::suspect_loads(
+			&left,
+			&plan(WhisperPlan::Load("whisper-tiny"), LlmPlan::Load("qwen"))
+		)
+		.is_empty());
+		assert!(
+			super::suspect_loads(&left, &plan(WhisperPlan::Unload, LlmPlan::External)).is_empty()
+		);
+		assert!(
+			super::suspect_loads(&left, &plan(WhisperPlan::Missing, LlmPlan::Missing)).is_empty()
+		);
+		// a clean previous run leaves nothing to suspect
+		assert!(super::suspect_loads(
+			&Marker::default(),
+			&plan(WhisperPlan::Load("whisper-small"), LlmPlan::Load("gemma"))
+		)
+		.is_empty());
 	}
 
 	#[test]
