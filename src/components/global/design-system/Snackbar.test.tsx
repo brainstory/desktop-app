@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { render, screen, act } from "@testing-library/react";
+import { render, screen, act, fireEvent } from "@testing-library/react";
 import { useState } from "react";
 
 import { Snackbar, SnackbarProvider, useSnackbar } from "./Snackbar";
@@ -105,5 +105,49 @@ describe("useSnackbar", () => {
 		await user.click(screen.getAllByRole("button", { name: "Dismiss message" })[0]!);
 		expect(screen.queryByText("Saved it")).not.toBeInTheDocument();
 		expect(screen.getByText("Broke it")).toBeInTheDocument();
+	});
+
+	it("the same message opened again gets a full countdown of its own", () => {
+		vi.useFakeTimers();
+		try {
+			render(
+				<SnackbarProvider>
+					<Harness />
+				</SnackbarProvider>
+			);
+			fireEvent.click(screen.getByRole("button", { name: "ok" }));
+			act(() => {
+				vi.advanceTimersByTime(4800);
+			});
+			// saved again just before the first message would vanish
+			fireEvent.click(screen.getByRole("button", { name: "ok" }));
+			act(() => {
+				vi.advanceTimersByTime(1000);
+			});
+			expect(screen.getByText("Saved it")).toBeInTheDocument();
+			act(() => {
+				vi.advanceTimersByTime(4000);
+			});
+			expect(screen.queryByText("Saved it")).not.toBeInTheDocument();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("stacks a success and an error in one column instead of on top of each other", () => {
+		render(
+			<SnackbarProvider>
+				<Harness />
+			</SnackbarProvider>
+		);
+		fireEvent.click(screen.getByRole("button", { name: "ok" }));
+		fireEvent.click(screen.getByRole("button", { name: "fail" }));
+		const success = screen.getByRole("status");
+		const error = screen.getByRole("alert");
+		// one shared positioned container; neither is fixed by itself
+		expect(success.parentElement).toBe(error.parentElement);
+		expect(success.parentElement).toHaveClass("fixed", "flex-col");
+		expect(success).not.toHaveClass("fixed");
+		expect(error).not.toHaveClass("fixed");
 	});
 });

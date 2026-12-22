@@ -27,9 +27,16 @@ interface SnackbarProps {
 	onClose: () => void;
 	/** optional inline action, e.g. an "Open" link to what just happened */
 	action?: { label: string; href: string };
+	/** rendered inside a host that positions it (the provider's stack):
+	 * no fixed positioning of its own */
+	stacked?: boolean;
 }
 
-export function Snackbar({ isSuccess, message, onClose, action }: SnackbarProps) {
+/** where a snackbar sits on screen; the provider's stack uses it once
+ * for all of its snackbars so they never cover each other */
+const POSITION = "z-50 fixed top-4 left-1/2 -translate-x-1/2";
+
+export function Snackbar({ isSuccess, message, onClose, action, stacked = false }: SnackbarProps) {
 	// Parents pass inline onClose arrows (new identity every render);
 	// read it through a ref so the auto-dismiss timer is keyed on the
 	// message only - a parent re-render must not restart the countdown.
@@ -43,9 +50,9 @@ export function Snackbar({ isSuccess, message, onClose, action }: SnackbarProps)
 		return () => clearTimeout(timer);
 	}, [message]);
 
-	const style = isSuccess
-		? "bg-green-700 z-50 fixed top-4 left-1/2 -translate-x-1/2 mt-0 p-4 pr-12 rounded-md shadow-lg text-center max-w-[90vw]"
-		: "bg-red-600 z-50 fixed top-4 left-1/2 -translate-x-1/2 mt-0 p-4 pr-12 rounded-md shadow-lg text-center max-w-[90vw]";
+	const style = `${isSuccess ? "bg-green-700" : "bg-red-600"} ${
+		stacked ? "relative" : POSITION
+	} mt-0 p-4 pr-12 rounded-md shadow-lg text-center max-w-[90vw]`;
 
 	return (
 		<div
@@ -74,7 +81,9 @@ export function Snackbar({ isSuccess, message, onClose, action }: SnackbarProps)
 
 /** What the island-wide snackbar host exposes: `openSnackbar` shows a
  * message; the single host (mounted by SnackbarProvider) renders it.
- * A success and an error can be open at once, each dismissing itself.
+ * A success and an error can be open at once, stacked, each dismissing
+ * itself. Opening the same text again is a new message: its countdown
+ * starts over.
  *
  *   const { openSnackbar } = useSnackbar();
  *   openSnackbar(false, "Could not save");
@@ -91,25 +100,32 @@ const SnackbarContext = createContext<SnackbarContextValue>({
 	openSnackbar: () => {}
 });
 
+interface OpenMessage {
+	id: number;
+	message: string;
+	action?: { label: string; href: string };
+}
+
 /**
  * One snackbar host per island root. Without it, every card rendered
  * its own fixed-position snackbar and two of them stacked on top of
  * each other; with it, one queue per page.
  */
 export function SnackbarProvider({ children }: { children: ReactNode }) {
-	const [successMessage, setSuccessMessage] = useState<string | null>(null);
-	const [successAction, setSuccessAction] = useState<{ label: string; href: string } | undefined>(
-		undefined
-	);
-	const [errorMessage, setErrorMessage] = useState<string | null>(null);
+	const [success, setSuccess] = useState<OpenMessage | null>(null);
+	const [error, setError] = useState<OpenMessage | null>(null);
+	// every open gets its own id, used as the snackbar's key: the same
+	// text opened again is a fresh snackbar with a fresh countdown, not
+	// the old one about to vanish
+	const nextIdRef = useRef(0);
 
 	const openSnackbar = useCallback(
 		(isSuccess: boolean, message: string, action?: { label: string; href: string }): void => {
+			const id = ++nextIdRef.current;
 			if (isSuccess) {
-				setSuccessMessage(message);
-				setSuccessAction(action);
+				setSuccess({ id, message, action });
 			} else {
-				setErrorMessage(message);
+				setError({ id, message });
 			}
 		},
 		[]
@@ -118,23 +134,30 @@ export function SnackbarProvider({ children }: { children: ReactNode }) {
 	return (
 		<SnackbarContext.Provider value={{ openSnackbar }}>
 			{children}
-			{successMessage !== null && (
-				<Snackbar
-					isSuccess={true}
-					message={successMessage}
-					action={successAction}
-					onClose={() => {
-						setSuccessMessage(null);
-						setSuccessAction(undefined);
-					}}
-				/>
-			)}
-			{errorMessage !== null && (
-				<Snackbar
-					isSuccess={false}
-					message={errorMessage}
-					onClose={() => setErrorMessage(null)}
-				/>
+			{/* one positioned column for both: side by side in the same
+			    fixed spot, the later one covered the earlier */}
+			{(success !== null || error !== null) && (
+				<div className={`${POSITION} flex flex-col items-center gap-2`}>
+					{success !== null && (
+						<Snackbar
+							key={success.id}
+							stacked
+							isSuccess={true}
+							message={success.message}
+							action={success.action}
+							onClose={() => setSuccess(null)}
+						/>
+					)}
+					{error !== null && (
+						<Snackbar
+							key={error.id}
+							stacked
+							isSuccess={false}
+							message={error.message}
+							onClose={() => setError(null)}
+						/>
+					)}
+				</div>
 			)}
 		</SnackbarContext.Provider>
 	);
