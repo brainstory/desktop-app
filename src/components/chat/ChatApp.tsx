@@ -240,6 +240,9 @@ export default function ChatApp() {
 						onSessionStarted={() => {
 							sessionStartedRef.current = true;
 						}}
+						onLogLinkFailed={(ideaId, unlinkedLogId) =>
+							setLogLinkError({ ideaId, logId: unlinkedLogId })
+						}
 						conversationEndCallbacks={() => {
 							// end-of-session survey intentionally not part of the desktop app
 						}}

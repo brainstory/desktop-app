@@ -40,6 +40,10 @@ export interface IdeaPersistenceOptions {
 	/** everything this session wrote is stored again (after a create, an
 	 * autosave or the final save): a "not saved" message is out of date */
 	onSaved?: () => void;
+	/** linking today's log to the idea just created failed. Not a save
+	 * error: re-saving the transcript does not link the log, so this
+	 * needs its own report and retry. */
+	onLogLinkFailed?: (ideaId: string, logId: string) => void;
 	/** called for fatal load failures (the parent renders the section) */
 	onFatalError: (error: ChatFatalError) => void;
 	/** fetch and display the parent idea (feedback flow) */
@@ -59,6 +63,7 @@ export function useIdeaPersistence(
 		initialIdeaId,
 		onError,
 		onSaved,
+		onLogLinkFailed,
 		onFatalError,
 		onParentIdea
 	} = options;
@@ -78,12 +83,14 @@ export function useIdeaPersistence(
 	const createdIdeaIdRef = useRef<string | null>(null);
 	const onErrorRef = useRef(onError);
 	const onSavedRef = useRef(onSaved);
+	const onLogLinkFailedRef = useRef(onLogLinkFailed);
 	/** the log id as of the latest render: a create already in flight was
 	 * sent with the value it started with */
 	const dailyLogIdRef = useRef(dailyLogId);
 	useEffect(() => {
 		onErrorRef.current = onError;
 		onSavedRef.current = onSaved;
+		onLogLinkFailedRef.current = onLogLinkFailed;
 		dailyLogIdRef.current = dailyLogId;
 	});
 
@@ -289,9 +296,7 @@ export function useIdeaPersistence(
 					if (typeof logIdNow === "string" && logIdNow !== createdWithLogId) {
 						linkIdeaLogApi(createdIdeaId, logIdNow).catch((err) => {
 							console.error("failed to link the daily log to this session", err);
-							onErrorRef.current(
-								`Could not link today's log to this session: ${describeError(err).message || normalizeApiError(err)}`
-							);
+							onLogLinkFailedRef.current?.(createdIdeaId, logIdNow);
 						});
 					}
 					// obsolete after teardown: the document may belong to a

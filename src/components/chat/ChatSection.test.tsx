@@ -599,6 +599,149 @@ describe("ChatSection", () => {
 			await waitFor(() => expect(router.outcomes).toHaveLength(1));
 		});
 
+		/** a chat whose summary call is settled by hand; `writes` decides
+		 * whether each update_idea fails */
+		async function chatWritingSummary(writes = { fail: false }) {
+			let resolve!: (v: unknown) => void;
+			let reject!: (e: unknown) => void;
+			mockChat({
+				cancel_generation: () => null,
+				create_idea: () => ({ id: "idea-1" }),
+				update_idea: () => {
+					if (writes.fail) throw "database is locked";
+					return { id: "idea-1" };
+				},
+				generate_streaming_response: (args) =>
+					(args as { summarize?: boolean }).summarize
+						? new Promise((res, rej) => {
+								resolve = res;
+								reject = rej;
+							})
+						: { response: "and then?" }
+			});
+			render(
+				<ChatSection
+					chatType="daily_intent"
+					dailyLogId={null}
+					conversationEndCallbacks={() => {}}
+				/>
+			);
+			await sendTyped("a calm day");
+			expect(await screen.findByText("Saved")).toBeInTheDocument();
+			await userEvent.click(
+				await screen.findByRole("button", { name: "Generate Summary & Save" })
+			);
+			await waitFor(() => expect(generateCalls()).toHaveLength(2));
+			const stream = generateCalls()[1]![1] as {
+				onEvent: { onmessage: (event: unknown) => void };
+			};
+			return {
+				write: (content: string) =>
+					act(() => stream.onEvent.onmessage({ type: "chunk", content })),
+				finish: () =>
+					act(async () => resolve({ response: "# Summary", structured_result: null })),
+				fail: (error: string) => act(async () => reject(error))
+			};
+		}
+
+		it("lets the first click through once the summary is saved", async () => {
+			const summary = await chatWritingSummary();
+			await summary.finish();
+			const cta = await screen.findByRole("link", { name: /Open your idea/ });
+			await userEvent.click(cta);
+			await waitFor(() =>
+				expect(router.outcomes).toEqual([{ href: "/idea?id=idea-1", how: "swap" }])
+			);
+			expect(screen.queryByText(/still being written/)).not.toBeInTheDocument();
+		});
+
+		it("takes the held-click warning down when the summary is cancelled", async () => {
+			const summary = await chatWritingSummary();
+			await userEvent.click(router.link);
+			expect(await screen.findByText(/summary is still being written/)).toBeInTheDocument();
+			await summary.fail("generation cancelled");
+			await waitFor(() =>
+				expect(screen.queryByText(/still being written/)).not.toBeInTheDocument()
+			);
+		});
+
+		it("holds the click again when the summary it was held for could not be saved", async () => {
+			vi.spyOn(console, "error").mockImplementation(() => {});
+			const writes = { fail: false };
+			const summary = await chatWritingSummary(writes);
+			await userEvent.click(router.link);
+			expect(await screen.findByText(/summary is still being written/)).toBeInTheDocument();
+			writes.fail = true;
+			await summary.finish();
+			expect(await screen.findByText("Couldn’t save your summary")).toBeInTheDocument();
+			expect(screen.queryByText(/still being written/)).not.toBeInTheDocument();
+
+			// that loss was never warned about
+			await userEvent.click(router.link);
+			expect(
+				await screen.findByText(/click the link again to leave without them/)
+			).toBeInTheDocument();
+			expect(router.outcomes).toEqual([]);
+			vi.mocked(console.error).mockRestore();
+		});
+
+		it("warns before leaving a summary that stopped partway", async () => {
+			const summary = await chatWritingSummary();
+			summary.write("# Half a summary");
+			await summary.fail("endpoint did not return an SSE stream");
+			expect(await screen.findByText("Generation stopped early")).toBeInTheDocument();
+
+			await userEvent.click(router.link);
+			expect(
+				await screen.findByText(/partly written summary is not saved/)
+			).toBeInTheDocument();
+			expect(router.outcomes).toEqual([]);
+
+			// keeping the draft settles it: no warning, and links work
+			await userEvent.click(screen.getByRole("button", { name: "Keep this draft" }));
+			expect(await screen.findByText("Finished! Saved your summary")).toBeInTheDocument();
+			expect(screen.queryByText(/partly written summary/)).not.toBeInTheDocument();
+			await userEvent.click(router.link);
+			await waitFor(() => expect(router.outcomes).toHaveLength(1));
+		});
+
+		it("holds a link again for a later failure, after the first was retried", async () => {
+			vi.spyOn(console, "error").mockImplementation(() => {});
+			let failSaves = true;
+			mockChat({
+				create_idea: () => ({ id: "idea-1" }),
+				update_idea: () => {
+					if (failSaves) throw "database is locked";
+					return { id: "idea-1" };
+				},
+				generate_streaming_response: () => ({ response: "and then?" })
+			});
+			dailyIntentChat();
+			const box = await sendTyped("a calm day");
+			await screen.findByRole("alert");
+			await userEvent.click(router.link);
+			expect(await screen.findByText(/click the link again/)).toBeInTheDocument();
+			failSaves = false;
+			await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+			expect(await screen.findByText("Saved")).toBeInTheDocument();
+			expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+			failSaves = true;
+			await userEvent.type(box, "one more thing{Enter}");
+			await screen.findByRole("alert");
+			await waitFor(() => expect(generateCalls()).toHaveLength(2));
+			await userEvent.click(router.link);
+			expect(await screen.findByText(/click the link again/)).toBeInTheDocument();
+			expect(router.outcomes).toEqual([]);
+
+			// dismissing the warning withdraws "click again" with it
+			await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+			await userEvent.click(router.link);
+			expect(await screen.findByText(/click the link again/)).toBeInTheDocument();
+			expect(router.outcomes).toEqual([]);
+			vi.mocked(console.error).mockRestore();
+		});
+
 		it("leaves at once when everything is saved", async () => {
 			mockChat({
 				create_idea: () => ({ id: "idea-1" }),
@@ -1199,9 +1342,10 @@ describe("ChatSection", () => {
 				}
 			});
 			render(<ChatSection conversationEndCallbacks={() => {}} />);
-			await sendTyped("my idea");
+			const box = await sendTyped("my idea");
 			const banner = await screen.findByRole("alert");
 			expect(banner).toHaveTextContent("endpoint down");
+			expect(box).toHaveValue("my idea");
 			// the unanswered message is shown, with its own actions
 			expect(screen.getByText(/not answered yet/)).toBeInTheDocument();
 			expect(screen.getByRole("button", { name: "Send again" })).toBeInTheDocument();
@@ -1210,6 +1354,54 @@ describe("ChatSection", () => {
 			expect(await screen.findByText("got it")).toBeInTheDocument();
 			expect(sentMessages(-1).filter((m) => m.content === "my idea")).toHaveLength(1);
 			expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+			// answered: Enter must not send it a second time
+			await waitFor(() => expect(box).toHaveValue(""));
+		});
+
+		/** the first send fails twice (call + its one retry) */
+		function mockFailingOnce() {
+			let attempts = 0;
+			mockChat({
+				create_idea: () => ({ id: "idea-1" }),
+				update_idea: () => ({ id: "idea-1" }),
+				generate_streaming_response: () => {
+					attempts++;
+					if (attempts <= 2) throw "endpoint down";
+					return { response: "got it" };
+				}
+			});
+		}
+
+		it("empties the composer when the message is answered after an edit", async () => {
+			mockFailingOnce();
+			render(<ChatSection conversationEndCallbacks={() => {}} />);
+			const box = await sendTyped("I want to by a boat");
+			await screen.findByRole("alert");
+			const user = userEvent.setup();
+			await user.click(screen.getByRole("button", { name: "Edit" }));
+			const edit = screen.getByLabelText("Edit your last answer");
+			await user.clear(edit);
+			await user.type(edit, "I want to buy a boat");
+			await user.click(screen.getByRole("button", { name: /Save & ask again/ }));
+			expect(await screen.findByText("got it")).toBeInTheDocument();
+			expect(sentMessages(-1).filter((m) => m.role === "user")).toEqual([
+				{ role: "user", content: "I want to buy a boat" }
+			]);
+			await waitFor(() => expect(box).toHaveValue(""));
+		});
+
+		it("keeps text typed since when the failed message is sent again", async () => {
+			mockFailingOnce();
+			render(<ChatSection conversationEndCallbacks={() => {}} />);
+			const box = await sendTyped("my idea");
+			await screen.findByRole("alert");
+			const user = userEvent.setup();
+			await user.clear(box);
+			await user.type(box, "something else entirely");
+			await user.click(screen.getByRole("button", { name: "Send again" }));
+			expect(await screen.findByText("got it")).toBeInTheDocument();
+			await waitFor(() => expect(box).not.toHaveAttribute("readonly"));
+			expect(box).toHaveValue("something else entirely");
 		});
 
 		it("replaces it with the corrected text instead of sending both", async () => {
@@ -1236,6 +1428,32 @@ describe("ChatSection", () => {
 				{ role: "user", content: "I want to buy a boat" }
 			]);
 		});
+	});
+
+	it("moves on from a flagged message with a different question", async () => {
+		let flag = false;
+		mockChat({
+			create_idea: () => ({ id: "idea-1" }),
+			update_idea: () => ({ id: "idea-1" }),
+			generate_streaming_response: () => {
+				if (flag) throw "moderation: the AI provider flagged this message";
+				return { response: "and then?" };
+			}
+		});
+		dailyIntentChat();
+		const box = await sendTyped("a calm day");
+		expect(await screen.findByText("and then?")).toBeInTheDocument();
+		await waitFor(() => expect(box).toHaveValue(""));
+		flag = true;
+		await userEvent.type(box, "something flagged{Enter}");
+		expect(await screen.findByText(/flagged as inappropriate/)).toBeInTheDocument();
+		flag = false;
+		const before = generateCalls().length;
+		await userEvent.click(screen.getByRole("button", { name: "Ask a different question" }));
+		await waitFor(() => expect(generateCalls()).toHaveLength(before + 1));
+		await waitFor(() =>
+			expect(screen.queryByText(/flagged as inappropriate/)).not.toBeInTheDocument()
+		);
 	});
 
 	it("does not offer another question while no model could answer it", async () => {

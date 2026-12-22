@@ -450,4 +450,79 @@ describe("ChatApp daily intent log handling", () => {
 		expect(screen.queryByText("Draft idea not found")).not.toBeInTheDocument();
 		vi.mocked(console.error).mockRestore();
 	});
+
+	it("does not swap the chat under a first answer that is being recorded", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		let statusReads = 0;
+		mockDaily({
+			get_daily_status: () => {
+				statusReads += 1;
+				if (statusReads === 1) throw "database is locked";
+				return { log_id: "log-9", streak: 1, intent_idea_id: "other-draft" };
+			},
+			start_voice_capture: () => null,
+			stop_and_transcribe: () => ({ transcript: "a spoken answer" }),
+			get_idea: () => ({ id: "other-draft", transcript: [] })
+		});
+		window.history.replaceState(null, "", "/chat?dailyIntent=true");
+		render(<ChatApp />);
+		await screen.findByText(/Couldn.t load today.s daily intent status/);
+		const user = userEvent.setup();
+		await user.click(await screen.findByRole("button", { name: "Start recording" }));
+		const stop = await screen.findByRole("button", { name: "Stop recording" });
+
+		await user.click(screen.getByRole("button", { name: "Try again" }));
+		await waitFor(() => expect(statusReads).toBe(2));
+		await act(async () => {
+			await Promise.resolve();
+		});
+		expect(calls("get_idea")).toHaveLength(0);
+		expect(stop).toBeInTheDocument();
+		await user.click(stop);
+		expect(await screen.findByText("and then?")).toBeInTheDocument();
+		vi.mocked(console.error).mockRestore();
+	});
+
+	it("offers a working retry when linking after an in-flight create fails", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		let finishCreate!: (v: unknown) => void;
+		let failLink = true;
+		mockDaily({
+			get_daily_status: () => ({ log_id: null, streak: 0 }),
+			create_idea: () => new Promise((res) => (finishCreate = res)),
+			link_idea_log: () => {
+				if (failLink) throw "database is locked";
+				return null;
+			}
+		});
+		window.history.replaceState(null, "", "/chat?dailyIntent=true");
+		render(<ChatApp />);
+		const modal = await screen.findByRole("dialog", { name: "Daily Intent Log" });
+		await act(async () => {
+			modal.dispatchEvent(new Event("cancel", { cancelable: true }));
+		});
+		const user = userEvent.setup();
+		await user.click(screen.getByText("Type instead"));
+		await user.type(screen.getByLabelText("Type your response"), "a calm day{Enter}");
+		await waitFor(() => expect(calls("create_idea")).toHaveLength(1));
+		await user.click(screen.getByRole("button", { name: "Fill it in" }));
+		await user.click(await screen.findByRole("button", { name: "Submit" }));
+		await waitFor(() =>
+			expect(screen.queryByRole("dialog", { name: "Daily Intent Log" })).toBeNull()
+		);
+		expect(calls("link_idea_log")).toHaveLength(0);
+
+		await act(async () => finishCreate({ id: "idea-1" }));
+		// the transcript is saved, and that does not hide the failed link
+		expect(await screen.findByText("Saved")).toBeInTheDocument();
+		expect(screen.getByText(/couldn.t be linked to this session/)).toBeInTheDocument();
+		failLink = false;
+		await user.click(screen.getByRole("button", { name: "Try again" }));
+		await waitFor(() => expect(calls("link_idea_log")).toHaveLength(2));
+		expect(calls("link_idea_log")[1]![1]).toMatchObject({ ideaId: "idea-1", logId: "log-1" });
+		await waitFor(() =>
+			expect(screen.queryByText(/couldn.t be linked/)).not.toBeInTheDocument()
+		);
+		vi.mocked(console.error).mockRestore();
+	});
 });

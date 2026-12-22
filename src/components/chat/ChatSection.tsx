@@ -64,6 +64,13 @@ const LEAVE_UNSAVED_MESSAGE =
 	"Your latest changes are not saved yet. Retry saving, or click the link again to leave without them.";
 const LEAVE_GENERATING_MESSAGE =
 	"Your summary is still being written. Wait for it to finish, or click the link again to leave without it.";
+const LEAVE_PARTIAL_MESSAGE =
+	"Your partly written summary is not saved. Keep it as a draft, or click the link again to leave without it.";
+
+/** Why a link click was held back: saves that can't land, a summary
+ * still being written, or one that stopped partway and awaits the
+ * retry/keep decision. */
+type HoldReason = "unsaved" | "generating" | "partial";
 
 interface ChatSectionProps {
 	draftId?: string;
@@ -81,6 +88,8 @@ interface ChatSectionProps {
 	/** the session holds something of its own (an answer or an idea):
 	 * the parent must not swap it for another draft from here on */
 	onSessionStarted?: () => void;
+	/** today's log could not be linked to the idea this session created */
+	onLogLinkFailed?: (ideaId: string, logId: string) => void;
 }
 
 export function ChatSection({
@@ -91,7 +100,8 @@ export function ChatSection({
 	parentIdParam = null,
 	fromGuideParam = null,
 	conversationEndCallbacks,
-	onSessionStarted
+	onSessionStarted,
+	onLogLinkFailed
 }: ChatSectionProps) {
 	const [result, setResult] = useState("");
 	const [parentIdea, setParentIdea] = useState<ParentIdea | undefined>();
@@ -108,9 +118,11 @@ export function ChatSection({
 	const [chatError, setChatError] = useState<{
 		message: string;
 		source: ChatErrorSource;
-		/** a save error that "Try again" cannot fix (leaving while the
-		 * summary is still being written) */
-		noRetry?: boolean;
+		/** set when this message reports a held link click: clicking that
+		 * link again leaves anyway. Part of the message on purpose: once
+		 * it is dismissed, replaced or out of date, the next click is
+		 * held (and explained) again. */
+		held?: { href: string; reason: HoldReason };
 	} | null>(null);
 	const onSessionError = useCallback(
 		(message: string, source: ChatErrorSource = "ai") => setChatError({ message, source }),
@@ -133,7 +145,17 @@ export function ChatSection({
 			setChatError((current) => (current?.source === source ? null : current)),
 		[]
 	);
-	const onAiRequestStarted = useCallback(() => clearError("ai"), [clearError]);
+	const onAiRequestStarted = useCallback(
+		() =>
+			setChatError((current) =>
+				current?.source === "ai" ||
+				// a held click about an earlier summary
+				(current?.held && current.held.reason !== "unsaved")
+					? null
+					: current
+			),
+		[]
+	);
 	const onSaved = useCallback(() => clearError("save"), [clearError]);
 
 	const aiStatus = useStore($aiStatus);
@@ -195,6 +217,7 @@ export function ChatSection({
 		minLength: minConversationLenForCreateAndEnd,
 		onError: onSaveError,
 		onSaved,
+		onLogLinkFailed,
 		onFatalError: setFatalError,
 		onParentIdea: fetchParentIdea
 	});
@@ -252,7 +275,14 @@ export function ChatSection({
 	 * fails or is cancelled must not leave the button on "Wrapping up…". */
 	const isWrappingUp = wrapUpRequested && !sessionIdeaId;
 
-	const sessionStarted = Boolean(sessionIdeaId) || currConversation.length > 1;
+	// (an answer still being recorded or transcribed counts: remounting
+	// the chat under it would discard the audio)
+	const sessionStarted =
+		Boolean(sessionIdeaId) ||
+		currConversation.length > 1 ||
+		session.isRecording ||
+		(session.conversationState !== CONVERSATION_STATE.Start &&
+			session.conversationState !== CONVERSATION_STATE.Idle);
 	const onSessionStartedRef = useRef(onSessionStarted);
 	useEffect(() => {
 		onSessionStartedRef.current = onSessionStarted;
@@ -271,16 +301,29 @@ export function ChatSection({
 		!result &&
 		hasSomethingToFinish;
 
-	/** a link whose navigation was held back (a save that can't land, a
-	 * summary still being written): clicking it again leaves anyway */
-	const leaveAnywayHrefRef = useRef<string | null>(null);
 	/** the held click is being replayed now that the saves landed */
 	const replayingClickRef = useRef(false);
-	const summaryInFlight = session.conversationState === CONVERSATION_STATE.FinishWithResult;
-	const summaryInFlightRef = useRef(summaryInFlight);
+	/** the summary itself is a reason to hold a click. (The session stays
+	 * in FinishWithResult after the summary was saved: readyToSave tells
+	 * a finished one from one still being written.) */
+	const summaryHold: HoldReason | null =
+		session.conversationState === CONVERSATION_STATE.FinishWithResult && !session.readyToSave
+			? "generating"
+			: session.resultStoppedEarly && result
+				? "partial"
+				: null;
+	const summaryHoldRef = useRef(summaryHold);
+	const heldRef = useRef(chatError?.held);
 	useEffect(() => {
-		summaryInFlightRef.current = summaryInFlight;
-	}, [summaryInFlight]);
+		summaryHoldRef.current = summaryHold;
+		heldRef.current = chatError?.held;
+	}, [summaryHold, chatError]);
+	// "still being written" must not outlive the writing
+	const heldReason = chatError?.held?.reason;
+	const visibleError =
+		heldReason && heldReason !== "unsaved" && heldReason !== summaryHold ? null : chatError;
+	/** retrying a save can't help a summary that is not finished */
+	const canRetrySave = heldReason === undefined || heldReason === "unsaved";
 
 	// Leaving through an in-app link unloads this page's state: a pending
 	// autosave would be dropped (the pagehide flush is fire-and-forget),
@@ -296,16 +339,22 @@ export function ChatSection({
 			if (replayingClickRef.current) return;
 			const link = navigationLinkOf(event);
 			if (!link) return;
-			const generating = summaryInFlightRef.current;
-			if (!generating && !hasUnsavedChanges()) return;
-			if (leaveAnywayHrefRef.current === link.href) {
-				leaveAnywayHrefRef.current = null;
+			const reason = summaryHoldRef.current ?? (hasUnsavedChanges() ? "unsaved" : null);
+			if (!reason) return;
+			// only a click that was warned about this very loss leaves
+			const held = heldRef.current;
+			if (held?.href === link.href && held.reason === reason) {
+				setChatError(null);
 				return;
 			}
 			event.preventDefault();
-			if (generating) {
-				leaveAnywayHrefRef.current = link.href;
-				setChatError({ message: LEAVE_GENERATING_MESSAGE, source: "save", noRetry: true });
+			if (reason !== "unsaved") {
+				setChatError({
+					message:
+						reason === "generating" ? LEAVE_GENERATING_MESSAGE : LEAVE_PARTIAL_MESSAGE,
+					source: "save",
+					held: { href: link.href, reason }
+				});
 				return;
 			}
 			whenIdle().then(
@@ -322,8 +371,11 @@ export function ChatSection({
 					}
 				},
 				() => {
-					leaveAnywayHrefRef.current = link.href;
-					setChatError({ message: LEAVE_UNSAVED_MESSAGE, source: "save" });
+					setChatError({
+						message: LEAVE_UNSAVED_MESSAGE,
+						source: "save",
+						held: { href: link.href, reason: "unsaved" }
+					});
 				}
 			);
 		};
@@ -447,12 +499,12 @@ export function ChatSection({
 			<>
 				{/* only what concerns leaving this view (a held navigation):
 				 * generation and save failures have their own panel below */}
-				{chatError?.source === "save" && (
+				{visibleError?.source === "save" && (
 					<ChatErrorBanner
-						aiError={chatError.message}
+						aiError={visibleError.message}
 						source="save"
 						onDismiss={() => setChatError(null)}
-						onRetry={chatError.noRetry ? undefined : retrySave}
+						onRetry={canRetrySave ? retrySave : undefined}
 					/>
 				)}
 				<FinishedResultSection
@@ -461,7 +513,7 @@ export function ChatSection({
 					readyForFinish={session.readyToSave}
 					isComplete={session.resultComplete}
 					saveError={session.resultSaveError}
-					onRetrySave={session.retrySaveResult}
+					onRetrySave={retrySave}
 					droppedTurns={session.resultDroppedTurns}
 					shortenedTurns={session.resultShortenedTurns}
 					isIncomplete={session.resultIncomplete}
@@ -542,7 +594,7 @@ export function ChatSection({
 				<LastAnswerActions
 					key="last-answer-actions"
 					lastAnswer={lastUserContent}
-					onEdit={(text) => void session.editLastUserMessage(text)}
+					onEdit={session.editLastUserMessage}
 					onRemove={session.removeLastUserTurn}
 					onResend={lastAnswerUnanswered ? retryCoach : undefined}
 				/>
@@ -578,16 +630,16 @@ export function ChatSection({
 						Restoring your draft…
 					</p>
 				)}
-				{chatError && (
+				{visibleError && (
 					<ChatErrorBanner
-						aiError={chatError.message}
-						source={chatError.source}
+						aiError={visibleError.message}
+						source={visibleError.source}
 						onDismiss={() => setChatError(null)}
 						onRetry={
-							chatError.source === "save"
-								? chatError.noRetry
-									? undefined
-									: retrySave
+							visibleError.source === "save"
+								? canRetrySave
+									? retrySave
+									: undefined
 								: retryCoach
 						}
 					/>
