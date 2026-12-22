@@ -122,9 +122,28 @@ async fn read_ai_settings(app: &AppHandle) -> Result<AiSettings, String> {
 		.map_err(|e| format!("read ai settings task failed: {e}"))
 }
 
-/// RAII counter for in-flight generations: a model switch (and the
-/// quick-capture shortcut) waits for these to drain instead of yanking
-/// the page or the engine's memory out from under a live generation.
+/// RAII counter for a whole generation command, from before its first
+/// await until its answer: the quick-capture shortcut must not navigate
+/// away from one, even while it still waits for the model to load (when
+/// it holds no [`GenerationGuard`]).
+struct PendingGeneration<'a>(&'a AppState);
+
+impl Drop for PendingGeneration<'_> {
+	fn drop(&mut self) {
+		self.0.pending_generations.fetch_sub(1, Ordering::SeqCst);
+	}
+}
+
+/// Start a generation command: its cancel token (see
+/// [`take_cancel_token`]) and the guard to hold until it answers.
+fn begin_generation(state: &AppState) -> (Arc<AtomicBool>, PendingGeneration<'_>) {
+	state.pending_generations.fetch_add(1, Ordering::SeqCst);
+	(take_cancel_token(state), PendingGeneration(state))
+}
+
+/// RAII counter for in-flight generations: a model switch waits for
+/// these to drain instead of yanking the engine's memory out from under
+/// a live generation.
 struct GenerationGuard<'a>(&'a AppState);
 
 impl Drop for GenerationGuard<'_> {
@@ -725,7 +744,7 @@ pub async fn generate_streaming_response(
 	// this generation's cancel token, before the first await: a cancel
 	// during the settings read must reach this generation, not the
 	// previous one's token
-	let cancel = take_cancel_token(&state);
+	let (cancel, _pending) = begin_generation(state.inner());
 	// one blocking-pool snapshot (keychain + DB when the cache is cold)
 	// feeds the whole generation - the way transcribe_wav already reads
 	let settings = read_ai_settings(&app).await?;
@@ -796,7 +815,7 @@ pub async fn regenerate_result(
 	app.state::<AppState>().refuse_if_shutting_down()?;
 	// before the idea is loaded: a cancel during that work must reach
 	// this generation, not the previous one's token
-	let cancel = take_cancel_token(&app.state::<AppState>());
+	let (cancel, _pending) = begin_generation(app.state::<AppState>().inner());
 	let (request, previous_result, settings) = {
 		let app = app.clone();
 		let idea_id = idea_id.clone();
@@ -2496,8 +2515,9 @@ mod message_validation_tests {
 #[cfg(test)]
 mod engine_wait_tests {
 	use super::{
-		await_engine_slot, context_budget_tokens, enter_generation_on, local_ctx_budget,
-		read_slot_consistent, stt_load_failure, LOAD_WAIT_MAX, LOAD_WAIT_POLL, STT_NOT_DOWNLOADED,
+		await_engine_slot, begin_generation, cancel_active_generation, claim_local_llm,
+		context_budget_tokens, enter_generation_on, local_ctx_budget, read_slot_consistent,
+		stt_load_failure, GENERATION_CANCELLED, LOAD_WAIT_MAX, LOAD_WAIT_POLL, STT_NOT_DOWNLOADED,
 	};
 	use crate::models::EngineStatus;
 	use std::sync::atomic::{AtomicBool, Ordering};
@@ -2841,6 +2861,32 @@ mod engine_wait_tests {
 		assert!(enter_generation_on(&state, &engine, || None).is_none());
 		assert!(enter_generation_on(&state, &engine, || Some(Arc::new(FakeEngine))).is_none());
 		assert_eq!(state.active_generations.load(Ordering::SeqCst), 0);
+	}
+
+	/// A message waiting for the model to load holds nothing the load
+	/// would wait for, but quick capture must still see it.
+	#[tokio::test]
+	async fn a_generation_waiting_for_a_load_counts_as_pending() {
+		let (_dir, state) = test_state();
+		*state.llm_status.lock().unwrap() = EngineStatus::loading("gemma-4-E2B");
+		let pending = || state.pending_generations.load(Ordering::SeqCst);
+		{
+			let (cancel, _pending) = begin_generation(&state);
+			let on_status = |_: &str| {
+				assert_eq!(pending(), 1, "invisible to quick capture");
+				assert_eq!(state.active_generations.load(Ordering::SeqCst), 0);
+				// the user gives up; the wait ends at its next poll
+				cancel_active_generation(&state);
+			};
+			let wake = || Arc::new(AtomicBool::new(false));
+			let err = claim_local_llm(&state, &cancel, &on_status, &wake)
+				.await
+				.err()
+				.expect("cancelled");
+			assert_eq!(err, GENERATION_CANCELLED);
+			assert_eq!(pending(), 1, "still counted until the command answers");
+		}
+		assert_eq!(pending(), 0);
 	}
 
 	/// The idea-document cap follows the window the user configured (or

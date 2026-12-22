@@ -458,7 +458,7 @@ pub(crate) fn open_new_idea(app: &AppHandle) {
 	// the window up and let the page explain instead of navigating.
 	let generating = app
 		.state::<AppState>()
-		.active_generations
+		.pending_generations
 		.load(std::sync::atomic::Ordering::SeqCst)
 		> 0;
 	if let Some(reason) = quick_capture_blocker(crate::voice::is_capturing(), generating) {

@@ -149,10 +149,16 @@ pub struct AppState {
 	pub stt_loading: AtomicBool,
 	/// LLM generations started but not finished: a model switch waits
 	/// for this to drain (bounded, then it aborts the switch) instead of
-	/// vacating memory a live generation still maps, and the
-	/// quick-capture shortcut refuses to navigate a generation into
-	/// the void
+	/// vacating memory a live generation still maps. A generation that
+	/// only waits for a model to load is not counted here, see
+	/// `pending_generations`
 	pub active_generations: std::sync::atomic::AtomicUsize,
+	/// generation commands accepted but not answered, whatever they are
+	/// doing (preparing, waiting for a model to load, between two
+	/// passes): the quick-capture shortcut refuses to navigate one into
+	/// the void. Nothing may wait for this to drain - a load would wait
+	/// for the generation that waits for it
+	pub pending_generations: std::sync::atomic::AtomicUsize,
 	/// when the tray icon is hidden, closing the window quits the app
 	/// (otherwise it would keep running with no way to reach it)
 	pub quit_on_close: AtomicBool,
@@ -327,6 +333,7 @@ impl AppState {
 			llm_loading: AtomicBool::new(false),
 			llm_load_cancel: std::sync::Arc::new(AtomicBool::new(false)),
 			active_generations: std::sync::atomic::AtomicUsize::new(0),
+			pending_generations: std::sync::atomic::AtomicUsize::new(0),
 			stt_loading: AtomicBool::new(false),
 			quit_on_close: AtomicBool::new(false),
 			llm_last_used: std::sync::Mutex::new(std::time::Instant::now()),
