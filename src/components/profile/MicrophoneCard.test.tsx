@@ -64,4 +64,94 @@ describe("MicrophoneCard", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Test" }));
 		expect(await screen.findByText(/nothing was picked up/i)).toBeInTheDocument();
 	});
+
+	it("goes back to the device in use when saving the choice fails, and says why", async () => {
+		mockInvoke({
+			list_input_devices: () => devices,
+			get_input_device: () => ({ name: "Headset" }),
+			set_input_device: () => {
+				throw new Error("database is locked");
+			}
+		});
+		render(
+			<SnackbarProvider>
+				<MicrophoneCard />
+			</SnackbarProvider>
+		);
+		const select = await screen.findByLabelText("Recording device");
+		await waitFor(() => expect(select).toHaveValue("Headset"));
+		fireEvent.change(select, { target: { value: "MacBook Microphone" } });
+		expect(
+			await screen.findByText("Couldn't save the microphone choice: database is locked")
+		).toBeInTheDocument();
+		// recordings keep using the headset, and the select says so
+		await waitFor(() => expect(select).toHaveValue("Headset"));
+	});
+
+	it("drops the previous device's test verdict when the device changes", async () => {
+		mockInvoke({
+			list_input_devices: () => devices,
+			get_input_device: () => ({ name: "" }),
+			set_input_device: () => null,
+			test_input_device: () => ({ peak: 0.42 })
+		});
+		render(
+			<SnackbarProvider>
+				<MicrophoneCard />
+			</SnackbarProvider>
+		);
+		const select = await screen.findByLabelText("Recording device");
+		await screen.findByRole("option", { name: "Headset" });
+		fireEvent.click(screen.getByRole("button", { name: "Test" }));
+		expect(await screen.findByText("Healthy level")).toBeInTheDocument();
+		fireEvent.change(select, { target: { value: "Headset" } });
+		expect(screen.queryByText("Healthy level")).not.toBeInTheDocument();
+		await waitFor(() => expect(select).toHaveValue("Headset"));
+	});
+
+	it("shows a stored device that is not connected, and lets the default be picked", async () => {
+		mockInvoke({
+			list_input_devices: () => [devices[0]],
+			get_input_device: () => ({ name: "Headset" }),
+			set_input_device: () => null
+		});
+		render(
+			<SnackbarProvider>
+				<MicrophoneCard />
+			</SnackbarProvider>
+		);
+		const select = await screen.findByLabelText("Recording device");
+		// not "System default": the headset is still the stored preference
+		await waitFor(() => expect(select).toHaveValue("Headset"));
+		expect(screen.getByRole("option", { name: "Headset (not connected)" })).toHaveProperty(
+			"selected",
+			true
+		);
+		fireEvent.change(select, { target: { value: "" } });
+		await waitFor(() => expect(invoke).toHaveBeenCalledWith("set_input_device", { name: "" }));
+		await waitFor(() => expect(select).toHaveValue(""));
+		expect(screen.queryByRole("option", { name: /not connected/ })).not.toBeInTheDocument();
+	});
+
+	it("passes on the backend's reason when the test recording fails", async () => {
+		mockInvoke({
+			list_input_devices: () => devices,
+			get_input_device: () => ({ name: "" }),
+			test_input_device: () => {
+				throw new Error("a recording is in progress");
+			}
+		});
+		render(
+			<SnackbarProvider>
+				<MicrophoneCard />
+			</SnackbarProvider>
+		);
+		await screen.findByLabelText("Recording device");
+		fireEvent.click(screen.getByRole("button", { name: "Test" }));
+		expect(
+			await screen.findByText(
+				"Couldn't record from the microphone: a recording is in progress"
+			)
+		).toBeInTheDocument();
+	});
 });

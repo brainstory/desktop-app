@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invokeCommand } from "@src/tauri/invoke";
+import { normalizeApiError } from "@helpers/helpers";
 
 import Button from "@ds/Button";
 import { useSnackbar } from "@ds/Snackbar";
@@ -29,6 +30,13 @@ export function MicrophoneCard() {
 	const [selected, setSelected] = useState<string>("");
 	const [isTesting, setIsTesting] = useState(false);
 	const [testPeak, setTestPeak] = useState<number | null>(null);
+	// Overlapping picks: the select stays optimistic while a save is in
+	// flight, then settles on the newest choice the backend accepted (the
+	// same guard as AppPresenceCard), so a failed save never leaves the
+	// select naming a device that is not the one in use.
+	const seqRef = useRef(0);
+	const pendingRef = useRef(0);
+	const confirmedRef = useRef({ seq: 0, name: "" });
 
 	useEffect(() => {
 		let isCurrent = true;
@@ -36,7 +44,12 @@ export function MicrophoneCard() {
 			.then(([list, stored]) => {
 				if (!isCurrent) return;
 				setDevices(list);
-				setSelected(stored.name);
+				// a choice already made (and confirmed) while this read was
+				// in flight is newer than its answer
+				if (confirmedRef.current.seq === 0) {
+					confirmedRef.current = { seq: 0, name: stored.name };
+					if (pendingRef.current === 0) setSelected(stored.name);
+				}
 			})
 			.catch((err) => {
 				console.error("could not list microphones", err);
@@ -48,11 +61,26 @@ export function MicrophoneCard() {
 	}, []);
 
 	const save = (name: string): void => {
+		const seq = ++seqRef.current;
+		pendingRef.current += 1;
 		setSelected(name);
-		invokeCommand("setInputDevice", { name }).catch((err) => {
-			console.error("could not save the microphone choice", err);
-			openSnackbar(false, "Couldn't save the microphone choice");
-		});
+		// a level measured on the previous device says nothing about this one
+		setTestPeak(null);
+		invokeCommand("setInputDevice", { name })
+			.then(() => {
+				if (seq > confirmedRef.current.seq) confirmedRef.current = { seq, name };
+			})
+			.catch((err) => {
+				console.error("could not save the microphone choice", err);
+				openSnackbar(
+					false,
+					`Couldn't save the microphone choice: ${normalizeApiError(err)}`
+				);
+			})
+			.finally(() => {
+				pendingRef.current -= 1;
+				if (pendingRef.current === 0) setSelected(confirmedRef.current.name);
+			});
 	};
 
 	const runTest = (): void => {
@@ -62,10 +90,18 @@ export function MicrophoneCard() {
 			.then((result) => setTestPeak(result.peak))
 			.catch((err) => {
 				console.error("microphone test failed", err);
-				openSnackbar(false, "Couldn't record from the microphone");
+				// the backend names the reason (no microphone found, a
+				// recording is in progress): pass it on
+				openSnackbar(
+					false,
+					`Couldn't record from the microphone: ${normalizeApiError(err)}`
+				);
 			})
 			.finally(() => setIsTesting(false));
 	};
+
+	const storedMissing =
+		devices !== null && selected !== "" && !devices.some((d) => d.name === selected);
 
 	return (
 		<Card columns={3} title="Microphone">
@@ -80,6 +116,11 @@ export function MicrophoneCard() {
 					className="border border-stone-300 text-stone-900 text-sm rounded-lg focus:ring-accent-500 focus:border-accent-500 block w-full p-2 bg-white"
 				>
 					<option value="">System default</option>
+					{/* the stored device is unplugged: without its own option
+					    the select would show "System default" while the
+					    preference stays stored (and could not be changed to
+					    the default, which already looked selected) */}
+					{storedMissing && <option value={selected}>{selected} (not connected)</option>}
 					{(devices ?? []).map((device) => (
 						<option key={device.name} value={device.name}>
 							{device.name}
