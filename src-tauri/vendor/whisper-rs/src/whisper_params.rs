@@ -41,6 +41,14 @@ pub struct SegmentCallbackData {
 
 type SegmentCallbackFn = Box<dyn FnMut(SegmentCallbackData)>;
 
+/// Brainstory: the abort closure whisper.cpp polls through
+/// `abort_callback_user_data`. Owned by the [`FullParams`] it was set on
+/// (shared with its clones, whose copied `fp` carries the same pointer)
+/// and freed with the last of them; upstream leaked it with
+/// `Box::into_raw` on every call. The `UnsafeCell` is what makes calling
+/// the `FnMut` through that pointer sound.
+struct AbortClosure(std::cell::UnsafeCell<Box<dyn FnMut() -> bool>>);
+
 #[derive(Clone)]
 pub struct FullParams<'a, 'b> {
     pub(crate) fp: whisper_rs_sys::whisper_full_params,
@@ -48,7 +56,11 @@ pub struct FullParams<'a, 'b> {
     phantom_tokens: PhantomData<&'b [c_int]>,
     grammar: Option<Vec<whisper_rs_sys::whisper_grammar_element>>,
     progress_callback_safe: Option<Arc<Box<dyn FnMut(i32)>>>,
-    abort_callback_safe: Option<Arc<Box<dyn FnMut() -> bool>>>,
+    abort_callback_safe: Option<Arc<AbortClosure>>,
+    /// Brainstory: owns the string `fp.language` points at (upstream
+    /// leaked a `CString::into_raw` per call); shared with clones like
+    /// the abort closure above.
+    language_owned: Option<Arc<CString>>,
     segment_calllback_safe: Option<Arc<SegmentCallbackFn>>,
 }
 
@@ -90,6 +102,7 @@ impl<'a, 'b> FullParams<'a, 'b> {
             grammar: None,
             progress_callback_safe: None,
             abort_callback_safe: None,
+            language_owned: None,
             segment_calllback_safe: None,
         }
     }
@@ -287,10 +300,12 @@ impl<'a, 'b> FullParams<'a, 'b> {
     ///
     /// Defaults to "en".
     pub fn set_language(&mut self, language: Option<&'a str>) {
-        self.fp.language = match language {
-            Some(language) => CString::new(language)
-                .expect("Language contains null byte")
-                .into_raw() as *const _,
+        // Brainstory: keep the CString in the params instead of leaking it
+        // (see `language_owned`); a CString's buffer does not move with it.
+        self.language_owned = language
+            .map(|language| Arc::new(CString::new(language).expect("Language contains null byte")));
+        self.fp.language = match &self.language_owned {
+            Some(language) => language.as_ptr(),
             None => std::ptr::null(),
         };
     }
@@ -638,16 +653,18 @@ impl<'a, 'b> FullParams<'a, 'b> {
 
         match closure.into() {
             Some(closure) => {
-                // Stable address
-                let closure = Box::new(closure) as Box<dyn FnMut() -> bool>;
-                // Thin pointer
-                let closure = Box::new(closure);
-                // Raw pointer
-                let closure = Box::into_raw(closure);
+                // Brainstory: the params own the closure (see
+                // `AbortClosure`) instead of leaking it with Box::into_raw.
+                // The Arc gives the boxed closure a stable address; the
+                // pointer into its UnsafeCell is thin and has the type
+                // the trampoline reads.
+                let closure = Arc::new(AbortClosure(std::cell::UnsafeCell::new(
+                    Box::new(closure) as Box<dyn FnMut() -> bool>
+                )));
 
                 self.fp.abort_callback = Some(trampoline);
-                self.fp.abort_callback_user_data = closure as *mut c_void;
-                self.abort_callback_safe = None;
+                self.fp.abort_callback_user_data = closure.0.get() as *mut c_void;
+                self.abort_callback_safe = Some(closure);
             }
             None => {
                 self.fp.abort_callback = None;
@@ -959,5 +976,79 @@ mod test_whisper_params_initial_prompt {
             long_prompt.as_str(),
             "The initial prompt should match the long string provided."
         );
+    }
+}
+
+// Brainstory: the abort closure and the language string are owned by the
+// params (upstream leaked both on every call).
+#[cfg(test)]
+mod test_whisper_params_ownership {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn poll_abort(params: &FullParams) -> bool {
+        let callback = params.fp.abort_callback.expect("abort callback set");
+        unsafe { callback(params.fp.abort_callback_user_data) }
+    }
+
+    #[test]
+    fn abort_closure_is_called_with_its_captures_and_freed_with_the_params() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        params.set_abort_callback_safe({
+            let flag = Arc::clone(&flag);
+            move || flag.load(Ordering::Relaxed)
+        });
+        assert_eq!(Arc::strong_count(&flag), 2, "the closure holds its capture");
+        assert!(!poll_abort(&params));
+        flag.store(true, Ordering::Relaxed);
+        assert!(poll_abort(&params));
+
+        // a clone copies the raw pointer, so it shares the closure
+        let clone = params.clone();
+        drop(params);
+        assert!(poll_abort(&clone), "the clone's pointer must stay valid");
+        assert_eq!(Arc::strong_count(&flag), 2);
+        drop(clone);
+        assert_eq!(Arc::strong_count(&flag), 1, "the closure was leaked");
+    }
+
+    #[test]
+    fn replacing_or_clearing_the_abort_closure_frees_the_old_one() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        let capture = Arc::clone(&flag);
+        params.set_abort_callback_safe(move || capture.load(Ordering::Relaxed));
+        params.set_abort_callback_safe(|| true);
+        assert_eq!(Arc::strong_count(&flag), 1);
+        assert!(poll_abort(&params));
+        params.set_abort_callback_safe::<Option<fn() -> bool>, fn() -> bool>(None);
+        assert!(params.fp.abort_callback.is_none());
+        assert!(params.fp.abort_callback_user_data.is_null());
+    }
+
+    #[test]
+    fn language_string_is_owned_by_the_params() {
+        let language = |params: &FullParams| {
+            unsafe { std::ffi::CStr::from_ptr(params.fp.language) }
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        params.set_language(Some("de"));
+        assert_eq!(language(&params), "de");
+        params.set_language(Some("auto"));
+        assert_eq!(language(&params), "auto");
+        let clone = params.clone();
+        drop(params);
+        assert_eq!(
+            language(&clone),
+            "auto",
+            "the clone's pointer must stay valid"
+        );
+        let mut clone = clone;
+        clone.set_language(None);
+        assert!(clone.fp.language.is_null());
     }
 }
