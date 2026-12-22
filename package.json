@@ -15,7 +15,7 @@
 		"astro": "astro",
 		"tauri": "tauri",
 		"tauri:dev": "tauri dev",
-		"tauri:build": "tauri build --bundles app && bash scripts/make-dmg.sh",
+		"tauri:build": "tauri build --bundles app --no-sign && bash scripts/make-dmg.sh",
 		"vendor": "node scripts/vendor-assets.mjs",
 		"vendor:check": "node scripts/vendor-assets.mjs --check",
 		"test": "vitest run",

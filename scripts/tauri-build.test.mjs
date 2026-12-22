@@ -74,3 +74,19 @@ for (const failure of [
 		assert.equal(result.attempts, 1);
 	});
 }
+
+test("pnpm tauri:build needs no updater signing key and still reaches the DMG step", () => {
+	// createUpdaterArtifacts is on and a pubkey is configured, so without
+	// --no-sign the bundler fails after the whole release build demanding
+	// TAURI_SIGNING_PRIVATE_KEY, and the && chain never runs make-dmg.sh
+	const config = JSON.parse(readFileSync(resolve("src-tauri/tauri.conf.json"), "utf8"));
+	const command = JSON.parse(readFileSync(resolve("package.json"), "utf8")).scripts[
+		"tauri:build"
+	];
+	const [build, dmg] = command.split("&&").map((part) => part.trim());
+	assert.match(build, /^tauri build\b/);
+	if (config.bundle?.createUpdaterArtifacts && config.plugins?.updater?.pubkey) {
+		assert.match(build, /(^|\s)--no-sign(\s|$)/, "a local build must not need the release key");
+	}
+	assert.equal(dmg, "bash scripts/make-dmg.sh");
+});
