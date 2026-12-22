@@ -41,3 +41,31 @@ describe("useIdeaReactions", () => {
 		vi.restoreAllMocks();
 	});
 });
+
+describe("useIdeaReactions re-renders", () => {
+	it("keeps the same state when the backend confirms the optimistic value", async () => {
+		let answer: ((isOn: boolean) => void) | null = null;
+		mockInvoke({
+			get_reactions: () => ({ sections: [], comments: [] }),
+			toggle_section_reaction: () =>
+				new Promise<boolean>((resolve) => {
+					answer = resolve;
+				}),
+			toggle_comment_reaction: () => true
+		});
+		const { result } = renderHook(() => useIdeaReactions("i1", () => {}));
+		await waitFor(() => expect(result.current.sectionReactions).toEqual([]));
+
+		act(() => result.current.toggleSectionReaction(2, "👍"));
+		const optimistic = result.current.sectionReactions;
+		expect(optimistic).toHaveLength(1);
+		await act(async () => answer!(true));
+		// same array: nothing downstream (the parsed document) re-renders
+		expect(result.current.sectionReactions).toBe(optimistic);
+
+		act(() => result.current.toggleCommentReaction("f1", 0, "👍"));
+		const optimisticComments = result.current.commentReactions;
+		await act(async () => {});
+		expect(result.current.commentReactions).toBe(optimisticComments);
+	});
+});

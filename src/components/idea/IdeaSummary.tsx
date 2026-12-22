@@ -1,4 +1,4 @@
-import ReactMarkdown from "react-markdown";
+import SafeMarkdown from "./SafeMarkdown";
 import LoadingAnimation from "@components/global/LoadingAnimation";
 
 interface IdeaSummaryProps {
@@ -30,7 +30,7 @@ export default function IdeaSummary({ content, isLoading = false }: IdeaSummaryP
 				"prose-p:leading-normal lg:prose-p:leading-loose"
 			}
 		>
-			<ReactMarkdown>{content}</ReactMarkdown>
+			<SafeMarkdown>{content}</SafeMarkdown>
 		</div>
 	);
 }

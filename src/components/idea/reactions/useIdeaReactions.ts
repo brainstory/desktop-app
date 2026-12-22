@@ -12,13 +12,19 @@ const NO_REACTIONS: IdeaReactions = { sections: [], comments: [] };
 
 export const REACTION_ERROR = "Error: Could not save your reaction";
 
-/** `reactions` with the user's own section reaction set to `isOn`. */
+/** `reactions` with the user's own section reaction set to `isOn`. The
+ * same object comes back when nothing changes (the backend confirming
+ * the optimistic value), so the page does not re-render for it. */
 function withSectionReaction(
 	reactions: IdeaReactions,
 	sectionIndex: number,
 	emoji: string,
 	isOn: boolean
 ): IdeaReactions {
+	const wasOn = reactions.sections.some(
+		(r) => r.mine && r.sectionIndex === sectionIndex && r.emoji === emoji
+	);
+	if (wasOn === isOn) return reactions;
 	const sections = reactions.sections.filter(
 		(r) => !(r.mine && r.sectionIndex === sectionIndex && r.emoji === emoji)
 	);
@@ -36,6 +42,10 @@ function withCommentReaction(
 	emoji: string,
 	isOn: boolean
 ): IdeaReactions {
+	const wasOn = reactions.comments.some(
+		(r) => r.feedbackIdeaId === feedbackIdeaId && r.itemIndex === itemIndex && r.emoji === emoji
+	);
+	if (wasOn === isOn) return reactions;
 	const comments = reactions.comments.filter(
 		(r) =>
 			!(r.feedbackIdeaId === feedbackIdeaId && r.itemIndex === itemIndex && r.emoji === emoji)

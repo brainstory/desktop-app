@@ -1,6 +1,6 @@
 import type { ResultSection, FeedbackComment } from "@src/types";
 import { useRef, useEffect } from "react";
-import ReactMarkdown from "react-markdown";
+import SafeMarkdown from "@components/idea/SafeMarkdown";
 import SectionCommenters from "@components/idea/feedback-aggregation/SectionCommenters";
 import ReactionBar from "@components/idea/reactions/ReactionBar";
 import type { SectionReaction } from "@helpers/api/reactions";
@@ -65,8 +65,10 @@ export default function IdeaDocument({
 				const canReact = hasContent(section);
 				return (
 					<div key={outerIndex} id={`heading-${outerIndex}`}>
-						<ReactMarkdown>{section.heading}</ReactMarkdown>
-						<ReactMarkdown>{section.body}</ReactMarkdown>
+						{/* memoised on the text: focus highlights and reaction
+						    changes re-render this list without re-parsing */}
+						<SafeMarkdown>{section.heading}</SafeMarkdown>
+						<SafeMarkdown>{section.body}</SafeMarkdown>
 						{(canReact || comments.length > 0) && (
 							<div
 								id={`emojiList-${outerIndex}`}
