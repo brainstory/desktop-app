@@ -7,6 +7,9 @@ import { useApiAction } from "@src/hooks/useApiAction";
 
 interface QuickCaptureCardProps {
 	enabled: boolean;
+	/** The newest value the backend confirmed: the parent caches it, so a
+	 * remount (the settings tabs unmount their cards) starts from it. */
+	onSaved?: (enabled: boolean) => void;
 }
 
 /**
@@ -16,7 +19,7 @@ interface QuickCaptureCardProps {
  * apps; enabling can fail when another app already owns it, which is
  * surfaced instead of pretending the shortcut exists.
  */
-export function QuickCaptureCard({ enabled }: QuickCaptureCardProps) {
+export function QuickCaptureCard({ enabled, onSaved }: QuickCaptureCardProps) {
 	const { run } = useApiAction();
 	const labelId = useId();
 	const [isEnabled, setIsEnabled] = useState(enabled);
@@ -36,6 +39,7 @@ export function QuickCaptureCard({ enabled }: QuickCaptureCardProps) {
 				// only a resolved action confirms the switch(es)
 				if (outcome.ok && seq > confirmedRef.current.seq) {
 					confirmedRef.current = { seq, enabled: next };
+					onSaved?.(next);
 				}
 			})
 			.finally(() => {

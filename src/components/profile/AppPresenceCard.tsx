@@ -7,22 +7,41 @@ import { useApiAction } from "@src/hooks/useApiAction";
 
 interface AppPresenceCardProps {
 	presence: { dock: boolean; tray: boolean };
+	/** The newest value the backend confirmed: the parent caches it, so a
+	 * remount (the settings tabs unmount their cards) starts from it. */
+	onSaved?: (presence: { dock: boolean; tray: boolean }) => void;
+	/** Whether the Dock switch applies here. Only macOS can hide the app
+	 * from its Dock; elsewhere the backend ignores the value. Defaults to
+	 * the platform the webview reports. */
+	hasDock?: boolean;
 }
 
-export function AppPresenceCard({ presence }: AppPresenceCardProps) {
+/** macOS webviews (WKWebView) report "Macintosh" in their user agent. */
+export function isMacPlatform(): boolean {
+	return typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent);
+}
+
+export function AppPresenceCard({
+	presence,
+	onSaved,
+	hasDock = isMacPlatform()
+}: AppPresenceCardProps) {
 	const { run } = useApiAction();
 	const dockLabelId = useId();
 	const trayLabelId = useId();
 	// The switches are controlled from here; a failed save reverts the
 	// optimistic flip instead of leaving the UI disagreeing with reality.
-	const [dock, setDock] = useState(presence.dock);
+	// Without a Dock the stored flag has no effect, but the backend still
+	// refuses "hidden from both": always send it as shown there, so the
+	// tray switch is never blocked by a toggle that is not on screen.
+	const [dock, setDock] = useState(hasDock ? presence.dock : true);
 	const [tray, setTray] = useState(presence.tray);
 	// Quick toggles overlap: the UI stays optimistic while any save is in
 	// flight, then settles on the newest save the backend accepted. A late
 	// failure of an older save must not undo a newer one that landed.
 	const seqRef = useRef(0);
 	const pendingRef = useRef(0);
-	const confirmedRef = useRef({ seq: 0, dock: presence.dock, tray: presence.tray });
+	const confirmedRef = useRef({ seq: 0, dock, tray: presence.tray });
 
 	const save = (nextDock: boolean, nextTray: boolean) => {
 		const seq = ++seqRef.current;
@@ -34,6 +53,7 @@ export function AppPresenceCard({ presence }: AppPresenceCardProps) {
 				// only a resolved action confirms the switches
 				if (outcome.ok && seq > confirmedRef.current.seq) {
 					confirmedRef.current = { seq, dock: nextDock, tray: nextTray };
+					onSaved?.({ dock: nextDock, tray: nextTray });
 				}
 			})
 			.finally(() => {
@@ -52,21 +72,23 @@ export function AppPresenceCard({ presence }: AppPresenceCardProps) {
 			subtitle="Where Brainstory shows up on your desktop."
 		>
 			<div className="flex flex-col gap-4">
-				<div className="flex justify-between items-center gap-4">
-					<div>
-						<p className="text-sm font-medium text-stone-900" id={dockLabelId}>
-							Show in Dock
-						</p>
-						<p className="text-xs text-stone-500">
-							The Brainstory icon in the Dock / taskbar.
-						</p>
+				{hasDock && (
+					<div className="flex justify-between items-center gap-4">
+						<div>
+							<p className="text-sm font-medium text-stone-900" id={dockLabelId}>
+								Show in Dock
+							</p>
+							<p className="text-xs text-stone-500">
+								The Brainstory icon in the Dock.
+							</p>
+						</div>
+						<OnOffToggleButton
+							aria-labelledby={dockLabelId}
+							checked={dock}
+							onToggle={(enabled) => save(enabled, tray)}
+						/>
 					</div>
-					<OnOffToggleButton
-						aria-labelledby={dockLabelId}
-						checked={dock}
-						onToggle={(enabled) => save(enabled, tray)}
-					/>
-				</div>
+				)}
 				<div className="flex justify-between items-center gap-4">
 					<div>
 						<p className="text-sm font-medium text-stone-900" id={trayLabelId}>

@@ -102,6 +102,9 @@ function ProfileInner() {
 	// it only adopts fresh data when not dirty).
 	useEffect(() => {
 		let unlisten: (() => void) | undefined;
+		// the page can unmount before the registration resolves: release
+		// the listener right then instead of leaking it (as downloadStore)
+		let disposed = false;
 		void listenEvent("userSettingsChanged", ({ reminderEnabled }) => {
 			setNotifications((prev) =>
 				prev.map((entry, index) =>
@@ -109,9 +112,16 @@ function ProfileInner() {
 				)
 			);
 		}).then((fn) => {
-			unlisten = fn;
+			if (disposed) {
+				fn();
+			} else {
+				unlisten = fn;
+			}
 		});
-		return () => unlisten?.();
+		return () => {
+			disposed = true;
+			unlisten?.();
+		};
 	}, []);
 
 	const handleUserSettingsSave = (newName: string, newTimezone: string): Promise<boolean> =>
@@ -133,6 +143,10 @@ function ProfileInner() {
 	const handleNotificationsSave = (notificationFields: NotificationSetting[]): Promise<boolean> =>
 		saveUserSettingsApi({ notifications: notificationFields })
 			.then(() => {
+				// the cards unmount with their tab and re-seed from this
+				// cache on return: it has to follow every confirmed save,
+				// or a remounted card shows (and re-saves) pre-save values
+				setNotifications(notificationFields);
 				openSnackbar(true, SUCCESS_COPY.SAVE);
 				return true;
 			})
@@ -147,6 +161,13 @@ function ProfileInner() {
 		const sortedEnabledLogQids = [...enabledLogQids].sort((a, b) => a - b);
 		return saveUserSettingsApi({ enabledLogQids: sortedEnabledLogQids })
 			.then(() => {
+				// keep the cache current for the card's remount (see above)
+				setDailyLogSettings((prev) =>
+					prev.map((question) => ({
+						...question,
+						enabled: sortedEnabledLogQids.includes(question.id)
+					}))
+				);
 				openSnackbar(true, SUCCESS_COPY.SAVE);
 				return true;
 			})
@@ -176,8 +197,8 @@ function ProfileInner() {
 						saveSettings={handleNotificationsSave}
 					/>
 					<MicrophoneCard />
-					<AppPresenceCard presence={presence} />
-					<QuickCaptureCard enabled={quickCapture} />
+					<AppPresenceCard presence={presence} onSaved={setPresence} />
+					<QuickCaptureCard enabled={quickCapture} onSaved={setQuickCapture} />
 					<UpdatesCard enabled={updates.enabled} onToggle={updates.save} />
 					<AboutCard />
 				</div>

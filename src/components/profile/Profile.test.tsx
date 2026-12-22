@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
 import { mockedListen, mockInvoke } from "@src/test/mock-tauri";
@@ -14,13 +14,19 @@ vi.mock("./AiModelsCard", () => ({ default: () => null }));
 const dailyLog = vi.hoisted(() => ({
 	save: null as ((ids: number[]) => Promise<boolean>) | null
 }));
+const dailyLogData = vi.hoisted(() => ({
+	latest: null as { id: number; enabled: boolean }[] | null
+}));
 vi.mock("./DailyLogSettingsCard", () => ({
 	DailyLogSettingsCard: ({
+		logFieldsData,
 		saveSettings
 	}: {
+		logFieldsData: { id: number; enabled: boolean }[];
 		saveSettings: (ids: number[]) => Promise<boolean>;
 	}) => {
 		dailyLog.save = saveSettings;
+		dailyLogData.latest = logFieldsData;
 		return null;
 	}
 }));
@@ -66,7 +72,7 @@ describe("Profile", () => {
 		expect(calls).toBe(2);
 	});
 
-	it("shows 'Detect automatically' rather than Etc/GMT when no timezone is stored", async () => {
+	it("shows the computer's-zone option rather than Etc/GMT when no timezone is stored", async () => {
 		mockInvoke({
 			get_input_device: () => ({ name: "" }),
 			list_input_devices: () => [],
@@ -349,5 +355,199 @@ describe("Profile", () => {
 		});
 		expect(retry).toBe(true);
 		expect(await screen.findByText("Changes Saved!")).toBeInTheDocument();
+	});
+
+	it("shows saved notification values again after leaving the tab and returning", async () => {
+		const user = userEvent.setup();
+		window.history.replaceState(null, "", "/");
+		mockInvoke({
+			get_input_device: () => ({ name: "" }),
+			list_input_devices: () => [],
+			get_user_settings: () => ({
+				...userSettings,
+				notifications: [
+					{
+						title: "Daily intention reminder",
+						description: "A daily reminder.",
+						value: "09:00:00",
+						value_type: "time",
+						enabled: false
+					}
+				]
+			}),
+			save_user_settings: () => ({ id: "settings" })
+		});
+		render(<Profile />);
+		await user.click(await screen.findByRole("switch", { name: /daily intention reminder/i }));
+		await user.click(screen.getAllByRole("button", { name: "Save" })[1]!);
+		expect(await screen.findByText("Changes Saved!")).toBeInTheDocument();
+
+		// the tab's cards unmount and re-seed from Profile's cache
+		await user.click(screen.getByRole("tab", { name: "AI Models" }));
+		await user.click(screen.getByRole("tab", { name: "General" }));
+
+		const toggle = await screen.findByRole("switch", { name: /daily intention reminder/i });
+		expect(toggle).toHaveAttribute("aria-checked", "true");
+		// ...as the stored state: nothing to save, and a later save of the
+		// hour alone would not write the old "off" back
+		expect(screen.getAllByRole("button", { name: "Save" })[1]).toBeDisabled();
+		// no reload was needed for that
+		expect(
+			vi.mocked(invoke).mock.calls.filter(([c]) => c === "get_user_settings")
+		).toHaveLength(1);
+	});
+
+	it("keeps a saved hour when the tray toggles the reminder afterwards", async () => {
+		const user = userEvent.setup();
+		window.history.replaceState(null, "", "/");
+		mockInvoke({
+			get_input_device: () => ({ name: "" }),
+			list_input_devices: () => [],
+			get_user_settings: () => ({
+				...userSettings,
+				notifications: [
+					{
+						title: "Daily intention reminder",
+						description: "A daily reminder.",
+						value: "09:00:00",
+						value_type: "time",
+						enabled: true
+					}
+				]
+			}),
+			save_user_settings: () => ({ id: "settings" })
+		});
+		const handlers: Record<string, EventCallback<unknown>[]> = {};
+		mockedListen.mockImplementation(async (event, handler) => {
+			(handlers[event] ??= []).push(handler);
+			return () => {};
+		});
+		const trayToggle = (reminderEnabled: boolean) =>
+			act(() => {
+				for (const handler of handlers["user-settings-changed"] ?? []) {
+					handler({
+						event: "user-settings-changed",
+						id: 0,
+						payload: { reminderEnabled }
+					});
+				}
+			});
+		try {
+			render(<Profile />);
+			const hour = await screen.findByLabelText("Daily intention reminder hour");
+			const toggle = screen.getByRole("switch", { name: /daily intention reminder/i });
+			const save = screen.getAllByRole("button", { name: "Save" })[1]!;
+			fireEvent.change(hour, { target: { value: "17:00" } });
+			await user.click(save);
+			expect(await screen.findByText("Changes Saved!")).toBeInTheDocument();
+
+			// off and on again from the tray: the card follows both times,
+			// never looks edited, and keeps the hour that was saved
+			trayToggle(false);
+			expect(toggle).toHaveAttribute("aria-checked", "false");
+			expect(save).toBeDisabled();
+			trayToggle(true);
+			expect(toggle).toHaveAttribute("aria-checked", "true");
+			expect(save).toBeDisabled();
+			expect(hour).toHaveValue("17:00");
+		} finally {
+			mockedListen.mockReset();
+			mockedListen.mockImplementation(async () => () => {});
+		}
+	});
+
+	it("hands the daily log card its saved selection when the tab is reopened", async () => {
+		const user = userEvent.setup();
+		window.history.replaceState(null, "", "/");
+		mockInvoke({
+			get_input_device: () => ({ name: "" }),
+			list_input_devices: () => [],
+			get_user_settings: () => ({
+				...userSettings,
+				log: [
+					{ id: 1, label: "sleep", question_text: "Slept well?", enabled: true },
+					{ id: 2, label: "sport", question_text: "Exercised?", enabled: false }
+				]
+			}),
+			save_user_settings: () => ({ id: "settings" })
+		});
+		render(<Profile />);
+		await user.click(await screen.findByRole("tab", { name: "Daily Log Settings" }));
+		await waitFor(() => expect(dailyLogData.latest).toHaveLength(2));
+		await act(async () => {
+			await dailyLog.save!([2]);
+		});
+		await user.click(screen.getByRole("tab", { name: "General" }));
+		dailyLogData.latest = null;
+		await user.click(screen.getByRole("tab", { name: "Daily Log Settings" }));
+		await waitFor(() =>
+			expect(dailyLogData.latest?.map(({ id, enabled }) => ({ id, enabled }))).toEqual([
+				{ id: 1, enabled: false },
+				{ id: 2, enabled: true }
+			])
+		);
+	});
+
+	it("keeps presence and quick capture saves across a tab switch", async () => {
+		const user = userEvent.setup();
+		window.history.replaceState(null, "", "/");
+		mockInvoke({
+			get_input_device: () => ({ name: "" }),
+			list_input_devices: () => [],
+			get_user_settings: () => ({ ...userSettings, quick_capture: true }),
+			set_app_presence: () => null,
+			set_quick_capture_enabled: () => null
+		});
+		render(<Profile />);
+		await user.click(await screen.findByRole("switch", { name: "Show in menu bar" }));
+		await user.click(screen.getByRole("switch", { name: "Global shortcut" }));
+		await waitFor(() => expect(screen.getAllByText("Saved").length).toBeGreaterThan(0));
+		await waitFor(() =>
+			expect(vi.mocked(invoke)).toHaveBeenCalledWith(
+				"set_quick_capture_enabled",
+				expect.anything()
+			)
+		);
+
+		await user.click(screen.getByRole("tab", { name: "AI Models" }));
+		await user.click(screen.getByRole("tab", { name: "General" }));
+
+		expect(await screen.findByRole("switch", { name: "Show in menu bar" })).toHaveAttribute(
+			"aria-checked",
+			"false"
+		);
+		expect(screen.getByRole("switch", { name: "Global shortcut" })).toHaveAttribute(
+			"aria-checked",
+			"false"
+		);
+	});
+
+	it("releases the settings listener when the page left before it registered", async () => {
+		mockInvoke({
+			get_input_device: () => ({ name: "" }),
+			list_input_devices: () => [],
+			get_user_settings: () => userSettings
+		});
+		const unlisten = vi.fn();
+		let register!: () => void;
+		mockedListen.mockImplementation((event) =>
+			event === "user-settings-changed"
+				? new Promise((resolve) => {
+						register = () => resolve(unlisten);
+					})
+				: Promise.resolve(() => {})
+		);
+		try {
+			const view = render(<Profile />);
+			await screen.findByText("General Information");
+			view.unmount();
+			expect(unlisten).not.toHaveBeenCalled();
+			// the registration resolves only now, after cleanup ran
+			await act(async () => register());
+			expect(unlisten).toHaveBeenCalledTimes(1);
+		} finally {
+			mockedListen.mockReset();
+			mockedListen.mockImplementation(async () => () => {});
+		}
 	});
 });

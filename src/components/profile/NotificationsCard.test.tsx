@@ -145,4 +145,65 @@ describe("NotificationsCard", () => {
 		// a success message)
 		expect(await screen.findByText(/permission denied/)).toBeInTheDocument();
 	});
+
+	it("stores the picked hour as typed, without a trip through the local clock", () => {
+		// on the machine zone's spring-forward day the skipped hour does not
+		// exist: a local Date would hand back the next one
+		const skipped = vi.spyOn(Date.prototype, "getHours").mockReturnValue(3);
+		try {
+			render(
+				<SnackbarProvider>
+					<NotificationsCard
+						notificationsData={[reminder]}
+						saveSettings={async () => true}
+					/>
+				</SnackbarProvider>
+			);
+			const input = screen.getByLabelText("Daily intention reminder hour");
+			fireEvent.change(input, { target: { value: "02:00" } });
+			expect(input).toHaveValue("02:00");
+		} finally {
+			skipped.mockRestore();
+		}
+	});
+
+	it("follows repeated outside changes without ever looking edited", () => {
+		const card = (data: NotificationSetting[]) => (
+			<SnackbarProvider>
+				<NotificationsCard notificationsData={data} saveSettings={async () => true} />
+			</SnackbarProvider>
+		);
+		const view = render(card([reminder]));
+		const toggle = screen.getByRole("switch", { name: "Daily intention reminder" });
+		const save = screen.getByRole("button", { name: "Save" });
+
+		// the tray checkbox turned the reminder on behind the page...
+		view.rerender(card([{ ...reminder, enabled: true }]));
+		expect(toggle).toHaveAttribute("aria-checked", "true");
+		// ...which is the stored state, not an unsaved edit
+		expect(save).toBeDisabled();
+
+		// ...and off again: the card must still follow
+		view.rerender(card([{ ...reminder, enabled: false }]));
+		expect(toggle).toHaveAttribute("aria-checked", "false");
+		expect(save).toBeDisabled();
+	});
+
+	it("keeps an unsaved edit when the stored list changes underneath it", async () => {
+		const user = userEvent.setup();
+		const card = (data: NotificationSetting[]) => (
+			<SnackbarProvider>
+				<NotificationsCard notificationsData={data} saveSettings={async () => true} />
+			</SnackbarProvider>
+		);
+		const view = render(card([reminder]));
+		const input = screen.getByLabelText("Daily intention reminder hour");
+		await user.click(screen.getByRole("switch", { name: "Daily intention reminder" }));
+		fireEvent.change(input, { target: { value: "17:00" } });
+
+		view.rerender(card([{ ...reminder, enabled: true }]));
+		// the hour edit survives and is still unsaved against the new baseline
+		expect(input).toHaveValue("17:00");
+		expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+	});
 });

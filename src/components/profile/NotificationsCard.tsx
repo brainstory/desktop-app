@@ -41,9 +41,16 @@ export function NotificationsCard({
 	const [notificationFields, setNotificationFields] =
 		useState<NotificationSetting[]>(notificationsData);
 	const titleIdBase = useId();
-	// dirty is derived from the last confirmed-saved list: edits made
-	// while a save was pending stay dirty, a failed save stays retryable
-	const { isSaving, isDirty, save } = useDirtySave(notificationsData, notificationsEqual);
+	// the hook supplies the in-flight guard; the baseline lives here
+	// because it has to follow the parent as well as this card's saves
+	const { isSaving, save } = useDirtySave(notificationsData, notificationsEqual);
+	// The stored list as last known: dirty is derived from it, so edits
+	// made while a save was pending stay dirty and a failed save stays
+	// retryable. It moves with every confirmed save AND with fresh data
+	// from the parent (the tray's reminder checkbox writes the setting
+	// behind this page) - a baseline that stayed behind would make the
+	// adopted data look like an unsaved edit.
+	const [baseline, setBaseline] = useState(notificationsData);
 	// fresh data from the parent replaces local state only when nothing
 	// was edited (the documented "adjust state when props change"
 	// render-time pattern): a reload triggered by saving ANOTHER card
@@ -51,14 +58,19 @@ export function NotificationsCard({
 	const [prevData, setPrevData] = useState(notificationsData);
 	if (prevData !== notificationsData) {
 		setPrevData(notificationsData);
-		if (!isDirty(notificationFields)) {
+		setBaseline(notificationsData);
+		if (notificationsEqual(notificationFields, baseline)) {
 			setNotificationFields(notificationsData);
 		}
 	}
-	const hasChanged = isDirty(notificationFields);
+	const hasChanged = !notificationsEqual(notificationFields, baseline);
 
 	const handleSaveClick = () => {
-		void save(notificationFields, saveSettings);
+		void save(notificationFields, async (submitted) => {
+			const ok = await saveSettings(submitted);
+			if (ok) setBaseline(submitted);
+			return ok;
+		});
 	};
 
 	const handleTestClick = () => {
@@ -88,8 +100,8 @@ export function NotificationsCard({
 					)
 				);
 			};
-			const setHour = (inputDate: Date): void => {
-				const hourDigitPadded = String(inputDate.getHours()).padStart(2, "0");
+			const setHour = (hour: number): void => {
+				const hourDigitPadded = String(hour).padStart(2, "0");
 				setNotificationFields((prev) =>
 					prev.map((entry, idx) =>
 						idx === i ? { ...entry, value: `${hourDigitPadded}:00:00` } : entry
@@ -130,16 +142,14 @@ export function NotificationsCard({
 										// "" = cleared: keep the previous hour
 										const picked = e.target.value;
 										if (!picked) return;
-										setHour(
-											new Date(
-												new Date().setHours(
-													Number(picked.split(":")[0] || 0),
-													0,
-													0,
-													0
-												)
-											)
-										);
+										// the input already gives the hour as
+										// text: a round trip through a local
+										// Date would skip the hour that does
+										// not exist on a clock-change day
+										const hour = Number(picked.split(":")[0]);
+										if (Number.isInteger(hour) && hour >= 0 && hour <= 23) {
+											setHour(hour);
+										}
 									}}
 									className="border border-stone-300 text-stone-900 text-sm rounded-lg focus:ring-accent-500 focus:border-accent-500 p-1.5 bg-white"
 								/>
