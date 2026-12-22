@@ -72,28 +72,6 @@ fn stt_spec() -> super::super::catalog::ModelSpec {
 		.clone()
 }
 
-/// The production download guard: the delete runs UNDER the engine
-/// slot claim, whose flag a loading check would always read as
-/// busy - so the guard covers download bookkeeping only (load
-/// exclusivity is the claim's job).
-fn download_guard(
-	state: &AppState,
-	spec: &super::super::catalog::ModelSpec,
-) -> Option<&'static str> {
-	if state
-		.download_progress
-		.lock()
-		.unwrap()
-		.contains_key(spec.id)
-	{
-		return Some("model is currently downloading");
-	}
-	if state.download_cancels.lock().unwrap().contains_key(spec.id) {
-		return Some("model is still being set up - try again in a moment");
-	}
-	None
-}
-
 /// `delete_model_exclusive` for the stt kind against stand-ins.
 #[allow(clippy::too_many_arguments)]
 fn delete_stt(
@@ -105,7 +83,8 @@ fn delete_stt(
 	delete_files: &dyn Fn() -> Result<bool, String>,
 	slot_wait: Duration,
 ) -> Result<(), String> {
-	let blocked = || download_guard(state, spec);
+	// the production download guard itself, not a copy of it
+	let blocked = || state.delete_blocked_by_download(spec);
 	state.delete_model_exclusive(
 		events,
 		spec,
@@ -609,5 +588,64 @@ fn a_successful_repeat_delete_stays_clean() {
 	assert!(
 		!state.stt_loading.load(Ordering::SeqCst),
 		"the claim is released"
+	);
+}
+
+/// In Auto mode Apple Speech transcribes and the local model is only
+/// its resident fallback: the published status names Apple Speech.
+/// Deleting the fallback unloads it but must not report speech-to-text
+/// as missing - Apple Speech still works.
+#[test]
+fn deleting_the_fallback_keeps_the_status_of_the_engine_that_transcribes() {
+	let (state, _dir) = temp_state("del-fallback");
+	let spec = stt_spec();
+	let app_path = state.model_path(&spec);
+	std::fs::write(&app_path, b"stub").expect("model file");
+	let slot = FakeSlot::with(spec.id);
+	let status = Mutex::new(EngineStatus::ready(Some("apple-speech")));
+	let events = RecordingEvents::new();
+
+	delete_stt(
+		&state,
+		&spec,
+		&slot,
+		&status,
+		&events,
+		&remove_app_copy(&state, &spec),
+		Duration::from_secs(5),
+	)
+	.expect("the delete succeeds");
+
+	assert!(!app_path.exists());
+	assert!(slot.installed().is_none(), "the fallback was unloaded");
+	assert_eq!(
+		*status.lock().unwrap(),
+		EngineStatus::ready(Some("apple-speech"))
+	);
+	assert!(events.snapshot().is_empty(), "{:?}", events.snapshot());
+}
+
+#[test]
+fn the_download_guard_blocks_a_running_download_and_its_setup() {
+	let (state, _dir) = temp_state("del-guard");
+	let spec = stt_spec();
+	assert_eq!(state.delete_blocked_by_download(&spec), None);
+	state
+		.download_cancels
+		.lock()
+		.unwrap()
+		.insert(spec.id.to_string(), Arc::new(Default::default()));
+	assert_eq!(
+		state.delete_blocked_by_download(&spec),
+		Some("model is still being set up - try again in a moment")
+	);
+	state
+		.download_progress
+		.lock()
+		.unwrap()
+		.insert(spec.id.to_string(), 10.0);
+	assert_eq!(
+		state.delete_blocked_by_download(&spec),
+		Some("model is currently downloading")
 	);
 }

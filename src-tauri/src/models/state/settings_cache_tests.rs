@@ -548,3 +548,69 @@ fn retry_after_partial_commit_preserves_committed_fields_and_retries_the_secret(
 	assert_eq!(cold.ai_settings().ext_llm_model, "new-model");
 	assert_eq!(cold.ai_settings().hf_token, "fake-test-token");
 }
+
+#[test]
+fn a_secret_failure_after_the_row_committed_hands_back_the_live_routing() {
+	// One save switches the LLM to local AND sets a key; the settings
+	// row commits, then the key write is refused. The new routing IS
+	// live, so the failure must carry it (for the caller to start the
+	// model loader) and loads decided on the old routing must be stale.
+	let (state, dir) = temp_state("partial-routing");
+	let db_path = dir.path().join("partial-routing.db");
+	state
+		.mutate_ai_settings(|s| {
+			s.apply_updates(&serde_json::json!({
+				"llmMode": "external",
+				"extLlmBaseUrl": "http://localhost:1234/v1",
+			}))
+		})
+		.expect("start in external mode");
+	let gen_before = state.ai_settings_generation.load(Ordering::SeqCst);
+	fail_key_writes(
+		&db_path,
+		crate::keys::setting::dev_secret::EXT_LLM_API_KEY,
+		"injected secret write failure",
+	);
+
+	let failure = state
+		.mutate_ai_settings_reporting(|s| {
+			s.apply_updates(&serde_json::json!({
+				"llmMode": "local",
+				"extLlmApiKey": "fake-test-key",
+			}))
+		})
+		.expect_err("the key write fails");
+	assert!(
+		failure.message.contains("saved settings, but storing"),
+		"{}",
+		failure.message
+	);
+	let (committed, generation) = *failure
+		.committed
+		.expect("the row committed before the secret failed");
+	assert_eq!(committed.llm_mode, crate::models::LlmMode::Local);
+	assert_eq!(committed.ext_llm_api_key, "", "the key was not stored");
+	assert_eq!(generation, gen_before + 1, "a commit gets a generation");
+	assert_eq!(
+		state.ai_settings_generation.load(Ordering::SeqCst),
+		generation
+	);
+	assert!(
+		state.llm_settings_stale(gen_before),
+		"a load decided on the external routing is obsolete"
+	);
+	assert!(!state.stt_settings_stale(gen_before));
+	assert_eq!(state.ai_settings().llm_mode, crate::models::LlmMode::Local);
+
+	// a failure where nothing committed carries no snapshot
+	let nothing = state
+		.mutate_ai_settings_reporting(|s| {
+			s.apply_updates(&serde_json::json!({ "llmMode": "sometimes" }))
+		})
+		.expect_err("invalid patch");
+	assert!(nothing.committed.is_none());
+	assert_eq!(
+		state.ai_settings_generation.load(Ordering::SeqCst),
+		generation
+	);
+}

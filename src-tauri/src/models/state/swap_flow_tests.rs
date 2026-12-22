@@ -350,30 +350,70 @@ fn a_failed_first_load_without_rollback_publishes_error() {
 		Duration::ZERO,
 	);
 
+	// the reason the load failed is what the person is told, in the
+	// returned error and in the published status alike
 	let err = result.expect_err("the load failed");
-	assert_eq!(err, "model failed to load");
+	assert_eq!(err, "corrupt file");
 	assert!(slot.installed().is_none());
 	assert_eq!(
 		*status.lock().unwrap(),
-		EngineStatus::error(Some(spec.id), "model failed to load")
+		EngineStatus::error(Some(spec.id), "corrupt file")
 	);
 }
 
-/// The production LLM already-loaded predicate against the fake
-/// engine: same model id AND the resident engine was built at the
-/// window the CURRENT settings resolve to.
+/// The production LLM already-loaded rule
+/// ([`super::loading::llm_engine_unchanged`], the very function the
+/// load path calls) fed from the fake engine.
 fn llm_unchanged<'a>(
 	state: &'a AppState,
 	spec_id: &'static str,
 ) -> impl Fn(&FakeEngine) -> bool + 'a {
 	move |engine| {
-		engine.id.as_str() == spec_id
-			&& engine.built_ctx
-				== crate::llm::effective_ctx_for(
-					state.ai_settings().llm_ctx_tokens,
-					Some(FAKE_TRAINED_CTX),
-				)
+		super::loading::llm_engine_unchanged(
+			engine.id.as_str(),
+			engine.built_ctx,
+			Some(FAKE_TRAINED_CTX),
+			spec_id,
+			state.ai_settings().llm_ctx_tokens,
+		)
 	}
+}
+
+#[test]
+fn the_llm_already_loaded_rule_needs_the_same_model_and_window() {
+	use super::loading::llm_engine_unchanged;
+	let default_window = crate::llm::effective_ctx_for(0, Some(FAKE_TRAINED_CTX));
+	assert!(llm_engine_unchanged(
+		"gemma-4-E4B",
+		default_window,
+		Some(FAKE_TRAINED_CTX),
+		"gemma-4-E4B",
+		0
+	));
+	// another model
+	assert!(!llm_engine_unchanged(
+		"gemma-4-E2B-qat",
+		default_window,
+		Some(FAKE_TRAINED_CTX),
+		"gemma-4-E4B",
+		0
+	));
+	// the same model at another requested window must rebuild
+	assert!(!llm_engine_unchanged(
+		"gemma-4-E4B",
+		default_window,
+		Some(FAKE_TRAINED_CTX),
+		"gemma-4-E4B",
+		65536
+	));
+	// a request beyond the trained context resolves to the trained one
+	assert!(llm_engine_unchanged(
+		"gemma-4-E4B",
+		32768,
+		Some(32768),
+		"gemma-4-E4B",
+		65536
+	));
 }
 
 #[test]
@@ -578,4 +618,373 @@ fn an_llm_switch_drains_generations_before_vacating() {
 		"the new model is resident"
 	);
 	assert_eq!(*status.lock().unwrap(), EngineStatus::ready(Some(spec.id)));
+}
+
+#[test]
+fn an_empty_slot_loads_without_waiting_for_counted_generations() {
+	// the counter also holds generations on the external endpoint and
+	// ones waiting for this very load: with nothing resident there is
+	// nothing to protect, and waiting would stall the load they need
+	let (state, _dir) = temp_state("swap-empty-no-drain");
+	let spec = llm_spec("gemma-4-E4B");
+	std::fs::write(state.model_path(&spec), b"stub").expect("model file");
+	let slot = FakeSlot::empty();
+	let status = Mutex::new(EngineStatus::external());
+	let events = RecordingEvents::new();
+	state.active_generations.store(1, Ordering::SeqCst);
+
+	let started = std::time::Instant::now();
+	llm_swap(
+		&state,
+		&spec,
+		&slot,
+		&status,
+		&events,
+		super::loading::GENERATION_DRAIN_WAIT,
+	)
+	.expect("an empty slot has nothing to drain for");
+	assert!(
+		started.elapsed() < Duration::from_secs(5),
+		"the load must not wait out the drain bound"
+	);
+	assert_eq!(*status.lock().unwrap(), EngineStatus::ready(Some(spec.id)));
+}
+
+#[test]
+fn an_already_resident_engine_replaces_a_status_that_describes_something_else() {
+	// whisper is resident while the status still carries what another
+	// plan published (here: the Apple Speech notice). Asking for the
+	// resident model must answer "ready", not keep the old status.
+	let (state, _dir) = temp_state("swap-resident-status");
+	let spec = stt_spec("whisper-small-en");
+	let slot = FakeSlot::with(FakeEngine {
+		id: spec.id.to_string(),
+		built_ctx: 0,
+	});
+	for stale in [
+		EngineStatus::error(Some("apple-speech"), "Apple Speech requires macOS 26+"),
+		EngineStatus::ready(Some("apple-speech")),
+		EngineStatus::new(
+			EngineState::Ready,
+			Some(spec.id),
+			Some("could not load whisper-base - whisper-small-en is still active"),
+		),
+	] {
+		let status = Mutex::new(stale);
+		let events = RecordingEvents::new();
+		state
+			.swap_engine(
+				&events,
+				&spec,
+				&status,
+				crate::notify_stt,
+				&slot,
+				model_id_of,
+				|engine| model_id_of(engine) == spec.id,
+				|| Ok(()),
+				|_path| panic!("the resident engine is not reloaded"),
+				|_prev| panic!("no load happens: no rollback"),
+				true,
+				false,
+				|| true,
+				Duration::ZERO,
+			)
+			.expect("already resident");
+		assert_eq!(*status.lock().unwrap(), EngineStatus::ready(Some(spec.id)));
+		assert_eq!(
+			events.snapshot(),
+			vec![format!("stt:Ready:Some({:?})", spec.id)]
+		);
+	}
+}
+
+/// One LLM-shaped swap whose load fails with `load_error`, over the
+/// production rollback policy; the rollback reinstalls a fake engine
+/// at `previous_ctx` and records the restored model.
+fn failing_llm_swap(
+	state: &AppState,
+	spec: &super::super::catalog::ModelSpec,
+	slot: &FakeSlot,
+	status: &Mutex<EngineStatus>,
+	load_error: &str,
+	restored: &Mutex<Vec<(String, u32)>>,
+) -> Result<(), String> {
+	let previous_ctx = slot.installed().map(|engine| engine.built_ctx);
+	state.swap_engine(
+		&RecordingEvents::new(),
+		spec,
+		status,
+		crate::notify_llm,
+		slot,
+		model_id_of,
+		llm_unchanged(state, spec.id),
+		|| Ok(()),
+		|_path| Err(load_error.to_string()),
+		|prev| {
+			let ctx = previous_ctx.expect("a rollback implies a previous engine");
+			restored.lock().unwrap().push((prev.id.to_string(), ctx));
+			slot.install(Arc::new(FakeEngine {
+				id: prev.id.to_string(),
+				built_ctx: ctx,
+			}));
+			Ok(())
+		},
+		super::LLM_ROLLBACK_ON_SAME,
+		true,
+		|| true,
+		Duration::ZERO,
+	)
+}
+
+#[test]
+fn a_cancelled_context_change_keeps_the_working_model() {
+	let (state, _dir) = temp_state("swap-ctx-cancel");
+	let spec = llm_spec("gemma-4-E4B");
+	let default_window = crate::llm::effective_ctx_for(0, Some(FAKE_TRAINED_CTX));
+	let slot = FakeSlot::with(FakeEngine {
+		id: spec.id.to_string(),
+		built_ctx: default_window,
+	});
+	let status = Mutex::new(EngineStatus::ready(Some(spec.id)));
+	state
+		.mutate_ai_settings(|s| s.apply_updates(&serde_json::json!({ "llmCtxTokens": 65536 })))
+		.expect("ctx-only save commits");
+	let restored = Mutex::new(Vec::new());
+
+	// the person presses Cancel while the same model reloads
+	let err = failing_llm_swap(
+		&state,
+		&spec,
+		&slot,
+		&status,
+		super::loading::LOAD_CANCELLED,
+		&restored,
+	)
+	.expect_err("a cancelled load did not switch");
+	assert_eq!(err, super::loading::LOAD_CANCELLED);
+	// the engine that worked is back, at the window it had
+	assert_eq!(
+		*restored.lock().unwrap(),
+		vec![(spec.id.to_string(), default_window)]
+	);
+	assert_eq!(
+		slot.installed().expect("engine restored").built_ctx,
+		default_window
+	);
+	// a cancel is what the person asked for: ready, and no error text
+	assert_eq!(*status.lock().unwrap(), EngineStatus::ready(Some(spec.id)));
+}
+
+#[test]
+fn a_failed_context_change_restores_the_model_and_says_why() {
+	let (state, _dir) = temp_state("swap-ctx-fail");
+	let spec = llm_spec("gemma-4-E4B");
+	let default_window = crate::llm::effective_ctx_for(0, Some(FAKE_TRAINED_CTX));
+	let slot = FakeSlot::with(FakeEngine {
+		id: spec.id.to_string(),
+		built_ctx: default_window,
+	});
+	let status = Mutex::new(EngineStatus::ready(Some(spec.id)));
+	state
+		.mutate_ai_settings(|s| s.apply_updates(&serde_json::json!({ "llmCtxTokens": 131072 })))
+		.expect("ctx-only save commits");
+	let restored = Mutex::new(Vec::new());
+
+	let err = failing_llm_swap(&state, &spec, &slot, &status, "out of memory", &restored)
+		.expect_err("the bigger window did not load");
+	assert!(err.contains("keeps running as before"), "{err}");
+	assert!(
+		err.contains("out of memory"),
+		"the reason is carried: {err}"
+	);
+	assert_eq!(restored.lock().unwrap().len(), 1);
+	let after = status.lock().unwrap().clone();
+	assert_eq!(after.state, EngineState::Ready);
+	assert_eq!(after.model_id.as_deref(), Some(spec.id));
+	assert_eq!(after.error.as_deref(), Some(err.as_str()));
+}
+
+#[test]
+fn a_failed_switch_reports_the_load_error_with_the_rollback() {
+	let (state, _dir) = temp_state("swap-rollback-reason");
+	let spec = llm_spec("gemma-4-E4B");
+	let prev = llm_spec("gemma-4-E2B-qat");
+	let slot = FakeSlot::with(FakeEngine {
+		id: prev.id.to_string(),
+		built_ctx: 8192,
+	});
+	let status = Mutex::new(EngineStatus::ready(Some(prev.id)));
+	let restored = Mutex::new(Vec::new());
+
+	let err = failing_llm_swap(&state, &spec, &slot, &status, "bad magic", &restored)
+		.expect_err("the switch failed");
+	assert_eq!(
+		err,
+		"could not load gemma-4-E4B - gemma-4-E2B-qat is still active (bad magic)"
+	);
+	// the previous engine comes back at the window it was built at
+	assert_eq!(*restored.lock().unwrap(), vec![(prev.id.to_string(), 8192)]);
+	assert_eq!(status.lock().unwrap().error.as_deref(), Some(err.as_str()));
+}
+
+#[test]
+fn a_cancelled_first_load_is_reported_as_cancelled_not_as_a_broken_model() {
+	let (state, _dir) = temp_state("swap-cancel-first");
+	let spec = llm_spec("gemma-4-E4B");
+	// a file of the wrong size is on disk: a cancel must still not be
+	// blamed on the file
+	std::fs::write(state.model_path(&spec), b"stub").expect("model file");
+	let slot = FakeSlot::empty();
+	let status = Mutex::new(EngineStatus::missing());
+	let restored = Mutex::new(Vec::new());
+
+	let err = failing_llm_swap(
+		&state,
+		&spec,
+		&slot,
+		&status,
+		super::loading::LOAD_CANCELLED,
+		&restored,
+	)
+	.expect_err("cancelled");
+	assert_eq!(err, "model load cancelled");
+	assert!(restored.lock().unwrap().is_empty(), "nothing to restore");
+	assert_eq!(
+		*status.lock().unwrap(),
+		EngineStatus::error(Some(spec.id), "model load cancelled")
+	);
+}
+
+#[test]
+fn a_load_failure_on_a_wrong_sized_file_names_the_file_as_the_problem() {
+	let (state, _dir) = temp_state("swap-size-mismatch");
+	let spec = llm_spec("gemma-4-E4B");
+	// a truncated copy under the pinned name
+	std::fs::write(state.model_path(&spec), b"truncated").expect("model file");
+	let slot = FakeSlot::empty();
+	let status = Mutex::new(EngineStatus::missing());
+	let restored = Mutex::new(Vec::new());
+
+	let err = failing_llm_swap(
+		&state,
+		&spec,
+		&slot,
+		&status,
+		"invalid magic characters",
+		&restored,
+	)
+	.expect_err("the truncated file does not load");
+	assert!(
+		err.contains("does not match the pinned model; delete it or re-download"),
+		"{err}"
+	);
+	assert_eq!(
+		status.lock().unwrap().error.as_deref(),
+		Some(err.as_str()),
+		"the advice reaches the status, not only the log"
+	);
+}
+
+#[test]
+fn a_speech_model_activation_does_not_retire_an_llm_load_in_flight() {
+	// The LLM is loading (decided at the current generation) when a
+	// speech model is activated: that commit bumps the settings
+	// generation but changes nothing the LLM loads from, and nothing
+	// would load the LLM again - so the finished load must install.
+	let (state, _dir) = temp_state("swap-cross-kind");
+	let spec = llm_spec("gemma-4-E4B");
+	std::fs::write(state.model_path(&spec), b"stub").expect("model file");
+	let slot = FakeSlot::empty();
+	let status = Mutex::new(EngineStatus::missing());
+	let events = RecordingEvents::new();
+	let generation = state.ai_settings_generation.load(Ordering::SeqCst);
+
+	state
+		.swap_engine(
+			&events,
+			&spec,
+			&status,
+			crate::notify_llm,
+			&slot,
+			model_id_of,
+			|engine| model_id_of(engine) == spec.id,
+			|| Ok(()),
+			|_path| {
+				// mid-load: the speech activation commits
+				let (_, newer) = state
+					.mutate_ai_settings(|s| {
+						s.stt_model = "whisper-small-en".into();
+						Ok(())
+					})
+					.expect("speech activation commits");
+				assert!(newer > generation, "the global generation moved");
+				Ok(FakeEngine {
+					id: spec.id.to_string(),
+					built_ctx: 0,
+				})
+			},
+			|_prev| panic!("a successful load never rolls back"),
+			true,
+			true,
+			|| !state.llm_settings_stale(generation),
+			Duration::ZERO,
+		)
+		.expect("the LLM load is still current");
+	assert!(slot.installed().is_some(), "the LLM was installed");
+	assert_eq!(*status.lock().unwrap(), EngineStatus::ready(Some(spec.id)));
+	// ...while the same commit does retire speech loads decided before it
+	assert!(state.stt_settings_stale(generation));
+
+	// a commit that changes the LLM's own routing retires an LLM load
+	let before = state.ai_settings_generation.load(Ordering::SeqCst);
+	state
+		.mutate_ai_settings(|s| s.apply_updates(&serde_json::json!({ "llmCtxTokens": 32768 })))
+		.expect("ctx save commits");
+	assert!(state.llm_settings_stale(before));
+	assert!(!state.stt_settings_stale(before));
+}
+
+#[test]
+fn load_progress_is_recorded_in_the_status_with_its_model_id() {
+	use std::sync::atomic::AtomicBool;
+	let status = Arc::new(Mutex::new(EngineStatus::loading("gemma-4-E4B")));
+	let cancel = Arc::new(AtomicBool::new(false));
+	let emitted: Arc<Mutex<Vec<EngineStatus>>> = Arc::new(Mutex::new(Vec::new()));
+	let sink = emitted.clone();
+	let emit: Arc<dyn Fn(&EngineStatus) + Send + Sync> =
+		Arc::new(move |s: &EngineStatus| sink.lock().unwrap().push(s.clone()));
+	let mut on_progress = super::loading::llm_progress_callback(
+		status.clone(),
+		cancel.clone(),
+		Some(emit),
+		"gemma-4-E4B",
+	);
+
+	assert!(on_progress(0.25));
+	// sub-percent steps are not re-emitted
+	assert!(on_progress(0.2501));
+	assert!(on_progress(0.5));
+	let seen = emitted.lock().unwrap().clone();
+	assert_eq!(seen.len(), 2);
+	for event in &seen {
+		assert_eq!(event.state, EngineState::Loading);
+		assert_eq!(
+			event.model_id.as_deref(),
+			Some("gemma-4-E4B"),
+			"a progress event keeps the loading model's id"
+		);
+	}
+	assert_eq!(seen[1].progress, Some(0.5));
+	// a page seeding itself from the stored status mid-load sees it too
+	assert_eq!(status.lock().unwrap().progress, Some(0.5));
+
+	// once the status has moved on, late progress neither edits nor emits
+	*status.lock().unwrap() = EngineStatus::ready(Some("gemma-4-E4B"));
+	assert!(on_progress(0.9));
+	assert_eq!(emitted.lock().unwrap().len(), 2);
+	assert_eq!(status.lock().unwrap().progress, None);
+
+	// a cancel aborts the load
+	cancel.store(true, Ordering::SeqCst);
+	assert!(!on_progress(0.95));
 }

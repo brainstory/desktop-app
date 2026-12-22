@@ -13,12 +13,16 @@ use crate::models::{find_model, AiSettings, AppState, EngineSlotClaim, ModelKind
 pub(crate) trait StatusEvents {
 	fn llm_status(&self, status: &super::EngineStatus);
 	fn stt_status(&self, status: &super::EngineStatus);
-	/// An owned emitter for live model-load progress (0..=1); None when
-	/// the sink has no event channel (tests).
-	fn llm_progress_emitter(&self) -> Option<std::sync::Arc<dyn Fn(f32) + Send + Sync>> {
+	/// An owned (`'static`) llm-status emitter for the model-load
+	/// progress callback, which outlives this borrow; None when the sink
+	/// has no event channel (tests).
+	fn llm_status_emitter(&self) -> Option<LlmStatusEmitter> {
 		None
 	}
 }
+
+/// An owned llm-status emitter (see [`StatusEvents::llm_status_emitter`]).
+pub(crate) type LlmStatusEmitter = std::sync::Arc<dyn Fn(&super::EngineStatus) + Send + Sync>;
 
 /// Production event sink: the app's Tauri channels.
 pub(crate) struct AppStatusEvents<'a>(pub &'a AppHandle);
@@ -29,17 +33,10 @@ impl StatusEvents for AppStatusEvents<'_> {
 			log::warn!("failed to emit llm-status: {e}");
 		}
 	}
-	fn llm_progress_emitter(&self) -> Option<std::sync::Arc<dyn Fn(f32) + Send + Sync>> {
+	fn llm_status_emitter(&self) -> Option<LlmStatusEmitter> {
 		let app = self.0.clone();
-		Some(std::sync::Arc::new(move |progress: f32| {
-			// the loading status re-emitted with its progress field
-			let status = super::EngineStatus {
-				state: models::EngineState::Loading,
-				model_id: None,
-				error: None,
-				progress: Some(progress),
-			};
-			if let Err(e) = app.emit("llm-status", &status) {
+		Some(std::sync::Arc::new(move |status: &super::EngineStatus| {
+			if let Err(e) = app.emit("llm-status", status) {
 				log::warn!("failed to emit llm-status progress: {e}");
 			}
 		}))
@@ -80,10 +77,63 @@ pub(crate) fn spawn_migration_and_model_loader(
 ) {
 	std::thread::spawn(move || {
 		if let Some(state) = app.try_state::<AppState>() {
+			// Both statuses start as `missing`, and the migration (hash
+			// checks of multi-GB files) and the speech-model load can
+			// run for a long time before the LLM load publishes
+			// anything: say what is about to load first, so the UI and
+			// waiting generations see "loading", not "not downloaded".
+			publish_startup_plan(
+				&state,
+				&AppStatusEvents(&app),
+				&settings,
+				generation,
+				crate::apple::speech_available(),
+			);
 			super::migrate_legacy_models(&state.models_dir(), &super::primary_hub_cache());
 		}
 		run_model_loader(app, settings, generation);
 	});
+}
+
+/// Publish what the startup plan is about to do with each slot, before
+/// any slow work: `loading` for an engine that will be loaded, and the
+/// statuses the plan decides without a load (the external endpoints,
+/// Apple Speech). A slot something else already claimed is left alone.
+fn publish_startup_plan(
+	state: &AppState,
+	events: &dyn StatusEvents,
+	settings: &AiSettings,
+	generation: u64,
+	apple_available: bool,
+) {
+	let plan = plan_model_load(settings, apple_available, |spec| {
+		state.is_model_downloaded(spec)
+	});
+	let llm = match plan.llm {
+		LlmPlan::Load(id) => Some(super::EngineStatus::loading(id)),
+		LlmPlan::External => Some(super::EngineStatus::external()),
+		LlmPlan::Missing => None,
+	};
+	if let (Some(status), Some(_claim)) = (llm, EngineSlotClaim::try_acquire(&state.llm_loading)) {
+		if !state.llm_settings_stale(generation) {
+			*state.llm_status.lock().unwrap_or_else(|e| e.into_inner()) = status;
+			state.emit_llm_status_events(events);
+		}
+	}
+	let stt = match (plan.whisper, plan.stt_status) {
+		// decided without the local engine
+		(_, Some(decided @ (SttStatusPlan::External | SttStatusPlan::AppleReady))) => {
+			Some(stt_status_for(decided))
+		}
+		(WhisperPlan::Load(id), _) => Some(super::EngineStatus::loading(id)),
+		_ => None,
+	};
+	if let (Some(status), Some(_claim)) = (stt, EngineSlotClaim::try_acquire(&state.stt_loading)) {
+		if !state.stt_settings_stale(generation) {
+			*state.stt_status.lock().unwrap_or_else(|e| e.into_inner()) = status;
+			state.emit_stt_status_events(events);
+		}
+	}
 }
 
 /// What the model loader does with the whisper slot.
@@ -195,21 +245,32 @@ fn run_model_loader(app: AppHandle, settings: AiSettings, generation: u64) {
 /// reconciling that slot in this run.
 const SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// True when `generation` is obsolete: a newer committed settings save
-/// exists, so work captured at `generation` must not mutate the runtime
-/// or publish status - the newer run owns the outcome. Equal
-/// generations mean the same settings: same plan, harmless.
-fn settings_stale(state: &AppState, generation: u64) -> bool {
-	state
-		.ai_settings_generation
-		.load(std::sync::atomic::Ordering::SeqCst)
-		> generation
-}
+/// How often the loader retries an LLM switch that was refused because
+/// a generation was still running. Each refusal has already waited out
+/// the drain bound (a minute), so this is about half an hour: the save
+/// that asked for the switch has long reported success, and nothing
+/// else would apply it once the generation ends.
+const LLM_BUSY_RETRIES: u32 = 30;
+
+/// Shown on the ready status while a committed model change waits for a
+/// running reply.
+const LLM_CHANGE_PENDING: &str = "the model change will apply when the current reply finishes";
+/// Shown when that wait ran out.
+const LLM_CHANGE_NOT_APPLIED: &str =
+	"the model change was not applied because a reply was still running - save the setting again";
+
+/// The notice on the speech status when Apple Speech was chosen on a
+/// system without it and the local model stands in.
+const APPLE_UNSUPPORTED_NOTICE: &str =
+	"Apple Speech requires macOS 26+ - using the local speech model instead";
 
 /// Bring the runtime in line with `settings` captured at `generation`:
-/// the one publication path for both engine slots. Stale runs install
-/// nothing and publish nothing; a slot that stays busy past `slot_wait`
-/// aborts this run's arm for it rather than mutating unclaimed.
+/// the one publication path for both engine slots. A slot whose routing
+/// changed in a newer commit is stale: its arm installs nothing and
+/// publishes nothing (the other slot's arm still runs - a speech-model
+/// change does not retire the LLM's share of this run); a slot that
+/// stays busy past `slot_wait` aborts this run's arm for it rather than
+/// mutating unclaimed.
 ///
 /// `stt_load`/`llm_load` perform the claimed engine loads (the test
 /// seam; production uses [`AppState::load_stt_events`]/
@@ -227,35 +288,80 @@ fn reconcile_model_state(
 	stt_load: &dyn Fn(&models::ModelSpec) -> Result<(), String>,
 	llm_load: &dyn Fn(&models::ModelSpec) -> Result<(), String>,
 ) {
-	// Stale before any work: a newer committed save exists and its own
-	// loader owns the outcome.
-	if settings_stale(state, generation) {
+	// Stale for both slots before any work: newer committed saves exist
+	// and their own loaders own the outcome.
+	if state.stt_settings_stale(generation) && state.llm_settings_stale(generation) {
 		return;
 	}
 	let plan = plan_model_load(settings, apple_available, |spec| {
 		state.is_model_downloaded(spec)
 	});
-	// The catalog scan above is file-system work; still current?
-	if settings_stale(state, generation) {
-		return;
-	}
-
+	// The catalog scan above is file-system work; each arm re-checks its
+	// own slot's staleness before and under its claim.
 	reconcile_whisper_slot(state, events, &plan, generation, slot_wait, stt_load);
 	reconcile_llm_slot(state, events, &plan, generation, slot_wait, llm_load);
 }
 
+/// Reconcile one slot to the settings as they are right now. For a load
+/// that was retired by newer settings after it vacated its slot (see
+/// `LoadOutcome::abandoned`): whatever superseded it may not have
+/// started a loader of its own.
+pub(crate) fn reconcile_slot_to_current(
+	state: &AppState,
+	events: &dyn StatusEvents,
+	kind: ModelKind,
+) {
+	// generation first: settings read after it can only be newer, which
+	// the staleness checks then catch
+	let generation = state
+		.ai_settings_generation
+		.load(std::sync::atomic::Ordering::SeqCst);
+	let settings = state.ai_settings();
+	let plan = plan_model_load(&settings, crate::apple::speech_available(), |spec| {
+		state.is_model_downloaded(spec)
+	});
+	const BUSY: &str = "a model is already loading - try again in a moment";
+	match kind {
+		ModelKind::Llm => {
+			let load =
+				|spec: &models::ModelSpec| match state.load_llm_once(events, spec, generation) {
+					Some(outcome) => outcome.result,
+					None => Err(BUSY.into()),
+				};
+			reconcile_llm_slot(state, events, &plan, generation, SLOT_WAIT, &load);
+		}
+		ModelKind::Stt => {
+			let load =
+				|spec: &models::ModelSpec| match state.load_stt_once(events, spec, generation) {
+					Some(outcome) => outcome.result,
+					None => Err(BUSY.into()),
+				};
+			reconcile_whisper_slot(state, events, &plan, generation, SLOT_WAIT, &load);
+		}
+	}
+}
+
 /// The published status for a plan decided by something other than
 /// whisper's own load (the external endpoint or the Apple Speech
-/// setting).
+/// setting). `AppleUnsupported` here is the case with NO local model to
+/// stand in: speech-to-text really does not work, so it is an error.
+/// With a model loaded, [`reconcile_whisper_slot`] reports that model
+/// as ready and carries the notice as its text.
 fn stt_status_for(plan: SttStatusPlan) -> super::EngineStatus {
 	match plan {
 		SttStatusPlan::External => super::EngineStatus::external(),
 		SttStatusPlan::AppleReady => super::EngineStatus::ready(Some("apple-speech")),
 		SttStatusPlan::AppleUnsupported => super::EngineStatus::error(
 			Some("apple-speech"),
-			"Apple Speech requires macOS 26+ - using whisper instead",
+			"Apple Speech requires macOS 26+ and no local speech model is downloaded",
 		),
 	}
+}
+
+/// Set a slot's status and emit it.
+fn publish_stt(state: &AppState, events: &dyn StatusEvents, status: super::EngineStatus) {
+	*state.stt_status.lock().unwrap_or_else(|e| e.into_inner()) = status;
+	state.emit_stt_status_events(events);
 }
 
 /// The whisper slot's share of one reconciliation run.
@@ -267,6 +373,9 @@ fn reconcile_whisper_slot(
 	slot_wait: std::time::Duration,
 	stt_load: &dyn Fn(&models::ModelSpec) -> Result<(), String>,
 ) {
+	if state.stt_settings_stale(generation) {
+		return;
+	}
 	match plan.whisper {
 		WhisperPlan::Load(id) => {
 			// Wait out any in-flight load of this slot, then hand the
@@ -275,7 +384,7 @@ fn reconcile_whisper_slot(
 			// through the release-and-reacquire handoff below.
 			match EngineSlotClaim::acquire(&state.stt_loading, slot_wait) {
 				Some(claim) => {
-					if !settings_stale(state, generation) {
+					if !state.stt_settings_stale(generation) {
 						claim.release();
 						let mut loaded = false;
 						if let Some(spec) = find_model(id, ModelKind::Stt) {
@@ -284,29 +393,47 @@ fn reconcile_whisper_slot(
 								Err(e) => log::error!("startup STT load failed: {e}"),
 							}
 						}
-						// The load path leaves the slot reporting
-						// whisper itself ("ready: whisper-..."). When
-						// another engine actually transcribes (Apple
-						// Speech standing in front of, or instead of,
-						// whisper), that status is wrong: re-publish the
-						// plan's status under a fresh claim, so a
-						// settings save that landed mid-load still wins.
-						if loaded {
-							if let Some(status) = plan.stt_status {
-								match EngineSlotClaim::acquire(&state.stt_loading, slot_wait) {
-									Some(_claim) => {
-										if !settings_stale(state, generation) {
-											*state
-												.stt_status
-												.lock()
-												.unwrap_or_else(|e| e.into_inner()) = stt_status_for(status);
-											state.emit_stt_status_events(events);
-										}
+						// The load path leaves the slot reporting the
+						// local model itself: ready, or its load error.
+						// When something else decides what the person
+						// can rely on, re-publish that under a fresh
+						// claim, so a settings save that landed mid-load
+						// still wins:
+						// - Apple Speech transcribes (auto mode) and the
+						//   local model is only its fallback: ready,
+						//   whether or not the fallback loaded;
+						// - Apple was chosen where it does not exist and
+						//   the local model stands in: that model is
+						//   ready, with the notice saying why (an error
+						//   state would block the microphone although
+						//   transcription works). If it failed to load,
+						//   its own error stays.
+						let republish = match plan.stt_status {
+							Some(SttStatusPlan::AppleReady) => {
+								Some(stt_status_for(SttStatusPlan::AppleReady))
+							}
+							Some(SttStatusPlan::AppleUnsupported) if loaded => {
+								Some(super::EngineStatus::new(
+									models::EngineState::Ready,
+									Some(id),
+									Some(APPLE_UNSUPPORTED_NOTICE),
+								))
+							}
+							Some(SttStatusPlan::External) if loaded => {
+								Some(stt_status_for(SttStatusPlan::External))
+							}
+							_ => None,
+						};
+						if let Some(status) = republish {
+							match EngineSlotClaim::acquire(&state.stt_loading, slot_wait) {
+								Some(_claim) => {
+									if !state.stt_settings_stale(generation) {
+										publish_stt(state, events, status);
 									}
-									None => log::warn!(
-										"stt slot still busy after {slot_wait:?}; keeping the whisper load's status"
-									),
 								}
+								None => log::warn!(
+									"stt slot still busy after {slot_wait:?}; keeping the whisper load's status"
+								),
 							}
 						}
 					}
@@ -327,17 +454,20 @@ fn reconcile_whisper_slot(
 				Some(_claim) => {
 					// Re-check under the claim: a newer run may have
 					// committed while this one waited for the slot.
-					if !settings_stale(state, generation) {
-						state.runtime.lock().unwrap_or_else(|e| e.into_inner()).stt = None;
+					if !state.stt_settings_stale(generation) {
+						// taken under the runtime lock, freed after it
+						let unloaded = state
+							.runtime
+							.lock()
+							.unwrap_or_else(|e| e.into_inner())
+							.stt
+							.take();
+						drop(unloaded);
 						if plan.whisper == WhisperPlan::Missing {
-							*state.stt_status.lock().unwrap_or_else(|e| e.into_inner()) =
-								super::EngineStatus::missing();
-							state.emit_stt_status_events(events);
+							publish_stt(state, events, super::EngineStatus::missing());
 						}
 						if let Some(status) = plan.stt_status {
-							*state.stt_status.lock().unwrap_or_else(|e| e.into_inner()) =
-								stt_status_for(status);
-							state.emit_stt_status_events(events);
+							publish_stt(state, events, stt_status_for(status));
 						}
 					}
 				}
@@ -351,6 +481,27 @@ fn reconcile_whisper_slot(
 	}
 }
 
+/// Put `notice` on the LLM's ready status (the resident engine keeps
+/// working; the text says a committed change is still pending). Only
+/// when the slot is free and still current - never over a load's own
+/// status.
+fn publish_llm_notice(state: &AppState, events: &dyn StatusEvents, generation: u64, notice: &str) {
+	let Some(_claim) = EngineSlotClaim::try_acquire(&state.llm_loading) else {
+		return;
+	};
+	if state.llm_settings_stale(generation) {
+		return;
+	}
+	{
+		let mut status = state.llm_status.lock().unwrap_or_else(|e| e.into_inner());
+		if status.state != models::EngineState::Ready {
+			return;
+		}
+		status.error = Some(notice.to_string());
+	}
+	state.emit_llm_status_events(events);
+}
+
 /// The LLM slot's share of one reconciliation run.
 fn reconcile_llm_slot(
 	state: &AppState,
@@ -360,34 +511,72 @@ fn reconcile_llm_slot(
 	slot_wait: std::time::Duration,
 	llm_load: &dyn Fn(&models::ModelSpec) -> Result<(), String>,
 ) {
+	if state.llm_settings_stale(generation) {
+		return;
+	}
 	match plan.llm {
 		LlmPlan::Load(id) => {
-			// Same handoff as the whisper slot above: wait out any
-			// in-flight load, then the load path re-claims and
-			// re-verifies under its own claim.
-			match EngineSlotClaim::acquire(&state.llm_loading, slot_wait) {
-				Some(claim) => {
-					if !settings_stale(state, generation) {
-						claim.release();
-						if let Some(spec) = find_model(id, ModelKind::Llm) {
-							if let Err(e) = llm_load(spec) {
-								log::error!("startup LLM load failed: {e}");
-							}
-						}
-					}
-				}
-				None => {
+			let Some(spec) = find_model(id, ModelKind::Llm) else {
+				return;
+			};
+			let mut busy_refusals = 0;
+			loop {
+				// Same handoff as the whisper slot above: wait out any
+				// in-flight load, then the load path re-claims and
+				// re-verifies under its own claim.
+				let Some(claim) = EngineSlotClaim::acquire(&state.llm_loading, slot_wait) else {
 					log::warn!(
 						"llm slot still busy after {slot_wait:?}; aborting this run's llm reconciliation"
 					);
+					return;
+				};
+				if state.llm_settings_stale(generation) {
+					return;
+				}
+				claim.release();
+				match llm_load(spec) {
+					Ok(()) => return,
+					// A generation was still using the resident engine
+					// when the drain wait ran out. The settings this run
+					// applies are committed and the save reported
+					// success, so giving up here would silently keep the
+					// old engine: try again (each attempt waits out the
+					// drain bound itself) while this run is current.
+					Err(e) if e == models::GENERATION_BUSY => {
+						busy_refusals += 1;
+						if busy_refusals > LLM_BUSY_RETRIES {
+							log::error!(
+								"LLM load of {id} gave up: a generation was still running after {busy_refusals} attempts"
+							);
+							publish_llm_notice(state, events, generation, LLM_CHANGE_NOT_APPLIED);
+							return;
+						}
+						if busy_refusals == 1 {
+							publish_llm_notice(state, events, generation, LLM_CHANGE_PENDING);
+						}
+						log::warn!(
+							"LLM load of {id} is waiting for a running generation; retrying"
+						);
+					}
+					Err(e) => {
+						log::error!("startup LLM load failed: {e}");
+						return;
+					}
 				}
 			}
 		}
 		LlmPlan::External | LlmPlan::Missing => {
 			match EngineSlotClaim::acquire(&state.llm_loading, slot_wait) {
 				Some(_claim) => {
-					if !settings_stale(state, generation) {
-						state.runtime.lock().unwrap_or_else(|e| e.into_inner()).llm = None;
+					if !state.llm_settings_stale(generation) {
+						// taken under the runtime lock, freed after it
+						let unloaded = state
+							.runtime
+							.lock()
+							.unwrap_or_else(|e| e.into_inner())
+							.llm
+							.take();
+						drop(unloaded);
 						*state.llm_status.lock().unwrap_or_else(|e| e.into_inner()) =
 							if plan.llm == LlmPlan::External {
 								super::EngineStatus::external()
@@ -929,10 +1118,11 @@ mod loader_reconcile_tests {
 	}
 
 	#[test]
-	fn explicit_apple_on_an_old_macos_publishes_the_whisper_fallback_notice() {
-		// explicit Apple Speech on a system without it: whisper stands
-		// in, and the status must explain that (not report whisper as
-		// the chosen engine).
+	fn explicit_apple_on_an_old_macos_reports_the_stand_in_model_ready_with_a_notice() {
+		// explicit Apple Speech on a system without it: the local model
+		// stands in and transcription works, so the status is READY (an
+		// error state blocks the microphone) and its text says why
+		// another engine than the chosen one is running.
 		let (state, _dir) = loader_state("apple-unsupported");
 		mark_downloaded(&state, "whisper-small-en", ModelKind::Stt);
 		let (captured, generation) = state
@@ -962,19 +1152,337 @@ mod loader_reconcile_tests {
 		);
 
 		assert_eq!(stt_loads.requests(), vec!["whisper-small-en".to_string()]);
-		let snapshot = events.snapshot();
+		assert_eq!(
+			*state.stt_status.lock().unwrap(),
+			crate::models::EngineStatus::new(
+				crate::models::EngineState::Ready,
+				Some("whisper-small-en"),
+				Some(super::APPLE_UNSUPPORTED_NOTICE),
+			)
+		);
 		assert!(
-			snapshot
+			events
+				.snapshot()
 				.iter()
-				.any(|e| e == "stt:Error:Some(\"apple-speech\")"),
-			"the error status must be published: {snapshot:?}"
+				.any(|e| e == "stt:Ready:Some(\"whisper-small-en\")"),
+			"{:?}",
+			events.snapshot()
+		);
+	}
+
+	#[test]
+	fn explicit_apple_on_an_old_macos_without_a_local_model_is_an_error() {
+		let (state, _dir) = loader_state("apple-unsupported-none");
+		let (captured, generation) = state
+			.mutate_ai_settings(|s| {
+				s.stt_engine = SpeechEngine::Apple;
+				s.stt_mode = SttMode::Local;
+				s.stt_model = "whisper-small-en".into();
+				s.ext_stt_base_url = String::new();
+				Ok(())
+			})
+			.expect("commit apple engine");
+		let events = RecordingEvents::new();
+		let never = |_: &models::ModelSpec| -> Result<(), String> { panic!("nothing to load") };
+		reconcile_model_state(
+			&state, &*events, &captured, generation, SHORT_WAIT, false, &never, &never,
+		);
+		let status = state.stt_status.lock().unwrap().clone();
+		assert_eq!(status.state, crate::models::EngineState::Error);
+		assert_eq!(status.model_id.as_deref(), Some("apple-speech"));
+	}
+
+	/// A claimed load that fails the way the real one does: it leaves
+	/// the model's own error status behind.
+	fn failing_stt_load(state: &AppState, spec: &models::ModelSpec) -> Result<(), String> {
+		*state.stt_status.lock().unwrap() =
+			crate::models::EngineStatus::error(Some(spec.id), "corrupt file");
+		Err("corrupt file".into())
+	}
+
+	#[test]
+	fn a_failed_fallback_load_does_not_mark_apple_speech_as_broken() {
+		// Auto + Apple Speech: Apple transcribes, the local model is only
+		// the fallback. Its load failing must not leave the speech status
+		// on error (which blocks the microphone).
+		let (state, _dir) = loader_state("auto-apple-fallback-fails");
+		mark_downloaded(&state, "whisper-small-en", ModelKind::Stt);
+		let (captured, generation) = state
+			.mutate_ai_settings(|s| {
+				s.stt_engine = SpeechEngine::Auto;
+				s.stt_model = "whisper-small-en".into();
+				Ok(())
+			})
+			.expect("commit auto engine");
+		let events = RecordingEvents::new();
+		let stt_runner = |spec: &models::ModelSpec| failing_stt_load(&state, spec);
+		let llm_runner = |_: &models::ModelSpec| Ok(());
+		reconcile_model_state(
+			&state,
+			&*events,
+			&captured,
+			generation,
+			SHORT_WAIT,
+			true,
+			&stt_runner,
+			&llm_runner,
 		);
 		assert_eq!(
 			*state.stt_status.lock().unwrap(),
-			crate::models::EngineStatus::error(
-				Some("apple-speech"),
-				"Apple Speech requires macOS 26+ - using whisper instead",
-			)
+			crate::models::EngineStatus::ready(Some("apple-speech"))
 		);
+	}
+
+	#[test]
+	fn a_failed_load_of_the_transcribing_model_keeps_its_error() {
+		// whisper IS the engine here: its load error is the truth
+		let (state, _dir) = loader_state("whisper-fails");
+		mark_downloaded(&state, "whisper-small-en", ModelKind::Stt);
+		for (engine, apple_available) in
+			[(SpeechEngine::Whisper, true), (SpeechEngine::Apple, false)]
+		{
+			let (captured, generation) = state
+				.mutate_ai_settings(|s| {
+					s.stt_engine = engine;
+					s.stt_mode = SttMode::Local;
+					s.stt_model = "whisper-small-en".into();
+					Ok(())
+				})
+				.expect("commit engine");
+			let events = RecordingEvents::new();
+			let stt_runner = |spec: &models::ModelSpec| failing_stt_load(&state, spec);
+			let llm_runner = |_: &models::ModelSpec| Ok(());
+			reconcile_model_state(
+				&state,
+				&*events,
+				&captured,
+				generation,
+				SHORT_WAIT,
+				apple_available,
+				&stt_runner,
+				&llm_runner,
+			);
+			assert_eq!(
+				*state.stt_status.lock().unwrap(),
+				crate::models::EngineStatus::error(Some("whisper-small-en"), "corrupt file"),
+				"{engine:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn a_speech_only_commit_does_not_retire_the_llm_share_of_an_older_run() {
+		let (state, _dir) = loader_state("per-kind-stale");
+		mark_downloaded(&state, "whisper-small-en", ModelKind::Stt);
+		mark_downloaded(&state, "gemma-4-E4B", ModelKind::Llm);
+		let (captured, generation) = state
+			.mutate_ai_settings(|s| {
+				s.stt_engine = SpeechEngine::Whisper;
+				s.stt_mode = SttMode::Local;
+				s.stt_model = "whisper-small-en".into();
+				s.llm_mode = LlmMode::Local;
+				s.llm_model = "gemma-4-E4B".into();
+				Ok(())
+			})
+			.expect("commit local routing");
+		// a speech model is activated before the run gets going
+		state
+			.mutate_ai_settings(|s| {
+				s.stt_model = "whisper-base-en".into();
+				Ok(())
+			})
+			.expect("speech activation");
+
+		let events = RecordingEvents::new();
+		let stt_loads = Arc::new(LoadRecorder::default());
+		let llm_loads = Arc::new(LoadRecorder::default());
+		let stt_runner = |spec: &models::ModelSpec| stt_loads.record(spec);
+		let llm_runner = |spec: &models::ModelSpec| llm_loads.record(spec);
+		reconcile_model_state(
+			&state,
+			&*events,
+			&captured,
+			generation,
+			SHORT_WAIT,
+			false,
+			&stt_runner,
+			&llm_runner,
+		);
+		assert!(
+			stt_loads.requests().is_empty(),
+			"the speech share of the run is stale: {:?}",
+			stt_loads.requests()
+		);
+		assert_eq!(
+			llm_loads.requests(),
+			vec!["gemma-4-E4B".to_string()],
+			"nothing else would load the LLM"
+		);
+	}
+
+	#[test]
+	fn an_llm_switch_refused_for_a_running_generation_is_retried() {
+		let (state, _dir) = loader_state("busy-retry");
+		mark_downloaded(&state, "gemma-4-E4B", ModelKind::Llm);
+		let (captured, generation) = state
+			.mutate_ai_settings(|s| {
+				s.llm_mode = LlmMode::Local;
+				s.llm_model = "gemma-4-E4B".into();
+				s.llm_ctx_tokens = 65536;
+				Ok(())
+			})
+			.expect("commit");
+		// the engine that keeps running meanwhile
+		*state.llm_status.lock().unwrap() = crate::models::EngineStatus::ready(Some("gemma-4-E4B"));
+
+		let events = RecordingEvents::new();
+		let attempts = Mutex::new(0u32);
+		let pending_seen = Mutex::new(None);
+		let stt_runner = |_: &models::ModelSpec| Ok(());
+		let llm_runner = |spec: &models::ModelSpec| -> Result<(), String> {
+			let mut n = attempts.lock().unwrap();
+			*n += 1;
+			if *n <= 2 {
+				return Err(models::GENERATION_BUSY.into());
+			}
+			// what the UI showed while the change was waiting
+			*pending_seen.lock().unwrap() = state.llm_status.lock().unwrap().error.clone();
+			// the real load publishes ready without a notice
+			*state.llm_status.lock().unwrap() = crate::models::EngineStatus::ready(Some(spec.id));
+			Ok(())
+		};
+		reconcile_model_state(
+			&state,
+			&*events,
+			&captured,
+			generation,
+			SHORT_WAIT,
+			false,
+			&stt_runner,
+			&llm_runner,
+		);
+		assert_eq!(*attempts.lock().unwrap(), 3, "refused twice, then applied");
+		assert_eq!(
+			pending_seen.lock().unwrap().as_deref(),
+			Some(super::LLM_CHANGE_PENDING),
+			"the pending change was visible while it waited"
+		);
+		assert_eq!(
+			*state.llm_status.lock().unwrap(),
+			crate::models::EngineStatus::ready(Some("gemma-4-E4B"))
+		);
+	}
+
+	#[test]
+	fn an_llm_switch_that_never_gets_a_free_engine_says_it_was_not_applied() {
+		let (state, _dir) = loader_state("busy-give-up");
+		mark_downloaded(&state, "gemma-4-E4B", ModelKind::Llm);
+		let (captured, generation) = state
+			.mutate_ai_settings(|s| {
+				s.llm_mode = LlmMode::Local;
+				s.llm_model = "gemma-4-E4B".into();
+				Ok(())
+			})
+			.expect("commit");
+		*state.llm_status.lock().unwrap() = crate::models::EngineStatus::ready(Some("gemma-4-E4B"));
+		let events = RecordingEvents::new();
+		let attempts = Mutex::new(0u32);
+		let stt_runner = |_: &models::ModelSpec| Ok(());
+		let llm_runner = |_: &models::ModelSpec| -> Result<(), String> {
+			*attempts.lock().unwrap() += 1;
+			Err(models::GENERATION_BUSY.into())
+		};
+		reconcile_model_state(
+			&state,
+			&*events,
+			&captured,
+			generation,
+			SHORT_WAIT,
+			false,
+			&stt_runner,
+			&llm_runner,
+		);
+		assert_eq!(*attempts.lock().unwrap(), super::LLM_BUSY_RETRIES + 1);
+		let status = state.llm_status.lock().unwrap().clone();
+		assert_eq!(status.state, crate::models::EngineState::Ready);
+		assert_eq!(status.error.as_deref(), Some(super::LLM_CHANGE_NOT_APPLIED));
+		// other failures are not retried
+		let attempts = Mutex::new(0u32);
+		let llm_runner = |_: &models::ModelSpec| -> Result<(), String> {
+			*attempts.lock().unwrap() += 1;
+			Err("corrupt file".into())
+		};
+		reconcile_model_state(
+			&state,
+			&*events,
+			&captured,
+			generation,
+			SHORT_WAIT,
+			false,
+			&stt_runner,
+			&llm_runner,
+		);
+		assert_eq!(*attempts.lock().unwrap(), 1);
+	}
+
+	#[test]
+	fn startup_publishes_loading_for_downloaded_models_before_any_slow_work() {
+		// both statuses start as "missing"; with models on disk the first
+		// thing the startup thread says must be "loading", before the
+		// migration and the speech load delay the LLM's own publication
+		let (state, _dir) = loader_state("startup-plan");
+		mark_downloaded(&state, "whisper-small-en", ModelKind::Stt);
+		mark_downloaded(&state, "gemma-4-E4B", ModelKind::Llm);
+		let settings = local_settings(&state, "whisper-small-en", "gemma-4-E4B");
+		let events = RecordingEvents::new();
+		super::publish_startup_plan(&state, &*events, &settings, 0, false);
+		assert_eq!(
+			*state.llm_status.lock().unwrap(),
+			crate::models::EngineStatus::loading("gemma-4-E4B")
+		);
+		assert_eq!(
+			*state.stt_status.lock().unwrap(),
+			crate::models::EngineStatus::loading("whisper-small-en")
+		);
+		assert_eq!(
+			events.snapshot(),
+			vec![
+				"llm:Loading:Some(\"gemma-4-E4B\")".to_string(),
+				"stt:Loading:Some(\"whisper-small-en\")".to_string(),
+			]
+		);
+		// the claims it took are released again
+		assert!(!state.llm_loading.load(std::sync::atomic::Ordering::SeqCst));
+		assert!(!state.stt_loading.load(std::sync::atomic::Ordering::SeqCst));
+
+		// Apple Speech needs no load at all: ready right away
+		let mut auto = settings.clone();
+		auto.stt_engine = SpeechEngine::Auto;
+		super::publish_startup_plan(&state, &*events, &auto, 0, true);
+		assert_eq!(
+			*state.stt_status.lock().unwrap(),
+			crate::models::EngineStatus::ready(Some("apple-speech"))
+		);
+	}
+
+	#[test]
+	fn startup_leaves_missing_models_and_busy_slots_alone() {
+		let (state, _dir) = loader_state("startup-plan-none");
+		let settings = local_settings(&state, "whisper-small-en", "gemma-4-E4B");
+		let events = RecordingEvents::new();
+		// nothing is downloaded: "missing" is already the truth
+		super::publish_startup_plan(&state, &*events, &settings, 0, false);
+		assert!(events.snapshot().is_empty(), "{:?}", events.snapshot());
+		// a slot something else is loading into is not overwritten
+		mark_downloaded(&state, "gemma-4-E4B", ModelKind::Llm);
+		state
+			.llm_loading
+			.store(true, std::sync::atomic::Ordering::SeqCst);
+		super::publish_startup_plan(&state, &*events, &settings, 0, false);
+		assert_eq!(
+			*state.llm_status.lock().unwrap(),
+			crate::models::EngineStatus::missing()
+		);
+		assert!(state.llm_loading.load(std::sync::atomic::Ordering::SeqCst));
 	}
 }

@@ -4,7 +4,8 @@
 use std::sync::atomic::Ordering;
 
 use super::{lock, AppState};
-use crate::models::AiSettings;
+use crate::models::ai_settings::SaveStage;
+use crate::models::{AiSettings, LlmMode, SpeechEngine};
 
 impl AppState {
 	/// True once shutdown began: commands that write must refuse to
@@ -60,16 +61,30 @@ impl AppState {
 	/// keychain mutations.
 	///
 	/// Returns the committed snapshot and the new generation (bumped
-	/// on every successful publish; a failure-path reconcile publish
-	/// does NOT bump it - it reports the stores, it is not a new
-	/// commit, and the Err already tells callers to re-read). No
-	/// engine work may run while the lock is held - start loaders
-	/// after this returns. The critical section may lock the db
-	/// connection (settings mutex → db mutex, never the reverse).
+	/// on every publish of a commit). A save that failed at a secret
+	/// AFTER its settings row committed is such a commit too: use
+	/// [`Self::mutate_ai_settings_reporting`] to receive that snapshot
+	/// with the error and reconcile the runtime to it. No engine work
+	/// may run while the lock is held - start loaders after this
+	/// returns. The critical section may lock the db connection
+	/// (settings mutex → db mutex, never the reverse).
 	pub fn mutate_ai_settings(
 		&self,
 		patch: impl FnOnce(&mut AiSettings) -> Result<(), String>,
 	) -> Result<(AiSettings, u64), String> {
+		self.mutate_ai_settings_reporting(patch)
+			.map_err(|failure| failure.message)
+	}
+
+	/// [`Self::mutate_ai_settings`] with the partial outcome spelled
+	/// out: when the settings row committed but a later secret write
+	/// failed, the Err carries the snapshot the stores now hold and its
+	/// generation, so the caller can start the model loader for the
+	/// routing that IS live before reporting the failure.
+	pub fn mutate_ai_settings_reporting(
+		&self,
+		patch: impl FnOnce(&mut AiSettings) -> Result<(), String>,
+	) -> Result<(AiSettings, u64), MutateFailure> {
 		let mut cache = lock(&self.ai_settings_cache);
 		let latest = match cache.as_ref() {
 			Some(cached) => cached.clone(),
@@ -83,15 +98,19 @@ impl AppState {
 		// the cache mirrors what is stored, so secrets compare against
 		// it (not a fresh keychain read) - untouched secrets are skipped
 		// on save
-		patch(&mut working)?;
+		patch(&mut working).map_err(|message| MutateFailure {
+			message,
+			committed: None,
+		})?;
 		match working.save(&self.db, &latest) {
 			Ok(()) => {
+				working.settle_secret_flags(&latest);
 				// a secret may have moved between the keychain and the
 				// fallback row: recompute the cached flags (three probes,
 				// only on save) so the settings page reads fresh values
 				working.secrets_plaintext = AiSettings::SECRETS
 					.map(|secret| crate::secrets::served_from_plaintext_fallback(secret, &self.db));
-				let generation = self.ai_settings_generation.fetch_add(1, Ordering::SeqCst) + 1;
+				let generation = self.publish_commit(&latest, &working);
 				*cache = Some(working.clone());
 				Ok((working, generation))
 			}
@@ -103,20 +122,84 @@ impl AppState {
 				// values the stores no longer hold.
 				match AiSettings::reload(&self.db) {
 					Ok(authoritative) => {
+						// A secret-stage failure means the row IS
+						// committed: that is a new commit like any
+						// other, so it gets a generation (retiring
+						// loads decided on the old routing) and is
+						// handed back for the caller to reconcile to.
+						let committed =
+							matches!(failure.stage, SaveStage::Secret { .. }).then(|| {
+								let generation = self.publish_commit(&latest, &authoritative);
+								Box::new((authoritative.clone(), generation))
+							});
 						*cache = Some(authoritative);
-						Err(failure.to_string())
+						Err(MutateFailure {
+							message: failure.to_string(),
+							committed,
+						})
 					}
 					Err(degraded) => {
 						// The store cannot even be read back: drop the
 						// cache so the next read loads cold, and say
 						// so instead of republishing unverified values.
 						*cache = None;
-						Err(format!(
-							"settings state unavailable after a failed save: {degraded} (failed save: {failure})"
-						))
+						Err(MutateFailure {
+							message: format!(
+								"settings state unavailable after a failed save: {degraded} (failed save: {failure})"
+							),
+							committed: None,
+						})
 					}
 				}
 			}
 		}
 	}
+
+	/// Bump the settings generation for a commit that moved the stores
+	/// from `before` to `after`, and stamp it on each engine kind whose
+	/// routing the commit changed. Called under the settings mutex.
+	fn publish_commit(&self, before: &AiSettings, after: &AiSettings) -> u64 {
+		let generation = self.ai_settings_generation.fetch_add(1, Ordering::SeqCst) + 1;
+		if llm_routing(before) != llm_routing(after) {
+			self.llm_settings_generation
+				.store(generation, Ordering::SeqCst);
+		}
+		if stt_routing(before) != stt_routing(after) {
+			self.stt_settings_generation
+				.store(generation, Ordering::SeqCst);
+		}
+		generation
+	}
+}
+
+/// Why [`AppState::mutate_ai_settings_reporting`] failed, and what (if
+/// anything) the failed save committed anyway.
+#[derive(Debug, Clone)]
+pub struct MutateFailure {
+	/// the user-facing error (names the stage/secret, never a value)
+	pub message: String,
+	/// the snapshot the stores hold and its generation (boxed: the
+	/// settings are large for an error value), when the
+	/// settings row committed before a secret write failed
+	pub committed: Option<Box<(AiSettings, u64)>>,
+}
+
+/// Everything the LLM slot is loaded from: a commit that leaves this
+/// unchanged cannot make an LLM load obsolete.
+fn llm_routing(settings: &AiSettings) -> (LlmMode, &str, u32) {
+	(
+		settings.llm_mode,
+		settings.llm_model.as_str(),
+		settings.llm_ctx_tokens,
+	)
+}
+
+/// Everything the speech-to-text slot and its published status are
+/// decided from (see `plan_model_load`).
+fn stt_routing(settings: &AiSettings) -> (bool, SpeechEngine, &str) {
+	(
+		settings.uses_external_stt(),
+		settings.stt_engine,
+		settings.stt_model.as_str(),
+	)
 }

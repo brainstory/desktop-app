@@ -9,7 +9,7 @@ use tauri::AppHandle;
 
 use super::ai_settings::AiSettings;
 use super::catalog::ModelSpec;
-use super::download::{hf_cache_model_path, hf_hub_cache_candidates};
+use super::download::{hf_blob_path, hf_hub_cache_candidates};
 use crate::db::Db;
 use crate::llm::LocalLlm;
 use crate::stt::SttEngine;
@@ -107,8 +107,20 @@ pub struct AppState {
 	/// [`Self::mutate_ai_settings`]; callers can compare the returned
 	/// generation against a later read to detect intervening writes.
 	pub ai_settings_generation: AtomicU64,
+	/// The settings generation at which the LLM's routing (mode, model,
+	/// context window) last changed. A load of that slot decided at
+	/// generation G is obsolete only when this is newer than G: a commit
+	/// that touched nothing the LLM loads from (a speech-model
+	/// activation, a secret, a language) must not retire an LLM load in
+	/// flight - nothing would load the engine again.
+	pub llm_settings_generation: AtomicU64,
+	/// The same for speech-to-text routing (mode + URL presence, engine,
+	/// model).
+	pub stt_settings_generation: AtomicU64,
 	pub runtime: std::sync::Mutex<Runtime>,
-	pub llm_status: std::sync::Mutex<EngineStatus>,
+	/// Shared (`Arc`) so the model-load progress callback, which must be
+	/// `'static`, can record progress in the status itself.
+	pub llm_status: Arc<std::sync::Mutex<EngineStatus>>,
 	pub stt_status: std::sync::Mutex<EngineStatus>,
 	/// Cancel token for the in-flight LLM generation. Only generations use
 	/// this - downloads get their own token in `download_cancels`.
@@ -150,9 +162,12 @@ pub struct AppState {
 /// reload of the active model (its engine already dropped), retrying the
 /// same model recovers from a transient failure (339b19e).
 const STT_ROLLBACK_ON_SAME: bool = true;
-/// An identical llama reload fails deterministically on the same mmap;
-/// retrying the model that just failed is pointless.
-const LLM_ROLLBACK_ON_SAME: bool = false;
+/// A same-model LLM load only happens for a different context window
+/// (the already-loaded check covers an identical one), and the rollback
+/// rebuilds the engine at the window it had before - so it is never the
+/// identical load that just failed. Without it a cancelled or failed
+/// context change would leave the app with no model at all.
+const LLM_ROLLBACK_ON_SAME: bool = true;
 
 /// The model to restore after `failed` did not load: the previously
 /// loaded one - unless that is `failed` itself and the engine kind does
@@ -194,6 +209,16 @@ impl<'a> EngineSlotClaim<'a> {
 		}
 	}
 
+	/// Claim the slot only if it is free right now (a load refuses a
+	/// second concurrent request instead of queueing behind the first).
+	pub fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+		if flag.swap(true, Ordering::SeqCst) {
+			None
+		} else {
+			Some(Self { flag })
+		}
+	}
+
 	/// Release now, e.g. right before starting a load that claims the
 	/// slot itself.
 	pub fn release(self) {}
@@ -225,10 +250,14 @@ impl EngineSlot<SttEngine> for SttSlot<'_> {
 		lock(&self.0.runtime).stt.clone()
 	}
 	fn vacate(&self) {
-		lock(&self.0.runtime).stt = None;
+		// taken under the lock, dropped after it: freeing an engine's
+		// native memory must not stall everyone reading the runtime
+		let previous = lock(&self.0.runtime).stt.take();
+		drop(previous);
 	}
 	fn install(&self, engine: Arc<SttEngine>) {
-		lock(&self.0.runtime).stt = Some(engine);
+		let previous = lock(&self.0.runtime).stt.replace(engine);
+		drop(previous);
 	}
 }
 
@@ -240,10 +269,12 @@ impl EngineSlot<LocalLlm> for LlmSlot<'_> {
 		lock(&self.0.runtime).llm.clone()
 	}
 	fn vacate(&self) {
-		lock(&self.0.runtime).llm = None;
+		let previous = lock(&self.0.runtime).llm.take();
+		drop(previous);
 	}
 	fn install(&self, engine: Arc<LocalLlm>) {
-		lock(&self.0.runtime).llm = Some(engine);
+		let previous = lock(&self.0.runtime).llm.replace(engine);
+		drop(previous);
 	}
 }
 
@@ -256,6 +287,9 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod cache;
 mod loading;
 
+pub use cache::MutateFailure;
+pub(crate) use loading::GENERATION_BUSY;
+
 impl AppState {
 	pub fn new(db: Db, data_dir: PathBuf) -> Self {
 		Self {
@@ -263,12 +297,18 @@ impl AppState {
 			data_dir,
 			ai_settings_cache: std::sync::Mutex::new(None),
 			ai_settings_generation: AtomicU64::new(0),
+			llm_settings_generation: AtomicU64::new(0),
+			stt_settings_generation: AtomicU64::new(0),
 			runtime: std::sync::Mutex::new(Runtime {
 				backend: None,
 				llm: None,
 				stt: None,
 			}),
-			llm_status: std::sync::Mutex::new(EngineStatus::new(EngineState::Missing, None, None)),
+			llm_status: Arc::new(std::sync::Mutex::new(EngineStatus::new(
+				EngineState::Missing,
+				None,
+				None,
+			))),
 			stt_status: std::sync::Mutex::new(EngineStatus::new(EngineState::Missing, None, None)),
 			generation_cancel: std::sync::Mutex::new(Arc::new(AtomicBool::new(false))),
 			transcription_cancel: std::sync::Mutex::new(Arc::new(AtomicBool::new(false))),
@@ -293,8 +333,9 @@ impl AppState {
 	}
 
 	/// Where this model's file can be loaded from, if anywhere: the
-	/// app-managed copy first, then a file someone else already
-	/// downloaded into the HuggingFace hub cache (hf CLI, other tools).
+	/// app-managed copy first, then a file already present in the
+	/// HuggingFace hub cache (our own download, or one another tool
+	/// made) - see [`hub_cache_file`] for which cache files qualify.
 	pub fn resolve_model_file(&self, spec: &ModelSpec) -> Option<PathBuf> {
 		let app_copy = self.model_path(spec);
 		if app_copy.is_file() {
@@ -309,7 +350,34 @@ impl AppState {
 		}
 		hf_hub_cache_candidates()
 			.iter()
-			.find_map(|cache| hf_cache_model_path(cache, spec))
+			.find_map(|cache| hub_cache_file(cache, spec))
+	}
+
+	/// True when `generation` is obsolete for the LLM slot: its routing
+	/// changed in a later commit, so work decided at `generation` must
+	/// not install or publish anything.
+	pub(crate) fn llm_settings_stale(&self, generation: u64) -> bool {
+		self.llm_settings_generation.load(Ordering::SeqCst) > generation
+	}
+
+	/// [`Self::llm_settings_stale`] for the speech-to-text slot.
+	pub(crate) fn stt_settings_stale(&self, generation: u64) -> bool {
+		self.stt_settings_generation.load(Ordering::SeqCst) > generation
+	}
+
+	/// Why `spec` cannot be deleted right now as far as downloads go, if
+	/// anything: its download is still running, or just finished and is
+	/// about to auto-load (the cancel entry holds until that load is
+	/// done). Download bookkeeping only - loads of the engine kind are
+	/// excluded by the engine slot claim the delete runs under.
+	pub fn delete_blocked_by_download(&self, spec: &ModelSpec) -> Option<&'static str> {
+		if lock(&self.download_progress).contains_key(spec.id) {
+			return Some("model is currently downloading");
+		}
+		if lock(&self.download_cancels).contains_key(spec.id) {
+			return Some("model is still being set up - try again in a moment");
+		}
+		None
 	}
 
 	/// A model is downloaded when its main file AND every companion
@@ -375,6 +443,51 @@ impl AppState {
 	}
 }
 
+/// `spec`'s file inside one HuggingFace hub cache directory
+/// (`models--<org>--<repo>/snapshots/<rev>/<filename>`), restricted to
+/// copies that can be the pinned file:
+///
+/// 1. a snapshot entry that resolves to `blobs/<pinned sha256>` - the
+///    content-addressed name our own verified downloads (and
+///    huggingface tooling, for the same bytes) use - wins over
+///    everything else, whichever snapshot is newest;
+/// 2. otherwise the newest snapshot entry with exactly the pinned size
+///    (hardlinked or copied layouts, where the link to the blob cannot
+///    be followed).
+///
+/// A file with the pinned name but another size is some other revision
+/// or a truncated download: it is never handed to a native model
+/// parser, and it no longer shadows a good copy in an older snapshot.
+fn hub_cache_file(cache: &Path, spec: &ModelSpec) -> Option<PathBuf> {
+	let repo_dir = cache.join(format!("models--{}", spec.repo.replace('/', "--")));
+	let pinned_blob = std::fs::canonicalize(hf_blob_path(cache, spec)).ok();
+	let mut same_size: Option<(std::time::SystemTime, PathBuf)> = None;
+	for entry in std::fs::read_dir(repo_dir.join("snapshots"))
+		.ok()?
+		.flatten()
+	{
+		let candidate = entry.path().join(spec.filename);
+		let Ok(metadata) = std::fs::metadata(&candidate) else {
+			continue;
+		};
+		if !metadata.is_file() || metadata.len() != spec.size_bytes {
+			continue;
+		}
+		if pinned_blob.is_some() && std::fs::canonicalize(&candidate).ok() == pinned_blob {
+			return Some(candidate);
+		}
+		let modified = entry
+			.metadata()
+			.ok()
+			.and_then(|m| m.modified().ok())
+			.unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+		if same_size.as_ref().is_none_or(|(t, _)| modified > *t) {
+			same_size = Some((modified, candidate));
+		}
+	}
+	same_size.map(|(_, path)| path)
+}
+
 /// Make `link` point at `source`: a symlink on unix; on Windows a
 /// symlink when permitted, else a hardlink, else a copy.
 fn link_or_copy(source: &Path, link: &Path) -> std::io::Result<()> {
@@ -392,6 +505,8 @@ fn link_or_copy(source: &Path, link: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod delete_flow_tests;
+#[cfg(test)]
+mod hub_cache_tests;
 #[cfg(test)]
 mod load_path_tests;
 #[cfg(test)]

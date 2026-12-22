@@ -14,7 +14,7 @@ fn whisper_pair() -> (
 }
 
 #[test]
-fn whisper_retries_the_same_model_llama_does_not() {
+fn both_engine_kinds_restore_the_previous_engine() {
 	let (small, tiny) = whisper_pair();
 	// a failed reload of the active whisper model gets a retry
 	// (339b19e): its engine was already dropped
@@ -24,13 +24,18 @@ fn whisper_retries_the_same_model_llama_does_not() {
 	let back = rollback_candidate(Some(tiny.clone()), small, STT_ROLLBACK_ON_SAME);
 	assert_eq!(back.map(|s| s.id), Some(tiny.id));
 
-	// llama: an identical reload fails the same way, so no retry...
+	// llama: a same-model load is always a context-window change, and
+	// the rollback rebuilds the engine at its previous window - so the
+	// working model comes back after a failed or cancelled change
 	let gemma = &LLM_MODELS[0];
 	let other = &LLM_MODELS[1];
-	assert!(rollback_candidate(Some(gemma.clone()), gemma, LLM_ROLLBACK_ON_SAME).is_none());
-	// ...but a failed switch still restores the previous model
+	let same = rollback_candidate(Some(gemma.clone()), gemma, LLM_ROLLBACK_ON_SAME);
+	assert_eq!(same.map(|s| s.id), Some(gemma.id));
+	// a failed switch restores the previous model
 	let back = rollback_candidate(Some(other.clone()), gemma, LLM_ROLLBACK_ON_SAME);
 	assert_eq!(back.map(|s| s.id), Some(other.id));
+	// an engine kind that does not retry an identical load gets nothing
+	assert!(rollback_candidate(Some(gemma.clone()), gemma, false).is_none());
 
 	// nothing was loaded before: nothing to restore
 	assert!(rollback_candidate(None, small, STT_ROLLBACK_ON_SAME).is_none());
