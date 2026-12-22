@@ -83,6 +83,11 @@ export function parseHeadingIndex(
 		);
 		// a title sharing its text with a section: prefer the section
 		const sub = matches.filter((i) => subsections.includes(i));
+		if (sub.length > 1 && /^\d+$/.test(numberPart)) {
+			// several sections share the heading: the number says which
+			const numbered = subsections[Number(numberPart) - 1];
+			if (numbered !== undefined && sub.includes(numbered)) return numbered;
+		}
 		if (sub.length > 0) return sub[0]!;
 		if (matches.length > 0) return matches[0]!;
 	}

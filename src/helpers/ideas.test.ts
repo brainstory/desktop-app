@@ -144,6 +144,22 @@ describe("parseHeadingIndex", () => {
 		expect(parseHeadingIndex("1## Focus", twin)).toBe(2);
 	});
 
+	it("uses the number to pick among sections with the same heading", () => {
+		const repeated = [
+			{ heading: "" },
+			{ heading: "# Title" },
+			{ heading: "## Examples" },
+			{ heading: "## Risks" },
+			{ heading: "## Examples" }
+		];
+		expect(parseHeadingIndex("3##Examples", repeated)).toBe(4);
+		expect(parseHeadingIndex("1##Examples", repeated)).toBe(2);
+		// a number pointing elsewhere does not beat the text
+		expect(parseHeadingIndex("2##Examples", repeated)).toBe(2);
+		expect(parseHeadingIndex("9##Examples", repeated)).toBe(2);
+		expect(parseHeadingIndex("##Examples", repeated)).toBe(2);
+	});
+
 	it.each([
 		["empty", ""],
 		["null", null],
