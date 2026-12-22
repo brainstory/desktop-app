@@ -1346,6 +1346,37 @@ async fn run_generation(
 /// and Chinese, Japanese or Thai prose has almost no whitespace.
 const MIN_RESULT_BODY_CHARS: usize = 12;
 
+/// The line that closes the code fence `lines[0]` opened around a whole
+/// document: a bare ``` outside every code block in the document, with
+/// no fence after it. What follows it is a remark to the user, not
+/// document. None when a model that ran into the token cap never wrote
+/// one: every fence then belongs to a code block inside the document.
+fn wrapper_close(lines: &[&str]) -> Option<usize> {
+	let mut in_block = false;
+	let mut close = None;
+	for (i, line) in lines.iter().enumerate().skip(1) {
+		let Some(info) = line.trim().strip_prefix("```") else {
+			continue;
+		};
+		// inline code that merely starts the line
+		if info.contains('`') {
+			continue;
+		}
+		// a fence after the candidate: that one opened a block
+		close = None;
+		if in_block {
+			// only a bare fence closes a block
+			in_block = !info.is_empty();
+		} else {
+			in_block = true;
+			if info.is_empty() {
+				close = Some(i);
+			}
+		}
+	}
+	close
+}
+
 /// Clean up a model-produced summary document before it is stored:
 /// trim BOM/whitespace, strip a wrapping code fence, drop a short
 /// preamble ("Here's your document:"), synthesize a `# ` title when the
@@ -1358,19 +1389,7 @@ fn normalize_result_markdown(raw: &str) -> Result<String, String> {
 	if let Some(first) = lines.first() {
 		let fence = first.trim();
 		if fence == "```" || fence == "```markdown" || fence == "```md" {
-			// The wrapper's closing fence is the last non-empty line. A
-			// model that ran into the token cap never wrote one: then
-			// everything after the opener is the document, and a fence
-			// further up belongs to a code block inside it.
-			let last = lines
-				.iter()
-				.rposition(|l| !l.trim().is_empty())
-				.unwrap_or(0);
-			let end = if last > 0 && lines[last].trim() == "```" {
-				last
-			} else {
-				lines.len()
-			};
+			let end = wrapper_close(&lines).unwrap_or(lines.len());
 			text = lines[1..end].join("\n").trim().to_string();
 		}
 	}
@@ -1905,6 +1924,28 @@ mod normalize_result_tests {
 			out,
 			"# Title\n\n```\nmake build\n```\n\nAnd some closing words after it"
 		);
+	}
+
+	/// A remark after the closed wrapper is not document, and the
+	/// closing fence left in would open a code block when rendered.
+	#[test]
+	fn a_remark_after_a_closed_wrapper_is_dropped() {
+		for body in [
+			"# Plan\n\nBody text that is long enough to keep",
+			"# Plan\n\n```sh\nmake build\n```\n\nAnd some closing words after it",
+			"# Plan\n\n```\nmake build\n```\n\nAnd some closing words after it",
+		] {
+			let raw = format!("```markdown\n{body}\n```\n\nLet me know if you'd like any changes!");
+			assert_eq!(normalize_result_markdown(&raw).expect("usable"), body);
+		}
+	}
+
+	/// The last fence of a cut-off document can be a code block's own.
+	#[test]
+	fn an_unclosed_wrapper_ending_in_a_code_block_keeps_its_fence() {
+		let body = "# Plan\n\nRun this command first:\n\n```sh\nmake build\n```";
+		let raw = format!("```markdown\n{body}");
+		assert_eq!(normalize_result_markdown(&raw).expect("usable"), body);
 	}
 
 	/// Only what reads as a preamble is dropped: an opening paragraph in
