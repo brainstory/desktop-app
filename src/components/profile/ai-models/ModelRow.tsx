@@ -42,9 +42,6 @@ interface ModelRowProps extends ModelRowActions {
 	standby?: string;
 }
 
-/** The store words every failure as a download failure; see ModelRow. */
-const DOWNLOAD_FAILED_PREFIX = "Download failed: ";
-
 /**
  * One catalog model: status, actions and download progress. Memoised so a
  * progress event only re-renders the downloading row.
@@ -70,17 +67,6 @@ export const ModelRow = memo(function ModelRow({
 	const shownPct = isPaused ? (pausedPct ?? model.progress) : progress;
 	const pct = shownPct === undefined ? null : downloadPercent(shownPct);
 	const isPending = pending !== undefined;
-	// A failure recorded for a model whose file is on disk cannot be a
-	// download failure: the transfer finished and turning the model on
-	// failed. Say that, instead of "Download failed" beside Use/Delete.
-	const shownError =
-		error && model.downloaded
-			? `Downloaded, but turning it on failed: ${
-					error.startsWith(DOWNLOAD_FAILED_PREFIX)
-						? error.slice(DOWNLOAD_FAILED_PREFIX.length)
-						: error
-				}`
-			: error;
 	// the configured model while another engine is in charge: it is not
 	// "Active", and "Use" would do nothing visible (it is already the one)
 	const isStandby = standby !== undefined && model.downloaded;
@@ -114,9 +100,9 @@ export const ModelRow = memo(function ModelRow({
 					{model.memoryWarning && (
 						<p className="text-sm text-amber-700 mt-1">{model.memoryWarning}.</p>
 					)}
-					{shownError && (
+					{error && (
 						<p role="alert" className="text-sm text-red-600 mt-1">
-							{shownError}
+							{error}
 						</p>
 					)}
 				</div>

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
+import { formatLoadError } from "@components/global/downloadStore";
 import { ModelRow } from "./ModelRow";
 import type { ModelStatus } from "@helpers/api/models";
 
@@ -113,16 +114,14 @@ describe("ModelRow", () => {
 		expect(actions.onCancel).toHaveBeenCalledWith("m1");
 	});
 
-	it("words a failure on a downloaded model as a load failure, not a download one", () => {
+	it("shows a load failure of a downloaded model once, with nothing to download again", () => {
 		renderRow({
 			model: { downloaded: true },
-			error: "Download failed: not enough memory to load the model"
+			error: formatLoadError("not enough memory to load the model")
 		});
-		const alert = screen.getByRole("alert");
-		expect(alert).toHaveTextContent(
+		expect(screen.getByRole("alert").textContent).toBe(
 			"Downloaded, but turning it on failed: not enough memory to load the model"
 		);
-		expect(alert).not.toHaveTextContent("Download failed");
 		// the file is there: nothing to retry downloading
 		expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
 		expect(screen.getByRole("button", { name: "Use" })).toBeInTheDocument();
