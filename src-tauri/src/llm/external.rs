@@ -77,6 +77,9 @@ struct EndpointTraits {
 	/// Send the output budget as `max_completion_tokens` (what OpenAI's
 	/// reasoning models require) instead of `max_tokens`.
 	max_completion_tokens: bool,
+	/// Send `temperature` and `top_p`. OpenAI's reasoning models accept
+	/// only their default values and answer 400 for any other.
+	sampling: bool,
 	/// The model reasons before it answers: the request then carries a
 	/// reasoning allowance on top of the answer budget.
 	reasons: bool,
@@ -88,6 +91,7 @@ impl Default for EndpointTraits {
 		Self {
 			extensions: true,
 			max_completion_tokens: false,
+			sampling: true,
 			reasons: false,
 		}
 	}
@@ -103,15 +107,20 @@ fn endpoint_memory() -> &'static std::sync::Mutex<std::collections::HashMap<Stri
 
 /// The request shape to retry with after the endpoint rejected `traits`
 /// with `error`, or None when the error is not about a request
-/// parameter (or nothing is left to change). A 400 that names
-/// `max_tokens` switches to `max_completion_tokens`; one that names a
-/// sampling extension - or complains about an unknown/unsupported
-/// argument without naming the token budget - drops the extensions.
+/// parameter (or nothing is left to change). Strict servers answer 400,
+/// or 422 when their request schema is validated (FastAPI/pydantic).
+/// One thing changes per rejection, the extensions first: a message that
+/// names one of them may list the standard fields as the accepted ones.
+/// Then a rejection that names `max_tokens` switches to
+/// `max_completion_tokens`, and one that names `temperature` or `top_p`
+/// drops both. A complaint about an unknown/unsupported argument that
+/// names none of these drops the extensions.
 fn traits_after_rejection(traits: EndpointTraits, error: &str) -> Option<EndpointTraits> {
 	let lower = error.to_lowercase();
 	// a context overflow often quotes the token budget too; that one is
 	// answered with a smaller prompt, not a different request shape
-	if !lower.contains("(400):") || is_context_overflow(error) {
+	let rejected = lower.contains("(400):") || lower.contains("(422):");
+	if !rejected || is_context_overflow(error) {
 		return None;
 	}
 	let about_a_parameter = [
@@ -119,6 +128,7 @@ fn traits_after_rejection(traits: EndpointTraits, error: &str) -> Option<Endpoin
 		"unknown",
 		"unsupported",
 		"not supported",
+		"does not support",
 		"not permitted",
 		"not allowed",
 		"extra_forbidden",
@@ -131,15 +141,16 @@ fn traits_after_rejection(traits: EndpointTraits, error: &str) -> Option<Endpoin
 		return None;
 	}
 	let mut next = traits;
-	let names_budget = lower.contains("max_tokens");
-	if names_budget {
-		next.max_completion_tokens = true;
-	}
-	let names_extension = ["top_k", "min_p", "repeat_penalty", "repeat_last_n"]
-		.iter()
-		.any(|name| lower.contains(name));
-	if names_extension || !names_budget {
+	let names = |fields: &[&str]| fields.iter().any(|name| lower.contains(name));
+	let names_extension = names(&["top_k", "min_p", "repeat_penalty", "repeat_last_n"]);
+	let names_budget = names(&["max_tokens"]);
+	let names_sampling = names(&["temperature", "top_p"]);
+	if traits.extensions && (names_extension || !(names_budget || names_sampling)) {
 		next.extensions = false;
+	} else if names_budget && !traits.max_completion_tokens {
+		next.max_completion_tokens = true;
+	} else if names_sampling {
+		next.sampling = false;
 	}
 	(next != traits).then_some(next)
 }
@@ -515,7 +526,7 @@ impl ExternalLlm {
 	///
 	/// Wraps [`Self::transfer`] with the two compatibility retries, each
 	/// remembered per endpoint once it worked:
-	/// - a 400 about a request parameter is retried in a stricter request
+	/// - a 400 or 422 about a request parameter is retried in a stricter request
 	///   shape (see [`traits_after_rejection`]);
 	/// - a completion that was all reasoning is retried once with
 	///   `reasoning_allowance` more output tokens.
@@ -538,9 +549,9 @@ impl ExternalLlm {
 		let overall = tokio::time::Instant::now() + limits.overall_budget;
 		let known = self.traits();
 		let mut traits = known;
-		// at most: two parameter complaints (extensions, then the token
-		// budget's name) and one reasoning retry
-		for _ in 0..4 {
+		// at most: three parameter complaints (extensions, the token
+		// budget's name, the sampling values) and one reasoning retry
+		for _ in 0..5 {
 			let attempt = self
 				.transfer(
 					system,
@@ -627,9 +638,11 @@ impl ExternalLlm {
 			"model": self.model,
 			"messages": body_messages,
 			"stream": true,
-			"temperature": temperature,
-			"top_p": sampling.top_p,
 		});
+		if traits.sampling {
+			body["temperature"] = serde_json::json!(temperature);
+			body["top_p"] = serde_json::json!(sampling.top_p);
+		}
 		if traits.extensions {
 			body["top_k"] = serde_json::json!(sampling.top_k);
 			body["min_p"] = serde_json::json!(sampling.min_p);
@@ -1576,6 +1589,47 @@ mod sse_tests {
 		)
 		.expect("retry without the extensions");
 		assert!(!pydantic.extensions);
+		// ...and FastAPI's own validation answers 422, not 400
+		let validated = traits_after_rejection(
+			default,
+			&map_provider_error(
+				422,
+				r#"{"detail":[{"type":"extra_forbidden","loc":["body","top_k"],"msg":"Extra inputs are not permitted"}]}"#,
+			),
+		)
+		.expect("retry without the extensions");
+		assert_eq!(
+			validated,
+			EndpointTraits {
+				extensions: false,
+				..default
+			}
+		);
+		// OpenAI reasoning models: only the default temperature
+		let default_sampling = traits_after_rejection(
+			renamed,
+			&e("Unsupported value: 'temperature' does not support 0.7 with this model. Only the default (1) value is supported."),
+		)
+		.expect("retry without temperature and top_p");
+		assert_eq!(
+			default_sampling,
+			EndpointTraits {
+				sampling: false,
+				..renamed
+			}
+		);
+		// a server that lists what it accepts is only refusing the
+		// extension: the standard fields keep their shape
+		assert_eq!(
+			traits_after_rejection(
+				default,
+				&e("unknown field `top_k`, expected one of `model`, `messages`, `temperature`, `top_p`, `max_tokens`"),
+			),
+			Some(EndpointTraits {
+				extensions: false,
+				..default
+			})
+		);
 		// nothing left to change, a different kind of 400, another status
 		assert_eq!(
 			traits_after_rejection(renamed, &e("Unrecognized request argument supplied: top_k")),
@@ -1934,6 +1988,42 @@ mod external_stream_tests {
 			"{fourth}"
 		);
 		assert_eq!(fourth["max_completion_tokens"], 16);
+	}
+
+	#[tokio::test]
+	async fn an_openai_reasoning_model_gets_a_request_it_accepts() {
+		// one rejection per retry, then a completion spent on reasoning:
+		// the longest chain of compatibility retries there is
+		let cut =
+			r#"data: {"choices":[{"delta":{"reasoning_content":"hm"},"finish_reason":"length"}]}"#;
+		let reject = |message: &str| Scripted {
+			delay_ms: 0,
+			response: bad_request(message),
+		};
+		let (url, bodies) = serve_script(vec![
+			reject("Unrecognized request argument supplied: top_k"),
+			reject("Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."),
+			reject("Unsupported value: 'temperature' does not support 0.7 with this model. Only the default (1) value is supported."),
+			Scripted {
+				delay_ms: 0,
+				response: sse_response(&[cut, "data: [DONE]"]),
+			},
+			Scripted {
+				delay_ms: 0,
+				response: sse_response(&[&say("OK"), "data: [DONE]"]),
+			},
+		]);
+		let client = ExternalLlm::new(&url, "", "o-model", 8_192).expect("client");
+		let (output, _, _) = client
+			.generate("be brief", &[], None, &not_cancelled(), 256, None, |_| {})
+			.await
+			.expect("the last shape is accepted");
+		assert_eq!(output, "OK");
+		let last = bodies.iter().take(5).last().expect("five requests");
+		for field in ["top_k", "max_tokens", "temperature", "top_p"] {
+			assert!(last[field].is_null(), "{field} must be gone: {last}");
+		}
+		assert_eq!(last["max_completion_tokens"], 256 + 1_024);
 	}
 
 	#[tokio::test]
