@@ -84,10 +84,14 @@ export function MicrophoneCard() {
 	};
 
 	const runTest = (): void => {
+		const seq = seqRef.current;
 		setIsTesting(true);
 		setTestPeak(null);
 		invokeCommand("testInputDevice")
-			.then((result) => setTestPeak(result.peak))
+			.then((result) => {
+				// another device was picked meanwhile: this level is not its
+				if (seqRef.current === seq) setTestPeak(result.peak);
+			})
 			.catch((err) => {
 				console.error("microphone test failed", err);
 				// the backend names the reason (no microphone found, a

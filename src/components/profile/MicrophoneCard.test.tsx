@@ -109,6 +109,32 @@ describe("MicrophoneCard", () => {
 		await waitFor(() => expect(select).toHaveValue("Headset"));
 	});
 
+	it("ignores a test result that arrives after the device was changed", async () => {
+		let finishTest!: (result: { peak: number }) => void;
+		mockInvoke({
+			list_input_devices: () => devices,
+			get_input_device: () => ({ name: "" }),
+			set_input_device: () => null,
+			test_input_device: () =>
+				new Promise((resolve) => {
+					finishTest = resolve;
+				})
+		});
+		render(
+			<SnackbarProvider>
+				<MicrophoneCard />
+			</SnackbarProvider>
+		);
+		const select = await screen.findByLabelText("Recording device");
+		await screen.findByRole("option", { name: "Headset" });
+		fireEvent.click(screen.getByRole("button", { name: "Test" }));
+		fireEvent.change(select, { target: { value: "Headset" } });
+		finishTest({ peak: 0.42 });
+		// the test is over, but its level was the other device's
+		expect(await screen.findByRole("button", { name: "Test" })).toBeEnabled();
+		expect(screen.queryByText("Healthy level")).not.toBeInTheDocument();
+	});
+
 	it("shows a stored device that is not connected, and lets the default be picked", async () => {
 		mockInvoke({
 			list_input_devices: () => [devices[0]],
