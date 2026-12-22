@@ -1,14 +1,14 @@
 /** Mic button states and rendering, extracted from RecordButton. */
 
 import { ICON } from "./RecordIcons";
-import { CONVERSATION_STATE, type ConversationState } from "@src/const";
 import { cn } from "@helpers/cn";
 
 interface MicButtonProps {
 	isRecording: boolean;
+	/** the toggle is locked (see micToggleLocked: never while a capture
+	 * is running, which must always be stoppable) */
 	isDisabled: boolean;
 	micStarting: boolean;
-	conversationState: ConversationState;
 	elapsedSeconds: number;
 	status: string;
 	onToggle: () => void;
@@ -20,7 +20,6 @@ export function MicButton({
 	isRecording,
 	isDisabled,
 	micStarting,
-	conversationState,
 	elapsedSeconds,
 	status,
 	onToggle,
@@ -39,11 +38,7 @@ export function MicButton({
 		return `${minutes}:${String(seconds).padStart(2, "0")}`;
 	};
 
-	const disabled =
-		micStarting ||
-		isDisabled ||
-		conversationState === CONVERSATION_STATE.WaitingForCoach ||
-		conversationState === CONVERSATION_STATE.TranscribingUser;
+	const disabled = micStarting || isDisabled;
 	const micAriaLabel = micStarting
 		? "Starting microphone"
 		: isRecording
@@ -106,12 +101,15 @@ export function MicButton({
 interface MicPermissionDeniedProps {
 	errorMessage: string | null;
 	onRetry: () => void;
+	/** a retry is a recording start: locked whenever starting one is */
+	isDisabled?: boolean;
 	isCompressed?: boolean | string | null;
 }
 
 export function MicPermissionDenied({
 	errorMessage,
 	onRetry,
+	isDisabled = false,
 	isCompressed
 }: MicPermissionDeniedProps) {
 	const buttonSizing = isCompressed ? "w-[54px] h-[54px]" : "w-[96px] h-[96px]";
@@ -124,9 +122,14 @@ export function MicPermissionDenied({
 				<div
 					className={`${shadowSizing} pointer-events-none rounded-full absolute bg-gradient-to-r from-pink-500 via-pink-400 to-pink-700 opacity-40 blur transition-all duration-300`}
 				></div>
+				{/* aria-disabled, not disabled: see MicButton */}
 				<button
-					className={`${buttonSizing} bg-white relative flex justify-center items-center shadow-xl border-[1px] border-stone-200 text-stone-500 font-bold rounded-full group:hover:scale-105 transform transition-transform hover:bg-stone-100 transition-colors duration-300`}
-					onClick={onRetry}
+					aria-label="Try the microphone again"
+					aria-disabled={isDisabled}
+					className={`${buttonSizing} bg-white relative flex justify-center items-center shadow-xl border-[1px] border-stone-200 text-stone-500 font-bold rounded-full aria-disabled:opacity-40 aria-disabled:cursor-not-allowed group:hover:scale-105 transform transition-transform hover:bg-stone-100 transition-colors duration-300`}
+					onClick={() => {
+						if (!isDisabled) onRetry();
+					}}
 				>
 					{ICON.MicOff}
 				</button>

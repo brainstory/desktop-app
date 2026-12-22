@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 
@@ -39,5 +39,21 @@ describe("TextComposer", () => {
 			"aria-disabled",
 			"true"
 		);
+	});
+
+	it("does not send on the Enter that commits an input-method candidate", async () => {
+		const onSend = vi.fn();
+		render(<Composer onSend={onSend} />);
+		const user = userEvent.setup();
+		const box = screen.getByLabelText("Type your response");
+		await user.type(box, "にほんご");
+		// Chromium/Firefox flag the committing keydown as composing
+		fireEvent.keyDown(box, { key: "Enter", isComposing: true });
+		// WebKit reports isComposing false there, but keyCode 229
+		fireEvent.keyDown(box, { key: "Enter", keyCode: 229 });
+		expect(onSend).not.toHaveBeenCalled();
+		// a plain Enter afterwards still sends
+		fireEvent.keyDown(box, { key: "Enter", keyCode: 13 });
+		expect(onSend).toHaveBeenCalledTimes(1);
 	});
 });

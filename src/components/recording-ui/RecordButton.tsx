@@ -1,19 +1,40 @@
 import { useState, useEffect, useRef, useContext } from "react";
 import { AppContext } from "@src/components/chat/reusable/AppWrapper";
 import { CONVERSATION_STATE, type ConversationState } from "@src/const";
-import { transcribeApi, cancelTranscriptionApi } from "@helpers/api/ai";
-import { callApiWithRetry } from "@helpers/helpers";
-import { useUnmountSignal } from "@src/hooks/useUnmountSignal";
+import { cancelTranscriptionApi } from "@helpers/api/ai";
 import { describeError } from "@helpers/describeError";
 import { getInputMode, setInputMode } from "@helpers/storage";
 import ChangeInputTypeButton from "./ChangeInputTypeButton";
-import { useVoiceCapture } from "./useVoiceCapture";
+import { isRetryUnavailable, useVoiceCapture, wasNotRecording } from "./useVoiceCapture";
 import { isTranscriptionCancelled, isTransientTranscriptionError } from "./transcription";
 import { MicButton, MicPermissionDenied } from "./MicButton";
+import { micToggleLocked, type MicGate } from "./micGate";
 import { RecordingWarnings, TextComposer, useRecordingWarnings } from "./RecordingWarnings";
 import type { CoachResponseOutcome } from "@components/chat/useChatSession";
 
 const TRANSCRIBING = "Transcribing…";
+
+/** Controls that take Space (or Escape) themselves: the mic shortcut
+ * must not steal the key from them. Cancelling a button's Space keydown
+ * also cancels its click. */
+const INTERACTIVE_TARGET = [
+	"button",
+	"a[href]",
+	"summary",
+	"audio",
+	"video",
+	"dialog",
+	"[role=dialog]",
+	"[role=button]",
+	"[role=link]",
+	"[role=switch]",
+	"[role=checkbox]",
+	"[role=radio]",
+	"[role=tab]",
+	"[role=menuitem]",
+	"[role=option]",
+	"[role=slider]"
+].join(",");
 
 interface RecordButtonProps {
 	isRecording: boolean;
@@ -23,6 +44,9 @@ interface RecordButtonProps {
 	modelLoading?: boolean;
 	/** non-undefined: the mic is unusable (e.g. no speech model), reason shown */
 	micBlockedReason?: string;
+	/** the block is a passing one (something is still loading): it must
+	 * not switch the recorder to typing */
+	micBlockedTransient?: boolean;
 	/** non-undefined: typed sends would only fail, reason shown */
 	sendBlockedReason?: string;
 	conversationState: ConversationState;
@@ -40,6 +64,7 @@ function RecordButton({
 	isDisabledOverride,
 	modelLoading = false,
 	micBlockedReason,
+	micBlockedTransient = false,
 	sendBlockedReason,
 	conversationState,
 	setIsRecording,
@@ -51,15 +76,17 @@ function RecordButton({
 	isCompressed
 }: RecordButtonProps) {
 	const readyToSend = conversationState === CONVERSATION_STATE.ReadyToSendUserTranscript;
-	// remembered across sessions; text is the sane default when the mic
-	// cannot be used at all
-	const [isTextInput, setIsTextInput] = useState(
-		() => getInputMode() === "text" || Boolean(micBlockedReason)
-	);
+	// the stored preference, read once; a choice made in this session
+	// wins over it and over the blocked-mic default below
+	const [storedTextMode] = useState(() => getInputMode() === "text");
+	const [chosenMode, setChosenMode] = useState<"text" | "voice" | null>(null);
 	const [userTextInput, setUserTextInput] = useState("");
 	const context = useContext(AppContext);
 	const { warningType, setWarningType, errorMessage, setErrorMessage, dismiss } =
 		useRecordingWarnings();
+	/** the failed transcription's recording is still held by the backend
+	 * and worth another attempt */
+	const [canRetryTranscription, setCanRetryTranscription] = useState(false);
 	/** text of the visually hidden live region (screen readers only; the
 	 * visible recording timer is aria-live="off" so it doesn't chatter) */
 	const [announcement, setAnnouncement] = useState("");
@@ -73,139 +100,159 @@ function RecordButton({
 
 	// one-shot guard so the coach response fires once per ReadyToSend
 	const respondedRef = useRef(false);
-	// a transcription (or its retry) can settle after the chat is gone:
-	// ignore it then instead of feeding a conversation nobody sees
-	const mountedRef = useRef(true);
-	useEffect(() => {
-		mountedRef.current = true;
-		return () => {
-			mountedRef.current = false;
-		};
-	}, []);
-	const unmountSignal = useUnmountSignal();
 
-	const handleError = (error: unknown): void => {
-		// a cancel from the combined stop+transcribe: the UI is already
-		// back at idle, and a banner for a button the person pressed
-		// would be noise
-		if (isTranscriptionCancelled(error)) {
-			updateTranscribing(false);
-			setAnnouncement((current) => (current === TRANSCRIBING ? "" : current));
-			return;
-		}
+	const showError = (message: string): void => {
+		setErrorMessage(message);
+		setWarningType("error");
+	};
+
+	/** an error banner belongs to the attempt that produced it: a new
+	 * attempt (recording, retry, typed message) starts without it */
+	const clearWarnings = (): void => {
+		dismiss();
+		setCanRetryTranscription(false);
+	};
+
+	const reportError = (error: unknown): void => {
+		console.error("recording/transcription failed", error);
+		const described = describeError(error);
+		showError(
+			described.action ? `${described.message} ${described.action}` : described.message
+		);
+	};
+
+	const handleStartError = (error: unknown): void => {
+		// nothing is being transcribed, and the session must not go on
+		// believing a recording is running
+		updateTranscribing(false);
+		setCanRetryTranscription(false);
+		reportError(error);
+	};
+
+	const handleTranscriptionError = (error: unknown): void => {
 		updateTranscribing(false);
 		// the error itself is announced by the role="alert" banner; only
 		// retract a stale "Transcribing…"
 		setAnnouncement((current) => (current === TRANSCRIBING ? "" : current));
-		console.error("recording/transcription failed", error);
-		const described = describeError(error);
-		setErrorMessage(
-			described.action ? `${described.message} ${described.action}` : described.message
+		setCanRetryTranscription(false);
+		// a cancel: the UI is already back at idle, and a banner for a
+		// button the person pressed would be noise
+		if (isTranscriptionCancelled(error)) return;
+		if (wasNotRecording(error)) {
+			// the capture was already gone (the page was left and came
+			// back, or the device was released underneath us): the raw
+			// "not recording" explains nothing
+			console.error("the recording had already stopped", error);
+			showError("The recording had already stopped, so nothing was captured. Try again.");
+			return;
+		}
+		// The backend keeps the audio of a failed transcription: offer
+		// to run it again when another attempt can succeed (the endpoint
+		// hiccupped, the model was still loading) instead of making the
+		// person say it all once more.
+		setCanRetryTranscription(
+			isTransientTranscriptionError(error) && !isRetryUnavailable(error)
 		);
-		setWarningType("error");
+		reportError(error);
 	};
 
-	const handleStopError = (error: unknown): void => {
-		console.error("failed to stop the microphone", error);
-		updateTranscribing(false);
-		setErrorMessage(
-			"Couldn't stop the microphone - try again. If it stays on, restart the app."
-		);
-		setWarningType("error");
-	};
-
-	/** Everything after the transcript exists: shared by the two-call
-	 * path (stop -> transcribe, with its retry) and the one-shot stop
-	 * (which already did the transcription). */
 	const handleTranscript = (transcript: string): void => {
 		setAnnouncement("");
+		setCanRetryTranscription(false);
 		// silence or noise: there is nothing to send, and an empty
 		// user message would only confuse the coach
 		if (!transcript.trim()) {
 			updateTranscribing(false);
-			setErrorMessage("No speech was heard. Try again, or type your message.");
-			setWarningType("error");
+			showError("No speech was heard. Try again, or type your message.");
 			return;
 		}
+		// an earlier attempt's error is settled by this success (the
+		// time-limit notice stays: it explains this very message)
+		if (warningType === "error") dismiss();
+		// The message first, then "transcription over": the parent tells
+		// a spoken message from a typed one by the transcription still
+		// being open when the message arrives.
 		onTranscript(transcript);
 		updateTranscribing(false);
 	};
 
-	const handleTranscriptError = (error: unknown): void => {
-		// a user cancel: the UI already returned to idle, and an
-		// error banner for a button the person pressed would be noise
-		if (isTranscriptionCancelled(error)) {
-			updateTranscribing(false);
-			setAnnouncement("");
-			return;
-		}
-		handleError(error);
-	};
-
-	const generateTranscript = (blobby: Blob): void => {
+	const handleTranscribing = (): void => {
 		updateTranscribing(true);
 		setAnnouncement(TRANSCRIBING);
-		// Transient transport hiccups deserve one retry; configuration
-		// and input problems ("no model downloaded", bad audio) never fix
-		// themselves. Unmounting cancels a pending retry.
-		callApiWithRetry(
-			() => transcribeApi(blobby),
-			1,
-			isTransientTranscriptionError,
-			unmountSignal()
-		)
-			.then((transcript) => {
-				if (!mountedRef.current) return;
-				handleTranscript(transcript);
-			})
-			.catch((error: unknown) => {
-				if (!mountedRef.current) return;
-				handleTranscriptError(error);
-			});
-	};
-
-	/** Stop waiting for a transcription. The backend poll cancels an
-	 * external request at once and discards a local inference's result
-	 * when it finishes. */
-	const handleCancelTranscription = (): void => {
-		cancelTranscriptionApi().catch((err) =>
-			console.error("failed to cancel the transcription", err)
-		);
-		// release the UI now; the in-flight invoke settles with the
-		// cancellation error handled above
-		updateTranscribing(false);
-		setAnnouncement("");
-	};
-
-	/** The stop call itself transcribes (one round trip), so the
-	 * transcribing state starts the moment the mic stops and the cancel
-	 * affordance covers the whole combined call. */
-	const handleMicToggle = (): void => {
-		if (isRecording) {
-			updateTranscribing(true);
-			setAnnouncement(TRANSCRIBING);
-		}
-		void voice.toggleRecording();
 	};
 
 	const voice = useVoiceCapture({
 		isRecording,
 		setIsRecording,
-		onWavCaptured: generateTranscript,
-		// stop + transcribe in ONE round trip (the WAV bytes never
-		// cross to the webview and back)
-		onStoppedAndTranscribed: (transcript) => {
-			if (!mountedRef.current) return;
-			// the stop call already transcribed: no separate
-			// "Transcribing…" phase to announce
-			handleTranscript(transcript);
-		},
-		onError: handleError,
-		onStopError: handleStopError,
+		// the stop call itself transcribes (one round trip), so the
+		// transcribing state starts the moment the mic stops - by hand
+		// or at the time limit - and the cancel affordance covers the
+		// whole combined call
+		onTranscribing: handleTranscribing,
+		onTranscript: handleTranscript,
+		onTranscriptionError: handleTranscriptionError,
+		onStartError: handleStartError,
 		onTimeLimit: () => setWarningType("timer"),
-		onRecordingChange: (change) =>
-			setAnnouncement(change === "started" ? "Recording started" : "Recording stopped")
+		onRecordingStarted: () => setAnnouncement("Recording started")
 	});
+
+	/** Stop waiting for a transcription. The backend cancels an external
+	 * request at once and discards a local inference's result when it
+	 * finishes; whatever the in-flight call settles with (the cancel
+	 * error, or a transcript that won the race) is ignored. */
+	const handleCancelTranscription = (): void => {
+		voice.abandonTranscription();
+		cancelTranscriptionApi().catch((err) =>
+			console.error("failed to cancel the transcription", err)
+		);
+		updateTranscribing(false);
+		setAnnouncement("");
+	};
+
+	const micGate: MicGate = {
+		isRecording,
+		micStarting: voice.micStarting,
+		isDisabledOverride,
+		modelLoading,
+		micBlockedReason,
+		conversationState
+	};
+	const micLocked = micToggleLocked(micGate);
+
+	const handleMicToggle = (): void => {
+		if (micLocked) return;
+		// a new recording starts clean: the last attempt's error would
+		// otherwise sit there as if this one had failed too
+		if (!isRecording) clearWarnings();
+		void voice.toggleRecording();
+	};
+
+	const handleMicRetry = (): void => {
+		if (micLocked) return;
+		clearWarnings();
+		voice.retryAfterPermissionError();
+	};
+
+	const handleRetryTranscription = (): void => {
+		clearWarnings();
+		void voice.retryTranscription();
+	};
+
+	const handleDismissWarning = (): void => {
+		// dismissing the error is declining the retry: the kept audio
+		// leaves the backend's memory
+		if (canRetryTranscription) voice.discardRetainedRecording();
+		clearWarnings();
+	};
+
+	// Text is the default when the mic cannot be used at all - decided
+	// while rendering, not once at mount: the lasting reasons (no speech
+	// model) arrive after the first render, and the passing ones (a
+	// draft still loading) are gone moments later. Never while the mic
+	// is live: switching would unmount the only stop button.
+	const micUnusable =
+		Boolean(micBlockedReason) && !micBlockedTransient && !isRecording && !voice.micStarting;
+	const isTextInput = chosenMode !== null ? chosenMode === "text" : storedTextMode || micUnusable;
 
 	// Keyboard: Space toggles the mic with the same guards as the click
 	// (and only when no field has focus - typing a space must stay
@@ -217,12 +264,8 @@ function RecordButton({
 	const keydownStateRef = useRef({
 		isTranscribing: isTranscribingLocal,
 		isTextInput,
-		isDisabledOverride,
-		modelLoading,
-		micBlockedReason,
-		micStarting: voice.micStarting,
+		micLocked,
 		micPermissionDenied: voice.micPermissionDenied,
-		conversationState,
 		handleCancelTranscription,
 		handleMicToggle
 	});
@@ -232,26 +275,25 @@ function RecordButton({
 		keydownStateRef.current = {
 			isTranscribing: isTranscribingLocal,
 			isTextInput,
-			isDisabledOverride,
-			modelLoading,
-			micBlockedReason,
-			micStarting: voice.micStarting,
+			micLocked,
 			micPermissionDenied: voice.micPermissionDenied,
-			conversationState,
 			handleCancelTranscription,
 			handleMicToggle
 		};
 	});
 	useEffect(() => {
 		const onKeyDown = (event: KeyboardEvent): void => {
+			// something else already acted on this key (a dialog closing
+			// on Escape, a widget handling Space)
+			if (event.defaultPrevented) return;
 			const state = keydownStateRef.current;
-			const target = event.target as HTMLElement | null;
-			const tag = target?.tagName?.toLowerCase();
+			const target = event.target instanceof Element ? event.target : null;
+			const tag = target?.tagName.toLowerCase();
 			const inField =
 				tag === "input" ||
 				tag === "textarea" ||
 				tag === "select" ||
-				target?.isContentEditable === true;
+				(target instanceof HTMLElement && target.isContentEditable);
 			if (event.key === "Escape") {
 				if (state.isTranscribing && !inField) {
 					event.preventDefault();
@@ -260,18 +302,17 @@ function RecordButton({
 				return;
 			}
 			if (event.key !== " " || inField) return;
+			// a held key auto-repeats: without this the repeat stops the
+			// recording the first keydown started. Chords (Ctrl+Space,
+			// Cmd+Space, Alt+Space) belong to the OS or other shortcuts.
+			if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+			// a focused button, link or other control takes Space itself
+			// (the mic button included: its own click toggles)
+			if (target?.closest(INTERACTIVE_TARGET)) return;
 			// not in typing mode: the mic button is not rendered there,
 			// so a capture started from the keyboard would run with
 			// nothing on screen showing it or able to stop it
-			const micUsable =
-				!state.isTextInput &&
-				!state.isDisabledOverride &&
-				!state.modelLoading &&
-				!state.micBlockedReason &&
-				!state.micStarting &&
-				!state.micPermissionDenied &&
-				state.conversationState !== CONVERSATION_STATE.WaitingForCoach &&
-				state.conversationState !== CONVERSATION_STATE.TranscribingUser;
+			const micUsable = !state.isTextInput && !state.micPermissionDenied && !state.micLocked;
 			if (micUsable) {
 				event.preventDefault();
 				state.handleMicToggle();
@@ -305,8 +346,20 @@ function RecordButton({
 		const trimmed = userTextInput.trim();
 		// never overlap generations: one message at a time
 		if (!trimmed || isDisabledOverride || modelLoading || sendBlockedReason) return;
+		// a sent message leaves the last recording's error behind (and
+		// with it the audio kept for a retry)
+		handleDismissWarning();
 		onTranscript(trimmed);
 	}
+
+	// why the last start failed, in its own words: independent of the
+	// banner, whose dismissal must not turn "no microphone found" into
+	// advice about permissions
+	const startErrorMessage = (() => {
+		if (voice.startError === null) return null;
+		const described = describeError(voice.startError);
+		return described.action ? `${described.message} ${described.action}` : described.message;
+	})();
 
 	return (
 		<>
@@ -325,20 +378,16 @@ function RecordButton({
 				/>
 			) : voice.micPermissionDenied ? (
 				<MicPermissionDenied
-					errorMessage={errorMessage}
-					onRetry={voice.retryAfterPermissionError}
+					errorMessage={startErrorMessage}
+					onRetry={handleMicRetry}
+					isDisabled={micLocked}
 					isCompressed={isCompressed}
 				/>
 			) : (
 				<MicButton
 					isRecording={isRecording}
-					isDisabled={
-						Boolean(isDisabledOverride) ||
-						(modelLoading && !isRecording) ||
-						(Boolean(micBlockedReason) && !isRecording)
-					}
+					isDisabled={micLocked}
 					micStarting={voice.micStarting}
-					conversationState={conversationState}
 					elapsedSeconds={time}
 					status={
 						micBlockedReason && !isRecording
@@ -366,7 +415,8 @@ function RecordButton({
 			<RecordingWarnings
 				warningType={warningType}
 				errorMessage={errorMessage}
-				onDismiss={dismiss}
+				onDismiss={handleDismissWarning}
+				onRetry={canRetryTranscription ? handleRetryTranscription : undefined}
 				secondsRemaining={voice.secondsRemaining - time}
 				isRecording={isRecording}
 			/>
@@ -377,9 +427,9 @@ function RecordButton({
 				<ChangeInputTypeButton
 					isTextInput={isTextInput}
 					onToggle={() => {
-						const next = !isTextInput;
-						setIsTextInput(next);
-						setInputMode(next ? "text" : "voice");
+						const next = isTextInput ? "voice" : "text";
+						setChosenMode(next);
+						setInputMode(next);
 					}}
 				/>
 			)}

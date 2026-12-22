@@ -26,6 +26,10 @@ export function TextComposer({
 		// Enter sends; Shift+Enter inserts a newline (the field is a
 		// multi-line textarea, so users expect both)
 		if (event.key === "Enter" && !event.shiftKey) {
+			// the Enter that commits an input-method candidate (Japanese,
+			// Chinese, Korean) is not a send. keyCode 229 covers WebKit,
+			// which reports isComposing false on the committing keydown.
+			if (event.nativeEvent.isComposing || event.keyCode === 229) return;
 			// Cmd/Ctrl+Enter on an empty field is not a send: leave it
 			// unhandled for the chat's finish shortcut. With text in the
 			// field the chord sends it (and marks the event handled, so
@@ -83,12 +87,16 @@ export function RecordingWarnings({
 	warningType,
 	errorMessage,
 	onDismiss,
+	onRetry,
 	secondsRemaining,
 	isRecording
 }: {
 	warningType: string | null;
 	errorMessage: string | null;
 	onDismiss: () => void;
+	/** given when the failed transcription's recording is still held and
+	 * can be transcribed again */
+	onRetry?: () => void;
 	secondsRemaining: number;
 	isRecording: boolean;
 }) {
@@ -102,6 +110,15 @@ export function RecordingWarnings({
 								"An error occurred while transcribing. Please try again.")
 							: "You hit the 4-minute limit for one recording. It's being transcribed now — keep going in your next message."}
 					</p>
+					{warningType === "error" && onRetry && (
+						<button
+							type="button"
+							className="text-sm font-semibold underline hover:no-underline px-2 shrink-0"
+							onClick={onRetry}
+						>
+							Try again
+						</button>
+					)}
 					<button
 						className="text-white/80 hover:text-white text-lg font-bold px-2 shrink-0"
 						aria-label="dismiss message"

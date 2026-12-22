@@ -1,98 +1,132 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { invokeCommand } from "@src/tauri/invoke";
 
 /**
- * Rust-side voice capture lifecycle: start/stop cpal, the max-duration
- * auto-stop timer, and the unmount cleanup that must never leak the
- * microphone. All the mic logic that used to live inline in
- * RecordButton, extracted so the component tree only renders.
+ * Rust-side voice capture lifecycle: start cpal, stop + transcribe in
+ * one round trip, the max-duration auto-stop timer, and the unmount
+ * cleanup that must never leak the microphone. All the mic logic that
+ * used to live inline in RecordButton, extracted so the component tree
+ * only renders.
+ *
+ * Phases: starting (`micStarting`) -> recording (`isRecording`) ->
+ * transcribing (reported through `onTranscribing`, ended by exactly one
+ * of `onTranscript` / `onTranscriptionError`, or by nothing at all once
+ * the attempt was abandoned). `isRecording` is true only while the
+ * microphone is really capturing: it is set after the start resolved
+ * and cleared the moment a stop is issued, so the timer, the stop
+ * button and the time-limit countdown never outlive the capture.
  */
 
-// Exact Rust-side error strings from src-tauri/src/voice.rs
-// stop_capture. "not recording" = idempotent already-stopped; "no
-// audio captured" = the device was ALREADY released (stop_capture
-// drops the stream before WAV encoding). Both mean there is nothing
-// left to stop, so the UI returns to idle instead of a retry that can
-// never succeed; real stop failures keep the retry UI. A typed IPC
-// error enum was considered and deferred - these strings are the
-// contract and are pinned by Rust tests in voice.rs.
-const NOT_RECORDING = "not recording";
-const NO_AUDIO_CAPTURED = "no audio captured";
+// Exact Rust-side error string from src-tauri/src/voice.rs
+// stop_capture: there was no capture to stop (already stopped, or
+// abandoned natively on a page swap). A typed IPC error enum was
+// considered and deferred - the string is the contract and is pinned by
+// Rust tests in voice.rs.
+export const NOT_RECORDING = "not recording";
 
-function wasAlreadyReleased(error: unknown): boolean {
-	const message =
-		typeof error === "string"
-			? error
-			: ((error as { message?: unknown } | null)?.message ?? error);
-	return message === NOT_RECORDING || message === NO_AUDIO_CAPTURED;
+// The backend keeps a recording whose transcription failed
+// (commands/ai.rs RETAINED_CAPTURE) so it can be transcribed again
+// instead of spoken again. Invoked by name: the two commands are not in
+// the typed COMMANDS map yet.
+const RETRY_LAST_TRANSCRIPTION = "retry_last_transcription";
+const DISCARD_LAST_TRANSCRIPTION = "discard_last_transcription";
+
+function errorText(error: unknown): string {
+	if (typeof error === "string") return error;
+	const message = (error as { message?: unknown } | null)?.message;
+	return typeof message === "string" ? message : String(error);
+}
+
+/** The stop found no capture: there is nothing to transcribe or retry. */
+export function wasNotRecording(error: unknown): boolean {
+	return errorText(error) === NOT_RECORDING;
+}
+
+/** The retry command itself is unavailable (a backend that does not
+ * register it): offering the retry again could never succeed. */
+export function isRetryUnavailable(error: unknown): boolean {
+	return errorText(error).includes(RETRY_LAST_TRANSCRIPTION);
 }
 
 export function useVoiceCapture(options: {
 	isRecording: boolean;
 	setIsRecording: (recording: boolean) => void;
-	onWavCaptured: (wav: Blob) => void;
-	/** the capture stopped with audio to use; when given, the stop call
-	 * also transcribes in one round trip (the WAV bytes never cross to
-	 * the webview and back) and this receives the transcript */
-	onStoppedAndTranscribed?: (transcript: string) => void;
-	onError: (error: unknown) => void;
-	onStopError: (error: unknown) => void;
+	/** the microphone stopped (by hand or at the time limit) or a retry
+	 * began: a transcription is now running */
+	onTranscribing: () => void;
+	/** the running transcription finished with this text */
+	onTranscript: (transcript: string) => void;
+	/** the running transcription failed (including a backend cancel) */
+	onTranscriptionError: (error: unknown) => void;
+	/** the microphone could not be started */
+	onStartError: (error: unknown) => void;
 	onTimeLimit: () => void;
-	/** the capture actually started / stopped (for announcements) */
-	onRecordingChange?: (change: "started" | "stopped") => void;
+	/** the capture actually started (for announcements) */
+	onRecordingStarted?: () => void;
 	maxDurationMs?: number;
 }) {
 	const {
 		isRecording,
 		setIsRecording,
-		onWavCaptured,
-		onStoppedAndTranscribed,
-		onError,
-		onStopError,
+		onTranscribing,
+		onTranscript,
+		onTranscriptionError,
+		onStartError,
 		onTimeLimit,
-		onRecordingChange,
+		onRecordingStarted,
 		maxDurationMs = 240_000
 	} = options;
 
 	const [status, setStatus] = useState("idle");
 	const [micStarting, setMicStarting] = useState(false);
 	const [micPermissionDenied, setMicPermissionDenied] = useState(false);
+	/** why the last start failed; kept here (not in the dismissible
+	 * banner) so the inline explanation survives closing the banner */
+	const [startError, setStartError] = useState<unknown>(null);
 
 	// Refs so the unmount cleanup always sees the live values.
 	const timerRef = useRef<number | null>(null);
 	const activeRecordingRef = useRef(false);
+	const startingRef = useRef(false);
 	const mountedRef = useRef(true);
 	// set by page teardown, so a start that resolves afterwards
 	// releases the mic instead of arming the timer on a page that is
 	// already going away
 	const tornDownRef = useRef(false);
+	// the transcription whose outcome is still wanted: bumped by every
+	// new attempt and by abandonTranscription, so a result or error that
+	// settles for an older (cancelled) attempt is dropped
+	const attemptRef = useRef(0);
 	// keep the latest callbacks reachable from the timer/unmount closures
 	const callbacksRef = useRef({
-		onWavCaptured,
-		onStoppedAndTranscribed,
-		onError,
-		onStopError,
+		setIsRecording,
+		onTranscribing,
+		onTranscript,
+		onTranscriptionError,
+		onStartError,
 		onTimeLimit,
-		onRecordingChange
+		onRecordingStarted
 	});
 	useEffect(() => {
 		callbacksRef.current = {
-			onWavCaptured,
-			onStoppedAndTranscribed,
-			onError,
-			onStopError,
+			setIsRecording,
+			onTranscribing,
+			onTranscript,
+			onTranscriptionError,
+			onStartError,
 			onTimeLimit,
-			onRecordingChange
+			onRecordingStarted
 		};
 	});
 
 	// Shared teardown for pagehide and React unmount. Idempotent: the
 	// active flag flips before the stop is fired, so pagehide + unmount
 	// (either order, or twice) never double-stop. The stop's WAV bytes
-	// are discarded - never onWavCaptured from teardown, a dying page
-	// must not kick off a transcription. Native abandonment in voice.rs
-	// (wired to page load / window destroy / app exit) is the backstop
-	// for when this JS never runs at all.
+	// are discarded - a dying page must not kick off a transcription.
+	// Native abandonment in voice.rs (wired to page load / window
+	// destroy / app exit) is the backstop for when this JS never runs at
+	// all.
 	const teardownRecording = useCallback(() => {
 		tornDownRef.current = true;
 		if (timerRef.current !== null) {
@@ -127,134 +161,131 @@ export function useVoiceCapture(options: {
 		return () => window.removeEventListener("pagehide", onPageHide);
 	}, [teardownRecording]);
 
-	const stopWavCapture = useCallback(async (): Promise<void> => {
-		if (callbacksRef.current.onStoppedAndTranscribed) {
-			// one round trip: the stop and the transcription complete
-			// together. The caller already announced "Transcribing…" when
-			// the stop began (that is the honest state for the whole
-			// call), so no separate "stopped" announcement here. A
-			// rejection is a TRANSCRIPTION failure (including a cancel),
-			// not a stop failure: route it to onError so it gets the
-			// transcription error handling, not the retry-stop UI.
-			activeRecordingRef.current = false;
-			const result = await invokeCommand("stopAndTranscribe").catch((error: unknown) => {
-				callbacksRef.current.onError(error);
-				return null;
-			});
-			if (result !== null) {
-				callbacksRef.current.onStoppedAndTranscribed?.(result.transcript);
+	/** Run one transcription attempt and report its outcome - unless the
+	 * recorder is gone or the attempt was abandoned meanwhile (a
+	 * transcript nobody is waiting for must not reach the chat). */
+	const runTranscription = useCallback(
+		async (transcribe: () => Promise<{ transcript: string }>): Promise<void> => {
+			const attempt = ++attemptRef.current;
+			const wanted = () => mountedRef.current && attemptRef.current === attempt;
+			callbacksRef.current.onTranscribing();
+			try {
+				const result = await transcribe();
+				if (wanted()) callbacksRef.current.onTranscript(result.transcript);
+			} catch (error) {
+				if (wanted()) callbacksRef.current.onTranscriptionError(error);
 			}
-			return;
+		},
+		[]
+	);
+
+	/** Stop the microphone and transcribe in ONE round trip (the WAV
+	 * bytes never cross to the webview and back). The single stop path:
+	 * the button, the keyboard shortcut and the time limit all end here,
+	 * so they cannot drift apart. The recording state ends the moment
+	 * the stop is issued - the call itself resolves only when the
+	 * transcription is done, and the mic is not live for any of that. A
+	 * rejection is a TRANSCRIPTION failure (including a cancel): the
+	 * backend releases the device before anything can fail. */
+	const stopAndTranscribe = useCallback(async (): Promise<void> => {
+		if (timerRef.current !== null) {
+			clearTimeout(timerRef.current);
+			timerRef.current = null;
 		}
-		const wav = await invokeCommand("stopVoiceCapture");
-		// Only clear the flag once the Rust side has actually stopped:
-		// clearing first would make the unmount cleanup skip the stop and
-		// leave cpal capturing forever.
+		callbacksRef.current.setIsRecording(false);
+		setStatus("idle");
+		// already stopped (a second stop, or the page teardown released
+		// the device): nothing to send to the backend
+		if (!activeRecordingRef.current) return;
 		activeRecordingRef.current = false;
-		// before the WAV handoff, which may announce the transcription
-		callbacksRef.current.onRecordingChange?.("stopped");
-		if (!wav || wav.byteLength <= 44) {
-			callbacksRef.current.onError(NO_AUDIO_CAPTURED);
-			return;
-		}
-		callbacksRef.current.onWavCaptured(new Blob([wav], { type: "audio/wav" }));
-	}, []);
+		await runTranscription(() => invokeCommand("stopAndTranscribe"));
+	}, [runTranscription]);
 
 	const toggleRecording = useCallback(async (): Promise<void> => {
 		if (isRecording) {
-			if (timerRef.current !== null) {
-				clearTimeout(timerRef.current);
-			}
-			setStatus("stopping mic...");
-			try {
-				await stopWavCapture();
-				setIsRecording(false);
-				setStatus("idle");
-			} catch (error) {
-				if (wasAlreadyReleased(error)) {
-					// The device is already released - "not recording"
-					// (already stopped, idempotent) or "no audio
-					// captured" (stream dropped before WAV encoding).
-					// Return to idle and report it: staying in "try
-					// stopping again" can never succeed against an
-					// already-stopped device.
-					activeRecordingRef.current = false;
-					setIsRecording(false);
-					setStatus("idle");
-					callbacksRef.current.onError(error);
-					return;
-				}
-				// The stop failed: the mic may still be running, so keep
-				// the recording state (the button offers to stop again and
-				// the unmount cleanup still fires) and say what happened.
-				setStatus("couldn't stop the mic - try again");
-				callbacksRef.current.onStopError(error);
-			}
-		} else {
-			setStatus("starting mic...");
-			// flip immediately - the first start in a session can take a
-			// moment (CoreAudio device init), and the button should respond
-			// instantly; reverted if the mic can't start
-			setIsRecording(true);
-			setMicStarting(true);
-			// a fresh recording clears any earlier teardown state
-			tornDownRef.current = false;
-			try {
-				await invokeCommand("startVoiceCapture");
-				if (!mountedRef.current || tornDownRef.current) {
-					// unmounted or the page began going away while the
-					// start was in flight: cleanup already ran and saw
-					// no active recording, so release the mic now
-					// instead of arming the 4-minute timer
-					invokeCommand("stopVoiceCapture").catch(() => {});
-					return;
-				}
-				activeRecordingRef.current = true;
-				const timeout = window.setTimeout(() => {
-					callbacksRef.current.onTimeLimit();
-					stopWavCapture()
-						.then(() => setIsRecording(false))
-						.catch((error) => {
-							if (wasAlreadyReleased(error)) {
-								// already released (see toggleRecording):
-								// back to idle and reported, not stuck
-								// in "recording"
-								setIsRecording(false);
-								setStatus("idle");
-								callbacksRef.current.onError(error);
-							} else {
-								callbacksRef.current.onStopError(error);
-							}
-						});
-				}, maxDurationMs);
-				timerRef.current = timeout;
-				setStatus("recording");
-				callbacksRef.current.onRecordingChange?.("started");
-			} catch (error) {
-				console.error("Error accessing microphone:", error);
-				setIsRecording(false);
-				setStatus("idle");
-				setMicPermissionDenied(true);
-				// surface the raw error through onError (it sets the
-				// permission-denied UI's message)
-				callbacksRef.current.onError(error);
-			} finally {
-				setMicStarting(false);
-			}
+			await stopAndTranscribe();
+			return;
 		}
-	}, [isRecording, setIsRecording, stopWavCapture, maxDurationMs]);
+		// one start at a time: a second press while the device opens
+		// must not open it twice
+		if (startingRef.current) return;
+		startingRef.current = true;
+		setStatus("starting mic...");
+		setMicStarting(true);
+		// a fresh recording clears any earlier teardown state
+		tornDownRef.current = false;
+		try {
+			await invokeCommand("startVoiceCapture");
+			if (!mountedRef.current || tornDownRef.current) {
+				// unmounted or the page began going away while the
+				// start was in flight: cleanup already ran and saw
+				// no active recording, so release the mic now
+				// instead of arming the 4-minute timer
+				invokeCommand("stopVoiceCapture").catch(() => {});
+				return;
+			}
+			activeRecordingRef.current = true;
+			timerRef.current = window.setTimeout(() => {
+				timerRef.current = null;
+				callbacksRef.current.onTimeLimit();
+				void stopAndTranscribe();
+			}, maxDurationMs);
+			// only now: the first start in a session can take a moment
+			// (CoreAudio device init), and a "recording" readout and
+			// running clock before the device captures would invite
+			// words that are never recorded (the spinner covers the
+			// wait)
+			callbacksRef.current.setIsRecording(true);
+			setStartError(null);
+			setStatus("recording");
+			callbacksRef.current.onRecordingStarted?.();
+		} catch (error) {
+			console.error("Error accessing microphone:", error);
+			setStatus("idle");
+			setMicPermissionDenied(true);
+			setStartError(error);
+			callbacksRef.current.onStartError(error);
+		} finally {
+			startingRef.current = false;
+			setMicStarting(false);
+		}
+	}, [isRecording, stopAndTranscribe, maxDurationMs]);
 
 	const retryAfterPermissionError = useCallback(() => {
 		setMicPermissionDenied(false);
 		void toggleRecording();
 	}, [toggleRecording]);
 
+	/** Transcribe the recording the backend kept after a failed
+	 * transcription once more. */
+	const retryTranscription = useCallback(
+		(): Promise<void> =>
+			runTranscription(() => invoke<{ transcript: string }>(RETRY_LAST_TRANSCRIPTION)),
+		[runTranscription]
+	);
+
+	/** Stop caring about the running transcription (the user cancelled
+	 * it): whatever it settles with later is ignored. */
+	const abandonTranscription = useCallback(() => {
+		attemptRef.current += 1;
+	}, []);
+
+	/** Drop the recording kept for a retry (best effort: a new recording
+	 * supersedes it anyway). */
+	const discardRetainedRecording = useCallback(() => {
+		invoke(DISCARD_LAST_TRANSCRIPTION).catch(() => {});
+	}, []);
+
 	return {
 		status,
 		micStarting,
 		micPermissionDenied,
+		startError,
 		toggleRecording,
 		retryAfterPermissionError,
+		retryTranscription,
+		abandonTranscription,
+		discardRetainedRecording,
 		secondsRemaining: maxDurationMs / 1000
 	};
 }

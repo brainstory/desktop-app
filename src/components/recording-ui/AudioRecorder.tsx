@@ -32,6 +32,9 @@ interface AudioRecorderProps {
 	modelLoading?: boolean;
 	/** non-undefined: the mic is unusable, with this reason shown */
 	micBlockedReason?: string;
+	/** the mic block is a passing one (still loading), not a reason to
+	 * fall back to typing */
+	micBlockedTransient?: boolean;
 	/** non-undefined: typed sends are locked, with this reason shown */
 	sendBlockedReason?: string;
 	conversationState: ConversationState;
@@ -46,6 +49,7 @@ const AudioRecorder = ({
 	isDisabled,
 	modelLoading = false,
 	micBlockedReason,
+	micBlockedTransient,
 	sendBlockedReason,
 	conversationState,
 	getCoachResponse,
@@ -106,6 +110,7 @@ const AudioRecorder = ({
 					}
 					modelLoading={modelLoading}
 					micBlockedReason={micBlockedReason}
+					micBlockedTransient={micBlockedTransient}
 					sendBlockedReason={sendBlockedReason}
 					conversationState={conversationState}
 					setIsRecording={setIsRunning}
