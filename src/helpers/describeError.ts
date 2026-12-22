@@ -26,6 +26,42 @@ export interface DescribedError {
 	action?: string;
 }
 
+/** What providers say when a prompt does not fit their window. The same
+ * phrases as src-tauri/src/llm/external.rs is_context_overflow; the IPC
+ * contract test checks that every one of those is recognised here. */
+const PROVIDER_OVERFLOW_PHRASES = [
+	"context length",
+	"context_length",
+	"context window",
+	"context size",
+	"context overflow",
+	"maximum context",
+	"exceeds the context",
+	"exceed the context",
+	"exceeds the available context",
+	"too many tokens",
+	"too many input tokens",
+	"prompt is too long",
+	"prompt too long",
+	"input is too long",
+	"reduce the length"
+];
+
+/** Whether the prompt did not fit: the backend's own refusal, or a
+ * provider's. The wider phrases count only in a 400, as in the backend:
+ * "too many tokens" in a 429 is a rate limit. */
+function isContextOverflow(raw: string): boolean {
+	const lower = raw.toLowerCase();
+	return (
+		lower.includes("too long for the current context window") ||
+		// also an error object inside a 200 response, which carries no status
+		lower.includes("context length") ||
+		lower.includes("exceeds the context") ||
+		(lower.includes("external endpoint error (400):") &&
+			PROVIDER_OVERFLOW_PHRASES.some((phrase) => lower.includes(phrase)))
+	);
+}
+
 /**
  * Friendly copy for known backend error shapes, with an action the user
  * can take. Unknown errors fall back to the raw (normalized) message.
@@ -80,11 +116,7 @@ export function describeError(error: unknown): DescribedError {
 	// Before the external-endpoint check: a provider reports an overflow
 	// as "external endpoint error (400): ...maximum context length...",
 	// and the URL and key are not what needs changing then.
-	if (
-		raw.includes("too long for the current context window") ||
-		raw.includes("context length") ||
-		raw.includes("exceeds the context")
-	) {
+	if (isContextOverflow(raw)) {
 		return {
 			kind: "context-too-large",
 			message: "This conversation or idea is longer than the model's context window.",
@@ -149,9 +181,10 @@ export function describeError(error: unknown): DescribedError {
 	}
 	// The local engine does not say "out of memory" itself: llama.cpp
 	// logs the allocation failure and the wrapper only reports that no
-	// context came back ("failed to create context: null reference from
-	// llama.cpp") or the decode status (-2 is ggml's allocation failure).
-	if (raw.includes("failed to create context") || /Decode Error -2\b/.test(raw)) {
+	// context came back ("failed to create a 32768-token context for ..."
+	// while loading, "failed to create context: ..." when rebuilding it)
+	// or the decode status (-2 is ggml's allocation failure).
+	if (/failed to create (?:a \d+-token )?context/.test(raw) || /Decode Error -2\b/.test(raw)) {
 		return {
 			kind: "out-of-memory",
 			message: "The AI model could not get the memory it needs to run.",

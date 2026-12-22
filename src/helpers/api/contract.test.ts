@@ -4,6 +4,7 @@ import { dirname, resolve } from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { isTranscriptChangedError } from "./idea";
+import { describeError } from "@helpers/describeError";
 import { isModerationError, MODERATION_ERROR_PREFIX } from "@helpers/helpers";
 
 /**
@@ -308,6 +309,21 @@ describe("frontend <-> rust IPC contract", () => {
 		expect(rustMessage, "llm.rs no longer defines MODERATION_ERROR").toBeDefined();
 		expect(rustMessage!.startsWith(MODERATION_ERROR_PREFIX)).toBe(true);
 		expect(isModerationError(rustMessage)).toBe(true);
+	});
+
+	it("every provider overflow phrase Rust retries on is described as an overflow", () => {
+		const llm = readFileSync(resolve(repoRoot, "src-tauri/src/llm/external.rs"), "utf8");
+		const list = llm.match(/fn is_context_overflow\([^{]*\{[^[]*\[([^\]]*)\]/)?.[1] ?? "";
+		const phrases = [...list.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+		expect(phrases, "is_context_overflow no longer lists its phrases").toContain(
+			"prompt is too long"
+		);
+		const missed = phrases.filter(
+			(phrase) =>
+				describeError(`external endpoint error (400): ${phrase}`).kind !==
+				"context-too-large"
+		);
+		expect(missed).toEqual([]);
 	});
 
 	it("the Rust refusal of an outdated finishing save is recognised", () => {

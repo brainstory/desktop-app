@@ -60,6 +60,25 @@ describe("describeError", () => {
 		expect(d.action).not.toMatch(/key/);
 	});
 
+	it.each([
+		// llama.cpp server, OpenAI-style code, Anthropic-style, capitalised
+		"the request exceeds the available context size, try increasing it",
+		'{"error":{"code":"context_length_exceeded"}}',
+		"prompt is too long: 210000 tokens > 200000 maximum",
+		"Input is too long for requested model."
+	])("recognises the provider overflow wording: %s", (body) => {
+		expect(describeError(`external endpoint error (400): ${body}`).kind).toBe(
+			"context-too-large"
+		);
+	});
+
+	it.each([
+		"external endpoint error (429): too many tokens per minute",
+		"external endpoint error (400): Unsupported parameter: 'max_tokens' is not supported with this model."
+	])("does not take every mention of tokens for an overflow: %s", (raw) => {
+		expect(describeError(raw).kind).toBe("external-endpoint");
+	});
+
 	it("recognises external speech-to-text failures", () => {
 		// src-tauri/src/stt.rs transcribe_external
 		for (const raw of [
@@ -78,6 +97,7 @@ describe("describeError", () => {
 	it("explains the local engine's allocation failures as a memory problem", () => {
 		// what src-tauri/src/llm/local.rs really returns (llama-cpp-2 texts)
 		for (const raw of [
+			"failed to create a 131072-token context for qwen3-4b (null reference from llama.cpp). The context window may be too large for this machine's memory; choose a smaller one under Settings > AI Models.",
 			"failed to create context: null reference from llama.cpp",
 			"prompt decode failed: Decode Error -2: unknown",
 			"decode failed: Decode Error -2: unknown"
