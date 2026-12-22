@@ -2,28 +2,44 @@ use serde_json::json;
 use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
 
+use crate::commands::data::{cap_title, MAX_TITLE_CHARS};
 use crate::commands::{run_blocking, run_blocking_write};
 use crate::reactions::{is_valid_reaction, SharedSectionReaction};
-use crate::types::{IdeaType, ASK_A_DIFFERENT_QUESTION};
+use crate::types::{IdeaItem, IdeaType, ASK_A_DIFFERENT_QUESTION};
 use crate::AppState;
 
 // Trust model: share files are plain JSON the user received however they
 // liked (email, AirDrop, ...). Nothing cryptographically ties a file to an
 // author - a crafted file can claim any author name or share id (which can
-// suppress a later import of the real file as a "duplicate"). That is an
-// accepted property of this peer-to-peer, trust-based flow; the surfaces
-// below still bound file/content sizes so a hostile file can only confuse,
-// not exhaust, the app.
+// get a later import of the real file refused as a different idea with the
+// same id, or - claiming the same author too - replace an imported copy
+// nothing depends on yet). That is an accepted property of this
+// peer-to-peer, trust-based flow; the surfaces below still bound the file
+// and EVERY field taken from it (title, result, author, ids, feedback
+// items, reactions), so a hostile file can only confuse, not exhaust, the
+// app.
 
 /// Largest share file we will read into memory.
 const MAX_SHARE_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// Largest structured feedback document we will store.
 const MAX_STRUCTURED_BYTES: usize = 1024 * 1024;
-/// Longest title accepted from a share file (longer means the file is
-/// hostile, not chatty).
-const MAX_TITLE_CHARS: usize = 200;
-/// Longest result document accepted from a share file.
+/// Longest result document a share file may carry (checked on export
+/// too, so a file this app writes is one it will read). Titles are
+/// bounded by `data::MAX_TITLE_CHARS`: longer means the file is hostile,
+/// not chatty.
 const MAX_RESULT_BYTES: usize = 1024 * 1024;
+/// Longest author name kept from a share file; a longer one is cut. The
+/// name is stored on the row and shown on every library card.
+const MAX_AUTHOR_CHARS: usize = 100;
+/// Longest share id accepted (ours are UUIDs).
+const MAX_SHARE_ID_CHARS: usize = 200;
+/// Most comments a structured feedback document may carry; the rest are
+/// dropped (each one becomes a card beside the idea).
+const MAX_FEEDBACK_ITEMS: usize = 500;
+/// Longest single feedback comment kept from a share file.
+const MAX_FEEDBACK_TEXT_BYTES: usize = 16 * 1024;
+/// Most target-section headings read from a feedback file.
+const MAX_TARGET_SECTIONS: usize = 2000;
 /// Most section reactions a feedback file may carry: every one of the 8
 /// emojis on ~60 sections. More means a hostile file, not a keen reader.
 const MAX_IMPORTED_REACTIONS: usize = 500;
@@ -66,6 +82,15 @@ pub enum SharePayload {
 		/// the feedback author's own reactions on the target idea's
 		/// sections (optional in the file; older files have none)
 		reactions: Vec<SharedSectionReaction>,
+		/// the heading of every section of the target idea as the
+		/// feedback author saw it, in section-index order (index 0 is the
+		/// title slot). The reactions are bare indexes into this list;
+		/// the import uses it to put each one on the section it was
+		/// given to even when the idea was edited since. None in older
+		/// files. (Internal to the file format: not part of the
+		/// generated TypeScript type.)
+		#[ts(skip)]
+		target_sections: Option<Vec<String>>,
 	},
 }
 
@@ -119,6 +144,7 @@ pub fn build_export_payload(author: &str, payload: &SharePayload) -> serde_json:
 			structured_result,
 			created_at,
 			reactions,
+			target_sections,
 		} => {
 			root["kind"] = json!("feedback");
 			root["feedback"] = json!({
@@ -130,6 +156,9 @@ pub fn build_export_payload(author: &str, payload: &SharePayload) -> serde_json:
 				"created_at": created_at,
 				"reactions": reactions,
 			});
+			if let Some(sections) = target_sections {
+				root["feedback"]["target_sections"] = json!(sections);
+			}
 		}
 	}
 	root
@@ -147,6 +176,9 @@ fn parse_created_at(value: Option<&str>) -> Option<String> {
 /// wrongly-typed optional fields fall back to defaults; structural
 /// problems (bad JSON, wrong format, unknown version/kind) are errors.
 pub fn parse_share_payload(raw: &str) -> Result<ParsedShare, String> {
+	// editors on Windows like to prepend a byte-order mark when a file is
+	// re-saved; JSON does not allow one
+	let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
 	let root: serde_json::Value =
 		serde_json::from_str(raw).map_err(|e| format!("not a valid share file: {e}"))?;
 	if root["format"].as_str() != Some(SHARE_FORMAT) {
@@ -166,11 +198,12 @@ pub fn parse_share_payload(raw: &str) -> Result<ParsedShare, String> {
 		}
 		None => return Err("share file is missing its version".into()),
 	}
-	let author = root["author"]
-		.as_str()
-		.filter(|s| !s.is_empty())
-		.unwrap_or("Anonymous")
-		.to_string();
+	let author = cap_author(
+		root["author"]
+			.as_str()
+			.filter(|s| !s.is_empty())
+			.unwrap_or("Anonymous"),
+	);
 	let kind = root["kind"]
 		.as_str()
 		.ok_or_else(|| "share file is missing its kind".to_string())?;
@@ -192,7 +225,7 @@ pub fn parse_share_payload(raw: &str) -> Result<ParsedShare, String> {
 				));
 			}
 			SharePayload::Idea {
-				share_id: idea["share_id"].as_str().unwrap_or("").to_string(),
+				share_id: imported_share_id(&idea["share_id"])?,
 				title: title.to_string(),
 				result: result.to_string(),
 				idea_type: IdeaType::Original,
@@ -204,12 +237,12 @@ pub fn parse_share_payload(raw: &str) -> Result<ParsedShare, String> {
 			let title = feedback["title"].as_str().unwrap_or("");
 			let result = feedback["result"].as_str().unwrap_or("");
 			validate_imported_fields(title, result)?;
+			let target_title = feedback["target_title"].as_str().unwrap_or("");
+			// only ever compared with local titles, which are bounded too
+			validate_imported_fields(target_title, "")?;
 			SharePayload::Feedback {
-				target_share_id: feedback["target_share_id"]
-					.as_str()
-					.unwrap_or("")
-					.to_string(),
-				target_title: feedback["target_title"].as_str().unwrap_or("").to_string(),
+				target_share_id: imported_share_id(&feedback["target_share_id"])?,
+				target_title: target_title.to_string(),
 				title: title.to_string(),
 				result: result.to_string(),
 				// only feedback-contract documents are stored; a malformed
@@ -217,6 +250,7 @@ pub fn parse_share_payload(raw: &str) -> Result<ParsedShare, String> {
 				structured_result: sanitize_structured_feedback(&feedback["structured_result"]),
 				created_at: parse_created_at(feedback["created_at"].as_str()),
 				reactions: parse_reactions(&feedback["reactions"])?,
+				target_sections: parse_target_sections(&feedback["target_sections"]),
 			}
 		}
 		other => return Err(format!("unknown share kind: {other}")),
@@ -233,22 +267,40 @@ pub fn parse_share_payload(raw: &str) -> Result<ParsedShare, String> {
 /// feedback idea still imports. Unusable members are skipped instead so
 /// the valid ones beside them survive; survivors keep their original
 /// order (comment reactions are keyed by index into the stored array, so
-/// a skipped member must never renumber them). Other top-level keys of
-/// a valid document pass through unchanged.
+/// a skipped member must never renumber them).
+///
+/// The file is untrusted, so only what the contract names is kept: the
+/// `feedback_items` key of the document, the three known keys of each
+/// member, at most [`MAX_FEEDBACK_ITEMS`] members (the first ones), and
+/// no comment longer than [`MAX_FEEDBACK_TEXT_BYTES`]. Anything else in
+/// the document is dropped rather than stored.
 fn sanitize_structured_feedback(value: &serde_json::Value) -> Option<serde_json::Value> {
-	let mut doc = value.as_object()?.clone();
-	let items = doc.get("feedback_items")?.as_array()?.clone();
-	doc.insert(
-		"feedback_items".into(),
-		serde_json::Value::Array(
-			items
-				.iter()
-				.filter(|item| is_usable_feedback_item(item))
-				.cloned()
-				.collect(),
-		),
-	);
-	Some(serde_json::Value::Object(doc))
+	const ITEM_KEYS: [&str; 3] = ["oid_heading_text", "matched_spans", "feedback_text"];
+	let items = value.as_object()?.get("feedback_items")?.as_array()?;
+	let usable = items.iter().filter(|item| {
+		is_usable_feedback_item(item)
+			&& item["feedback_text"]
+				.as_str()
+				.is_some_and(|text| text.len() <= MAX_FEEDBACK_TEXT_BYTES)
+	});
+	if usable.clone().count() > MAX_FEEDBACK_ITEMS {
+		log::warn!(
+			"a share file carries more than {MAX_FEEDBACK_ITEMS} feedback comments; keeping the first {MAX_FEEDBACK_ITEMS}"
+		);
+	}
+	let kept: Vec<serde_json::Value> = usable
+		.take(MAX_FEEDBACK_ITEMS)
+		.map(|item| {
+			let mut member = serde_json::Map::new();
+			for key in ITEM_KEYS {
+				if let Some(value) = item.get(key) {
+					member.insert(key.into(), value.clone());
+				}
+			}
+			serde_json::Value::Object(member)
+		})
+		.collect();
+	Some(json!({ "feedback_items": kept }))
 }
 
 /// A structured feedback member is usable when it is an object whose
@@ -308,6 +360,107 @@ fn parse_reactions(value: &serde_json::Value) -> Result<Vec<SharedSectionReactio
 	Ok(reactions)
 }
 
+/// The optional `target_sections` of a feedback file: a list of heading
+/// strings. Anything else (missing, wrongly typed, a non-string member,
+/// an absurd length) reads as "not given", like the other optional
+/// fields, and the reactions then fall back to the plain index check.
+fn parse_target_sections(value: &serde_json::Value) -> Option<Vec<String>> {
+	let entries = value.as_array()?;
+	if entries.len() > MAX_TARGET_SECTIONS {
+		return None;
+	}
+	entries
+		.iter()
+		.map(|entry| entry.as_str().map(str::to_string))
+		.collect()
+}
+
+/// An author name cut to what a library card can show.
+fn cap_author(author: &str) -> String {
+	author.chars().take(MAX_AUTHOR_CHARS).collect()
+}
+
+/// A share id from an untrusted file: a missing or wrongly-typed one
+/// reads as none, an oversized one is a hostile file.
+fn imported_share_id(value: &serde_json::Value) -> Result<String, String> {
+	let id = value.as_str().unwrap_or("");
+	if id.chars().count() > MAX_SHARE_ID_CHARS {
+		return Err(format!(
+			"share file id is too long (limit {MAX_SHARE_ID_CHARS} characters)"
+		));
+	}
+	Ok(id.to_string())
+}
+
+/// The heading of each section of an idea's document, in the order (and
+/// with the title slot at index 0) that section reactions index.
+fn section_headings(idea: &IdeaItem) -> Vec<String> {
+	idea.result_json
+		.as_ref()
+		.and_then(|sections| sections.as_array())
+		.map(|sections| {
+			sections
+				.iter()
+				.map(|section| section["heading"].as_str().unwrap_or("").trim().to_string())
+				.collect()
+		})
+		.unwrap_or_default()
+}
+
+/// Put imported reactions on the sections of the LOCAL document. A
+/// reaction is an index into the document its author saw, which may not
+/// be the document as it is now (the idea can be edited between sharing
+/// it and importing the feedback).
+///
+/// With the author's section headings (`theirs`): a reaction stays where
+/// it is when the local section at its index still has the heading it
+/// was given to; otherwise it moves to the one local section with that
+/// heading; otherwise (the section is gone, or the heading is no longer
+/// unique) it is dropped. Without them (older files) only the range can
+/// be checked. A reaction never lands on a section that does not exist
+/// or that its author did not react to.
+fn place_reactions(
+	reactions: Vec<SharedSectionReaction>,
+	theirs: Option<&[String]>,
+	local: &[String],
+) -> Vec<SharedSectionReaction> {
+	let mut placed: Vec<SharedSectionReaction> = Vec::new();
+	for reaction in reactions {
+		let Ok(index) = usize::try_from(reaction.section_index) else {
+			continue;
+		};
+		let target = match theirs {
+			None => (index < local.len()).then_some(index),
+			Some(theirs) => theirs.get(index).and_then(|heading| {
+				let heading = heading.trim();
+				if local.get(index).map(String::as_str) == Some(heading) {
+					return Some(index);
+				}
+				let mut matches = local
+					.iter()
+					.enumerate()
+					.filter(|(_, candidate)| !heading.is_empty() && *candidate == heading);
+				match (matches.next(), matches.next()) {
+					(Some((moved, _)), None) => Some(moved),
+					_ => None,
+				}
+			}),
+		};
+		let Some(target) = target else {
+			log::warn!("skipping a reaction on a section this idea no longer has");
+			continue;
+		};
+		let reaction = SharedSectionReaction {
+			section_index: target as i64,
+			emoji: reaction.emoji,
+		};
+		if !placed.contains(&reaction) {
+			placed.push(reaction);
+		}
+	}
+	placed
+}
+
 /// Titles and results from untrusted files are bounded independently of
 /// the file-size limit so they cannot flood the library UI.
 fn validate_imported_fields(title: &str, result: &str) -> Result<(), String> {
@@ -337,32 +490,51 @@ fn export_share(db: &crate::db::Db, idea_id: &str) -> Result<(String, SharePaylo
 	let own_name = db
 		.get_setting(crate::keys::setting::USER_NAME)
 		.filter(|s| !s.is_empty());
-	let author = idea
-		.creator_name
-		.clone()
-		.or(own_name)
-		.unwrap_or_else(|| "Anonymous".into());
+	// The import refuses an oversized title or result and cuts a long
+	// author, so the export applies the same bounds: a file that saves
+	// here must open there. A title is cut (it is derived text); a
+	// document too large to share is an error the sender can act on.
+	let author = cap_author(
+		&idea
+			.creator_name
+			.clone()
+			.or(own_name)
+			.unwrap_or_else(|| "Anonymous".into()),
+	);
+	let result = idea.result.clone().unwrap_or_default();
+	if result.len() > MAX_RESULT_BYTES {
+		return Err(format!(
+			"this document is too large to share ({} KB; a share file carries at most {} KB)",
+			result.len() / 1024,
+			MAX_RESULT_BYTES / 1024
+		));
+	}
+	let title = cap_title(&idea.title);
 
 	let payload = if is_feedback {
-		let (target_share_id, target_title, reactions) = match &idea.parent_idea {
+		let (target_share_id, target_title, reactions, target_sections) = match &idea.parent_idea {
 			Some(parent) => (
 				db.get_share_id(&parent.id)?
 					.unwrap_or_else(|| parent.id.clone()),
-				parent.title.clone(),
+				cap_title(&parent.title),
 				// my own reactions on the idea this feedback is about
 				// (never ones other people's imported feedback carried)
 				db.my_section_reactions(&parent.id)?,
+				// ...and the sections they index, as they are here
+				db.get_idea(&parent.id)?
+					.map(|parent| section_headings(&parent)),
 			),
-			None => (String::new(), String::new(), Vec::new()),
+			None => (String::new(), String::new(), Vec::new(), None),
 		};
 		SharePayload::Feedback {
 			target_share_id,
 			target_title,
-			title: idea.title.clone(),
-			result: idea.result.clone().unwrap_or_default(),
+			title,
+			result,
 			structured_result: idea.structured_result.clone(),
 			created_at: Some(idea.created_at.clone()),
 			reactions,
+			target_sections,
 		}
 	} else {
 		let share_id = db
@@ -370,8 +542,8 @@ fn export_share(db: &crate::db::Db, idea_id: &str) -> Result<(String, SharePaylo
 			.unwrap_or_else(|| idea.id.clone());
 		SharePayload::Idea {
 			share_id,
-			title: idea.title.clone(),
-			result: idea.result.clone().unwrap_or_default(),
+			title,
+			result,
 			// Every non-feedback idea travels as "original": a daily
 			// intent is the author's own day plan, meaningless as the
 			// reader's, and the import whitelist only accepts originals.
@@ -443,15 +615,49 @@ pub async fn export_idea(
 	}))
 }
 
-/// Build the Markdown document for an idea export: `# title`, the
-/// result document, and (optionally) the transcript as question/answer
-/// pairs - the same pairing the idea page renders. Pure, for tests.
+/// Bold every paragraph of a transcript question on its own: markdown
+/// emphasis cannot span a blank line, and a coach reply is often a
+/// reflection, a blank line and then the question.
+fn bold_paragraphs(text: &str) -> String {
+	let mut paragraphs: Vec<String> = Vec::new();
+	let mut current: Vec<&str> = Vec::new();
+	for line in text.lines().chain(std::iter::once("")) {
+		if line.trim().is_empty() {
+			if !current.is_empty() {
+				paragraphs.push(format!("**{}**", current.join("\n").trim()));
+				current.clear();
+			}
+		} else {
+			current.push(line);
+		}
+	}
+	paragraphs.join("\n\n")
+}
+
+/// Whether a result document opens with its own level-1 heading (the
+/// generated documents do: the idea's title is derived from it).
+fn starts_with_title_heading(result: &str) -> bool {
+	result
+		.lines()
+		.find(|line| !line.trim().is_empty())
+		.is_some_and(|line| line.starts_with("# "))
+}
+
+/// Build the Markdown document for an idea export: the result document
+/// under a `# title` heading - its own when it opens with one, the
+/// idea's title otherwise, never both - and (optionally) the transcript
+/// as question/answer pairs, the same pairing the idea page renders.
+/// Pure, for tests.
 pub(crate) fn build_markdown_document(
 	title: &str,
 	result: &str,
 	transcript: Option<&[crate::types::ChatMessage]>,
 ) -> String {
-	let mut doc = format!("# {title}\n\n{result}");
+	let mut doc = if starts_with_title_heading(result) {
+		result.trim_start().to_string()
+	} else {
+		format!("# {title}\n\n{result}")
+	};
 	if let Some(messages) = transcript {
 		if !messages.is_empty() {
 			doc.push_str("\n\n## Transcript\n\n");
@@ -459,7 +665,7 @@ pub(crate) fn build_markdown_document(
 			let mut answers: Vec<&str> = Vec::new();
 			let flush = |question: &mut Option<&str>, answers: &mut Vec<&str>, doc: &mut String| {
 				if let Some(q) = question.take() {
-					doc.push_str(&format!("**{q}**\n\n"));
+					doc.push_str(&format!("{}\n\n", bold_paragraphs(q)));
 					if answers.is_empty() {
 						doc.push_str(concat!(r"_\[no answer\]_", "\n\n"));
 					} else {
@@ -484,21 +690,26 @@ pub(crate) fn build_markdown_document(
 }
 
 /// A filesystem-safe file name slug for the export's default name.
+/// Letters and digits of every script are kept (a Japanese or Cyrillic
+/// title must not collapse to the same name every time); everything
+/// else - separators, punctuation, the characters file systems refuse -
+/// becomes a single `-`.
 fn markdown_slug(title: &str) -> String {
-	let slug: String = title
-		.to_lowercase()
-		.chars()
-		.map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-		.collect();
-	// collapse runs of separators and trim the ends
-	let mut slug = slug.trim_matches('-').to_string();
-	while slug.contains("--") {
-		slug = slug.replace("--", "-");
+	let mut slug = String::new();
+	for c in title.to_lowercase().chars() {
+		if c.is_alphanumeric() {
+			slug.push(c);
+		} else if !slug.is_empty() && !slug.ends_with('-') {
+			slug.push('-');
+		}
 	}
+	// the cut can land right after a separator
+	let slug: String = slug.chars().take(48).collect();
+	let slug = slug.trim_matches('-');
 	if slug.is_empty() {
 		"idea".into()
 	} else {
-		slug.chars().take(48).collect()
+		slug.to_string()
 	}
 }
 
@@ -636,14 +847,7 @@ fn import_parsed(
 			// duplicate library entry with a colliding share id.
 			if !share_id.is_empty() {
 				if let Some(existing) = db.get_idea_by_share_id(&share_id)? {
-					return Ok(json!({
-						"cancelled": false,
-						"kind": "idea",
-						"duplicate": true,
-						"id": existing.id,
-						"title": existing.title,
-						"author": author,
-					}));
+					return import_known_idea(db, existing, &title, &result, &author);
 				}
 			}
 			let id = uuid::Uuid::new_v4().to_string();
@@ -682,6 +886,7 @@ fn import_parsed(
 			structured_result,
 			created_at,
 			reactions,
+			target_sections,
 		} => {
 			let parent = if let Some(parent) = db.get_idea_by_share_id(&target_share_id)? {
 				Some(parent)
@@ -703,17 +908,42 @@ fn import_parsed(
 			} else {
 				title
 			};
-			// Same feedback file twice = no-op (its reactions included:
-			// they were stored with the first import).
-			let duplicate = db.get_idea_children(&parent.id)?.iter().any(|child| {
-				child.result.as_deref() == Some(result.as_str())
-					&& child.creator_name.as_deref() == Some(author.as_str())
+			// The reactions index the document their author saw: put them
+			// on the sections of the document as it is here (the parent
+			// may have been edited since it was shared).
+			let reactions = place_reactions(
+				reactions,
+				target_sections.as_deref(),
+				&section_headings(&parent),
+			);
+			// Same feedback file twice = no-op. "Same" covers everything
+			// the file carries: a re-export with the same text but a
+			// changed structured document or added reactions is a new
+			// version, not a duplicate to discard.
+			let stored_reactions = db.get_reactions(&parent.id)?.sections;
+			let reactions_known = reactions.iter().all(|reaction| {
+				stored_reactions.iter().any(|stored| {
+					!stored.mine
+						&& stored.from.as_deref() == Some(author.as_str())
+						&& stored.section_index == reaction.section_index
+						&& stored.emoji == reaction.emoji
+				})
 			});
-			if duplicate {
+			let duplicate = db
+				.get_idea_children(&parent.id)?
+				.into_iter()
+				.find(|child| {
+					child.result.as_deref() == Some(result.as_str())
+						&& child.creator_name.as_deref() == Some(author.as_str())
+						&& child.structured_result == structured_result
+				})
+				.filter(|_| reactions_known);
+			if let Some(existing) = duplicate {
 				return Ok(json!({
 					"cancelled": false,
 					"kind": "feedback",
 					"duplicate": true,
+					"id": existing.id,
 					"parent_id": parent.id,
 					"title": title,
 					"author": author,
@@ -756,6 +986,73 @@ fn import_parsed(
 	}
 }
 
+/// A share file whose share id is already in the library. The same
+/// content is a duplicate (a no-op). Different content is a revised
+/// export of the same idea - the share id is stable across exports - and
+/// must not be passed off as "already in your library":
+///
+/// - the reader's own idea (never imported) stays as it is: their copy
+///   is the original;
+/// - an imported copy nothing depends on yet is brought up to date in
+///   place, so it keeps its id and its place in the library;
+/// - an imported copy with feedback, reactions or notes tied to its
+///   sections is left alone, and the import says why instead of
+///   reporting success.
+fn import_known_idea(
+	db: &crate::db::Db,
+	existing: IdeaItem,
+	title: &str,
+	result: &str,
+	author: &str,
+) -> Result<serde_json::Value, String> {
+	let outcome = |duplicate: bool, updated: bool, title: &str| {
+		json!({
+			"cancelled": false,
+			"kind": "idea",
+			"duplicate": duplicate,
+			"updated": updated,
+			"id": existing.id,
+			"title": title,
+			"author": author,
+		})
+	};
+	let same_result = existing.result.as_deref().unwrap_or("") == result;
+	let Some(known_author) = existing.creator_name.as_deref() else {
+		// the reader's own idea
+		return Ok(outcome(true, false, &existing.title));
+	};
+	if same_result && existing.title == title {
+		return Ok(outcome(true, false, &existing.title));
+	}
+	if known_author != author {
+		return Err(format!(
+			"This file is from {author}, but the idea it updates (\"{}\") is in your library from {known_author}. Nothing was changed.",
+			existing.title
+		));
+	}
+	if !same_result {
+		let has_dependents = existing.notes.is_some()
+			|| !db.get_reactions(&existing.id)?.sections.is_empty()
+			|| db
+				.get_idea_children(&existing.id)?
+				.iter()
+				.any(|child| child.r#type.as_deref() != Some(IdeaType::Continuation.as_str()));
+		if has_dependents {
+			return Err(format!(
+				"This file holds a different version of \"{}\", which is already in your library. Your copy was not replaced because it has feedback, reactions or notes tied to its sections.",
+				existing.title
+			));
+		}
+		// (re-checked inside the transaction; a dependent added in
+		// between surfaces as its error)
+		db.set_idea_result_checked(&existing.id, result, None)?;
+	}
+	if existing.title != title {
+		db.update_idea(&existing.id, Some(title), None, None, None)?;
+	}
+	Ok(outcome(false, true, title))
+}
+
 #[cfg(test)]
 mod tests {
 	use super::{
@@ -795,6 +1092,7 @@ mod tests {
 				structured_result: None,
 				created_at: None,
 				reactions: vec![],
+				target_sections: None,
 			},
 		}
 	}
@@ -810,6 +1108,408 @@ mod tests {
 			..Default::default()
 		})
 		.expect("seed local idea");
+	}
+
+	/// A local idea whose document has sections 0 (title slot), 1 `# T`,
+	/// 2 `## One` and 3 `## Two`.
+	const SECTIONED: &str = "# T\n\n## One\na\n\n## Two\nb";
+
+	fn sectioned_idea(db: &Db, id: &str, share_id: Option<&str>) {
+		db.insert_idea(crate::db::NewIdea {
+			id,
+			title: "Plan",
+			idea_type: IdeaType::Original,
+			result: SECTIONED,
+			metadata: &serde_json::json!({}),
+			share_id,
+			..Default::default()
+		})
+		.expect("seed sectioned idea");
+	}
+
+	fn revised_share(share_id: &str, author: &str, title: &str, result: &str) -> ParsedShare {
+		ParsedShare {
+			author: author.into(),
+			payload: SharePayload::Idea {
+				share_id: share_id.into(),
+				title: title.into(),
+				result: result.into(),
+				idea_type: IdeaType::Original,
+				created_at: None,
+			},
+		}
+	}
+
+	#[test]
+	fn a_revised_export_updates_the_imported_copy_instead_of_reading_as_a_duplicate() {
+		let (db, _dir) = temp_db("revised");
+		let first =
+			import_parsed(&db, revised_share("share-1", "Ada", "Plan", "## v1")).expect("first");
+		let id = first["id"].as_str().unwrap().to_string();
+
+		// Ada revised the idea and sent the new file: same share id
+		let second = import_parsed(&db, revised_share("share-1", "Ada", "Plan B", "## v2"))
+			.expect("the revision imports");
+		assert_eq!(second["duplicate"], false, "not 'already in your library'");
+		assert_eq!(second["updated"], true);
+		assert_eq!(second["id"], first["id"], "the copy keeps its identity");
+		let stored = db.get_idea(&id).unwrap().expect("stored");
+		assert_eq!(stored.result.as_deref(), Some("## v2"));
+		assert_eq!(stored.title, "Plan B");
+		assert_eq!(db.list_ideas().expect("list").len(), 1, "no second entry");
+
+		// the very same file again is a plain duplicate
+		let third = import_parsed(&db, revised_share("share-1", "Ada", "Plan B", "## v2"))
+			.expect("duplicate");
+		assert_eq!(third["duplicate"], true);
+		assert_eq!(third["updated"], false);
+	}
+
+	#[test]
+	fn a_revised_export_never_replaces_a_copy_with_work_tied_to_it() {
+		let (db, _dir) = temp_db("revised-dependents");
+		let first =
+			import_parsed(&db, revised_share("share-1", "Ada", "Plan", SECTIONED)).expect("first");
+		let id = first["id"].as_str().unwrap().to_string();
+		// the reader reacted to a section of the version they have
+		db.toggle_section_reaction(&id, 2, "👍").unwrap();
+
+		let err = import_parsed(&db, revised_share("share-1", "Ada", "Plan", "## rewritten"))
+			.expect_err("must not report success or 'already in your library'");
+		assert!(err.contains("different version"), "unexpected: {err}");
+		assert!(err.contains("not replaced"), "unexpected: {err}");
+		assert_eq!(
+			db.get_idea(&id).unwrap().unwrap().result.as_deref(),
+			Some(SECTIONED),
+			"the copy the reaction belongs to is untouched"
+		);
+	}
+
+	#[test]
+	fn a_file_never_overwrites_the_readers_own_idea_or_another_authors_copy() {
+		let (db, _dir) = temp_db("revised-guards");
+		// the reader's own idea (Ada importing her own export, edited since)
+		local_idea(&db, "own", "Mine", Some("share-own"));
+		let own = import_parsed(&db, revised_share("share-own", "Ada", "Mine", "## other"))
+			.expect("own idea");
+		assert_eq!(own["duplicate"], true);
+		assert_eq!(
+			db.get_idea("own").unwrap().unwrap().result.as_deref(),
+			Some("r")
+		);
+
+		// a copy imported from Ada is not replaced by a file from Mallory
+		let first =
+			import_parsed(&db, revised_share("share-1", "Ada", "Plan", "## v1")).expect("first");
+		let err = import_parsed(&db, revised_share("share-1", "Mallory", "Plan", "## evil"))
+			.expect_err("another author's file must not replace the copy");
+		assert!(
+			err.contains("Mallory") && err.contains("Ada"),
+			"unexpected: {err}"
+		);
+		let id = first["id"].as_str().unwrap();
+		assert_eq!(
+			db.get_idea(id).unwrap().unwrap().result.as_deref(),
+			Some("## v1")
+		);
+	}
+
+	#[test]
+	fn a_feedback_re_export_with_new_reactions_is_not_discarded_as_a_duplicate() {
+		let (db, _dir) = temp_db("feedback-reexport");
+		sectioned_idea(&db, "idea", Some("share-1"));
+		let file = |reactions: serde_json::Value| {
+			parse_share_payload(&feedback_file(reactions)).expect("parses")
+		};
+		let first = import_parsed(
+			&db,
+			file(serde_json::json!([
+				{ "section_index": 2, "emoji": "👍" }
+			])),
+		)
+		.expect("first");
+		// the same file again: a duplicate that names the stored feedback
+		let again = import_parsed(
+			&db,
+			file(serde_json::json!([
+				{ "section_index": 2, "emoji": "👍" }
+			])),
+		)
+		.expect("duplicate");
+		assert_eq!(again["duplicate"], true);
+		assert_eq!(again["id"], first["id"]);
+		assert_eq!(again["parent_id"], "idea");
+
+		// same text, one more reaction: new information, so it imports
+		let more = import_parsed(
+			&db,
+			file(serde_json::json!([
+				{ "section_index": 2, "emoji": "👍" },
+				{ "section_index": 3, "emoji": "🚀" }
+			])),
+		)
+		.expect("re-export");
+		assert_ne!(more["duplicate"], true, "{more}");
+		assert!(db
+			.get_reactions("idea")
+			.unwrap()
+			.sections
+			.iter()
+			.any(|r| r.section_index == 3 && r.emoji == "🚀"));
+
+		// same text, different structured document: also not a duplicate
+		let structured = structured_feedback_file(serde_json::json!({
+			"feedback_items": [{ "oid_heading_text": "1## One", "feedback_text": "new" }]
+		}));
+		let changed =
+			import_parsed(&db, parse_share_payload(&structured).unwrap()).expect("imports");
+		assert_ne!(changed["duplicate"], true, "{changed}");
+	}
+
+	fn headings(list: &[&str]) -> Vec<String> {
+		list.iter().map(|h| h.to_string()).collect()
+	}
+
+	#[test]
+	fn reactions_follow_their_section_or_are_dropped() {
+		use super::place_reactions;
+		let theirs = headings(&["", "# T", "## One", "## Two"]);
+		let given = || vec![reaction(2, "👎"), reaction(3, "🚀"), reaction(0, "👍")];
+
+		// unchanged document: everything stays put
+		assert_eq!(place_reactions(given(), Some(&theirs), &theirs), given());
+
+		// a section was inserted near the top: reactions move with the
+		// heading they were given to, never onto the new section
+		let inserted = headings(&["", "# T", "## New", "## One", "## Two"]);
+		assert_eq!(
+			place_reactions(given(), Some(&theirs), &inserted),
+			vec![reaction(3, "👎"), reaction(4, "🚀"), reaction(0, "👍")]
+		);
+
+		// the section is gone, or its heading is no longer unique: dropped
+		let removed = headings(&["", "# T", "## Two"]);
+		assert_eq!(
+			place_reactions(given(), Some(&theirs), &removed),
+			vec![reaction(2, "🚀"), reaction(0, "👍")]
+		);
+		let twins = headings(&["", "# T", "## X", "## One", "## One"]);
+		assert_eq!(
+			place_reactions(vec![reaction(2, "👎")], Some(&theirs), &twins),
+			vec![]
+		);
+
+		// an index the author's own list does not have is dropped
+		assert_eq!(
+			place_reactions(vec![reaction(9, "👍")], Some(&theirs), &theirs),
+			vec![]
+		);
+
+		// older files (no headings): only the range can be checked
+		assert_eq!(
+			place_reactions(vec![reaction(3, "👍"), reaction(4, "👍")], None, &theirs),
+			vec![reaction(3, "👍")]
+		);
+		// two reactions that end up on the same section are stored once
+		let merged = headings(&["", "## One"]);
+		let from = headings(&["", "## One", "## One"]);
+		assert_eq!(
+			place_reactions(
+				vec![reaction(1, "👍"), reaction(1, "👍")],
+				Some(&from),
+				&merged
+			),
+			vec![reaction(1, "👍")]
+		);
+	}
+
+	/// Ada shares an idea and then inserts a section near the top; Grace's
+	/// feedback was written against the original. Her "disagree" must land
+	/// on the section she read, not on the one Ada added since.
+	#[test]
+	fn feedback_reactions_survive_an_edit_made_after_sharing() {
+		let (ada, _a) = temp_db("ada-edit");
+		sectioned_idea(&ada, "idea", None);
+		let (author, payload) = super::export_share(&ada, "idea").expect("export idea");
+		let raw = serde_json::to_string(&build_export_payload(&author, &payload)).unwrap();
+
+		let (grace, _g) = temp_db("grace-edit");
+		grace
+			.set_setting(crate::keys::setting::USER_NAME, "Grace")
+			.unwrap();
+		let imported = import_parsed(&grace, parse_share_payload(&raw).unwrap()).unwrap();
+		let copy = imported["id"].as_str().unwrap().to_string();
+		grace.toggle_section_reaction(&copy, 2, "👎").unwrap(); // on "## One"
+		grace.toggle_section_reaction(&copy, 3, "🚀").unwrap(); // on "## Two"
+		grace
+			.insert_idea(crate::db::NewIdea {
+				id: "fb",
+				title: "Feedback: Plan",
+				idea_type: IdeaType::Feedback,
+				result: "hm",
+				metadata: &serde_json::json!({}),
+				parent_idea_id: Some(&copy),
+				..Default::default()
+			})
+			.unwrap();
+		let (author, payload) = super::export_share(&grace, "fb").expect("export feedback");
+		let envelope = build_export_payload(&author, &payload);
+		assert_eq!(
+			envelope["feedback"]["target_sections"],
+			serde_json::json!(["", "# T", "## One", "## Two"]),
+			"the file says which sections the indexes mean"
+		);
+
+		// meanwhile Ada edits: a new section before "One", and "Two" is gone
+		ada.set_idea_result("idea", "# T\n\n## Fresh\nnew\n\n## One\na")
+			.expect("nothing depends on the layout yet");
+		let raw = serde_json::to_string(&envelope).unwrap();
+		import_parsed(&ada, parse_share_payload(&raw).unwrap()).expect("import feedback");
+		let stored: Vec<(i64, String)> = ada
+			.get_reactions("idea")
+			.unwrap()
+			.sections
+			.into_iter()
+			.map(|r| (r.section_index, r.emoji))
+			.collect();
+		assert_eq!(
+			stored,
+			vec![(3, "👎".to_string())],
+			"the disagree followed '## One'; the reaction on the deleted section is gone"
+		);
+	}
+
+	#[test]
+	fn a_byte_order_mark_does_not_break_the_import() {
+		let raw = json_string(serde_json::json!({
+			"format": "brainstory-share", "version": 1, "kind": "idea", "author": "Ada",
+			"idea": { "title": "T", "result": "r" }
+		}));
+		let parsed = parse_share_payload(&format!("\u{feff}{raw}"))
+			.expect("a file re-saved as UTF-8 with BOM is still the same file");
+		assert_eq!(parsed.author, "Ada");
+	}
+
+	#[test]
+	fn every_field_taken_from_the_file_is_bounded() {
+		let idea_file = |author: String, share_id: String| {
+			json_string(serde_json::json!({
+				"format": "brainstory-share", "version": 1, "kind": "idea", "author": author,
+				"idea": { "title": "T", "result": "r", "share_id": share_id }
+			}))
+		};
+		// a huge author name is cut to what a card can show
+		let parsed =
+			parse_share_payload(&idea_file("é".repeat(9_000), "s".into())).expect("parses");
+		assert_eq!(parsed.author.chars().count(), super::MAX_AUTHOR_CHARS);
+		// an oversized share id is a hostile file
+		let cap = super::MAX_SHARE_ID_CHARS;
+		parse_share_payload(&idea_file("Ada".into(), "s".repeat(cap))).expect("at the cap");
+		let err = parse_share_payload(&idea_file("Ada".into(), "s".repeat(cap + 1)))
+			.expect_err("over the cap");
+		assert!(err.contains("id is too long"), "unexpected: {err}");
+
+		let feedback = |target_id: String, target_title: String| {
+			json_string(serde_json::json!({
+				"format": "brainstory-share", "version": 1, "kind": "feedback",
+				"feedback": {
+					"title": "F", "result": "notes",
+					"target_share_id": target_id, "target_title": target_title,
+				}
+			}))
+		};
+		assert!(parse_share_payload(&feedback("s".repeat(cap + 1), "T".into())).is_err());
+		let err = parse_share_payload(&feedback("s".into(), "t".repeat(201)))
+			.expect_err("oversized target title");
+		assert!(err.contains("title"), "unexpected: {err}");
+		parse_share_payload(&feedback("s".into(), "t".repeat(200))).expect("at the cap");
+	}
+
+	#[test]
+	fn structured_feedback_keeps_only_the_contract_and_a_bounded_number_of_comments() {
+		let cap = super::MAX_FEEDBACK_ITEMS;
+		let mut items: Vec<serde_json::Value> = (0..cap + 50)
+			.map(|i| serde_json::json!({ "feedback_text": format!("comment {i}") }))
+			.collect();
+		// an oversized comment is skipped, unknown keys are dropped
+		items.insert(
+			0,
+			serde_json::json!({ "feedback_text": "x".repeat(super::MAX_FEEDBACK_TEXT_BYTES + 1) }),
+		);
+		items.insert(
+			1,
+			serde_json::json!({
+				"oid_heading_text": "1## A", "matched_spans": ["s"], "feedback_text": "kept",
+				"payload": "y".repeat(1000), "nested": { "deep": [1, 2, 3] }
+			}),
+		);
+		let raw = structured_feedback_file(serde_json::json!({
+			"feedback_items": items,
+			"smuggled": "z".repeat(1000),
+		}));
+		let doc = parsed_structured(&raw).expect("still a document");
+		let keys: Vec<&String> = doc.as_object().unwrap().keys().collect();
+		assert_eq!(
+			keys,
+			vec!["feedback_items"],
+			"unknown top-level keys are dropped"
+		);
+		let kept = doc["feedback_items"].as_array().unwrap();
+		assert_eq!(kept.len(), cap, "only the first {cap} usable comments");
+		assert_eq!(
+			kept[0],
+			serde_json::json!({
+				"oid_heading_text": "1## A", "matched_spans": ["s"], "feedback_text": "kept"
+			}),
+			"the contract's keys survive, in the original order"
+		);
+		assert_eq!(kept[1]["feedback_text"], "comment 0");
+	}
+
+	#[test]
+	fn an_export_never_writes_a_file_the_import_would_refuse() {
+		let (db, _dir) = temp_db("export-bounds");
+		db.set_setting(crate::keys::setting::USER_NAME, &"n".repeat(500))
+			.unwrap();
+		// a title longer than a share file may carry (older rows can
+		// hold one): cut on export, and the file imports
+		local_idea(&db, "long", &"t".repeat(300), None);
+		let (author, payload) = super::export_share(&db, "long").expect("export");
+		assert_eq!(author.chars().count(), super::MAX_AUTHOR_CHARS);
+		let raw = serde_json::to_string(&build_export_payload(&author, &payload)).unwrap();
+		let parsed = parse_share_payload(&raw).expect("our own export must import");
+		match parsed.payload {
+			SharePayload::Idea { title, .. } => assert_eq!(title.chars().count(), 200),
+			_ => panic!("wrong payload kind"),
+		}
+		// feedback on it names the (cut) target title and stays importable
+		db.insert_idea(crate::db::NewIdea {
+			id: "fb",
+			title: &format!("Feedback: {}", "t".repeat(300)),
+			idea_type: IdeaType::Feedback,
+			result: "notes",
+			metadata: &serde_json::json!({}),
+			parent_idea_id: Some("long"),
+			..Default::default()
+		})
+		.unwrap();
+		let (author, payload) = super::export_share(&db, "fb").expect("export feedback");
+		let raw = serde_json::to_string(&build_export_payload(&author, &payload)).unwrap();
+		parse_share_payload(&raw).expect("our own feedback export must import");
+
+		// a document over the share limit is refused with a reason,
+		// instead of a file the recipient cannot open
+		db.insert_idea(crate::db::NewIdea {
+			id: "big",
+			title: "Big",
+			idea_type: IdeaType::Original,
+			result: &"x".repeat(super::MAX_RESULT_BYTES + 1),
+			metadata: &serde_json::json!({}),
+			..Default::default()
+		})
+		.unwrap();
+		let err = super::export_share(&db, "big").expect_err("too large to share");
+		assert!(err.contains("too large to share"), "unexpected: {err}");
 	}
 
 	#[test]
@@ -993,6 +1693,7 @@ mod tests {
 						emoji: "🚀".into(),
 					},
 				],
+				target_sections: Some(vec!["".into(), "## One".into()]),
 			},
 			"Grace",
 		);
@@ -1003,8 +1704,13 @@ mod tests {
 				structured_result,
 				created_at,
 				reactions,
+				target_sections,
 				..
 			} => {
+				assert_eq!(
+					target_sections,
+					Some(vec![String::new(), "## One".to_string()])
+				);
 				assert_eq!(target_share_id, "target-1");
 				assert_eq!(structured_result.as_ref(), Some(&structured));
 				assert_eq!(created_at, None);
@@ -1257,7 +1963,7 @@ mod tests {
 			"valid entries kept once, everything else dropped"
 		);
 		let (db, _dir) = temp_db("invalid");
-		local_idea(&db, "idea", "Plan", Some("share-1"));
+		sectioned_idea(&db, "idea", Some("share-1"));
 		import_parsed(&db, parse_share_payload(&raw).unwrap()).expect("still imports");
 		let stored: Vec<(i64, String)> = db
 			.get_reactions("idea")
@@ -1432,8 +2138,45 @@ mod markdown_tests {
 	}
 
 	#[test]
+	fn a_document_with_its_own_title_heading_is_not_given_a_second_one() {
+		// generated documents open with the heading the title came from
+		let doc = build_markdown_document("Garden Plan", "# Garden Plan\n\nbody", None);
+		assert_eq!(doc, "# Garden Plan\n\nbody");
+		let doc = build_markdown_document("Renamed", "\n# Garden Plan\n\nbody", None);
+		assert_eq!(doc, "# Garden Plan\n\nbody");
+		// a level-2 opening is not a title
+		let doc = build_markdown_document("T", "## Section\n\nbody", None);
+		assert!(doc.starts_with("# T\n\n## Section"));
+	}
+
+	#[test]
+	fn a_two_paragraph_question_is_bold_in_both_paragraphs() {
+		let transcript = vec![
+			msg("assistant", "So the goal is shipping.\n\nWhat stops you?\n"),
+			msg("user", "time"),
+		];
+		let doc = build_markdown_document("T", "body", Some(&transcript));
+		assert!(
+			doc.contains("**So the goal is shipping.**\n\n**What stops you?**\n\ntime"),
+			"emphasis cannot span a blank line: {doc}"
+		);
+	}
+
+	#[test]
 	fn slugs_are_filesystem_safe() {
 		assert_eq!(markdown_slug("Zebra Plan: 2026!"), "zebra-plan-2026");
 		assert_eq!(markdown_slug("   "), "idea");
+		assert_eq!(markdown_slug("a/b\\c:d*e?\"f<g>h|i"), "a-b-c-d-e-f-g-h-i");
+	}
+
+	#[test]
+	fn slugs_keep_letters_of_every_script() {
+		assert_eq!(markdown_slug("Über café"), "über-café");
+		assert_eq!(markdown_slug("庭の計画"), "庭の計画");
+		assert_eq!(markdown_slug("План сада!"), "план-сада");
+		assert_ne!(markdown_slug("庭の計画"), markdown_slug("旅行の計画"));
+		// the 48-character cut never leaves a trailing separator
+		let cut = markdown_slug(&format!("{} tail", "a".repeat(47)));
+		assert_eq!(cut, "a".repeat(47));
 	}
 }
