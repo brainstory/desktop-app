@@ -342,11 +342,12 @@ pub(crate) fn reconcile_slot_to_current(
 	const BUSY: &str = "a model is already loading - try again in a moment";
 	match kind {
 		ModelKind::Llm => {
-			let load =
-				|spec: &models::ModelSpec| match state.load_llm_once(events, spec, generation) {
-					Some(outcome) => outcome.result,
-					None => Err(BUSY.into()),
-				};
+			let load = |spec: &models::ModelSpec| match state
+				.load_llm_once(events, spec, generation, None)
+			{
+				Some(outcome) => outcome.result,
+				None => Err(BUSY.into()),
+			};
 			reconcile_llm_slot(state, events, &plan, generation, SLOT_WAIT, &load);
 		}
 		ModelKind::Stt => {

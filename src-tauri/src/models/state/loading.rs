@@ -69,6 +69,17 @@ pub(super) fn llm_engine_unchanged(
 		&& built_ctx == crate::llm::effective_ctx_for(requested_ctx, trained_ctx)
 }
 
+/// Says that `wanted` did not load and `kept` goes on answering.
+fn failed_switch_message(wanted: &str, kept: &str, reason: &str) -> String {
+	if kept == wanted {
+		format!(
+			"could not reload {wanted} with the new settings - it keeps running as before{reason}"
+		)
+	} else {
+		format!("could not load {wanted} - {kept} is still active{reason}")
+	}
+}
+
 /// The model-load progress observer llama.cpp calls with 0..=1: aborts
 /// the load (returns false) once `cancel` is set, and otherwise records
 /// the progress in the shared loading status and emits it - at whole
@@ -145,7 +156,7 @@ impl AppState {
 		spec: &ModelSpec,
 		generation: u64,
 	) -> Result<(), String> {
-		let Some(outcome) = self.load_llm_once(events, spec, generation) else {
+		let Some(outcome) = self.load_llm_once(events, spec, generation, None) else {
 			return Err(SLOT_BUSY.into());
 		};
 		self.settle_abandoned_load(events, ModelKind::Llm, outcome.abandoned);
@@ -155,12 +166,14 @@ impl AppState {
 
 	/// One claimed LLM load attempt, without the abandoned-load
 	/// reconciliation [`Self::load_llm_events`] adds. None when another
-	/// load holds the slot.
+	/// load holds the slot. `window` is the context window to build the
+	/// engine at instead of the one in the settings.
 	pub(crate) fn load_llm_once(
 		&self,
 		events: &dyn crate::StatusEvents,
 		spec: &ModelSpec,
 		generation: u64,
+		window: Option<u32>,
 	) -> Option<LoadOutcome> {
 		// One load at a time: a second activate while the first is running
 		// would mmap two multi-GB models simultaneously. Refuse instead of
@@ -179,7 +192,7 @@ impl AppState {
 		// arrived when no load was running (or during a rollback, which
 		// does not consume it) must not abort this unrelated load.
 		self.llm_load_cancel.store(false, Ordering::Relaxed);
-		let result = self.load_llm_claimed(events, spec, generation);
+		let result = self.load_llm_claimed(events, spec, generation, window);
 		let abandoned = lock(&self.llm_status).state == EngineState::Loading
 			&& LlmSlot(self).installed().is_none();
 		drop(claim);
@@ -230,6 +243,7 @@ impl AppState {
 		events: &dyn crate::StatusEvents,
 		spec: &ModelSpec,
 		generation: u64,
+		window: Option<u32>,
 	) -> Result<(), String> {
 		// The LLM's routing changed since this load was decided (a save,
 		// an activation): refuse under the claim, before any status
@@ -248,7 +262,9 @@ impl AppState {
 		// rollback restores exactly that engine, not the window of the
 		// settings whose load just failed.
 		let previous_ctx = LlmSlot(self).installed().map(|engine| engine.built_ctx());
-		self.swap_engine(
+		let requested_ctx = || window.unwrap_or_else(|| self.ai_settings().llm_ctx_tokens);
+		let rebuilt = self.take_idle_llm(spec.id, requested_ctx());
+		let result = self.swap_engine(
 			events,
 			spec,
 			&self.llm_status,
@@ -261,7 +277,7 @@ impl AppState {
 					engine.built_ctx(),
 					engine.trained_ctx(),
 					spec.id,
-					self.ai_settings().llm_ctx_tokens,
+					requested_ctx(),
 				)
 			},
 			|| {
@@ -302,7 +318,7 @@ impl AppState {
 					backend,
 					path,
 					spec.id,
-					self.ai_settings().llm_ctx_tokens,
+					requested_ctx(),
 					Some(Box::new(on_progress)),
 				);
 				if self.llm_load_cancel.swap(false, Ordering::Relaxed) {
@@ -315,7 +331,12 @@ impl AppState {
 			true,
 			|| !self.llm_settings_stale(generation),
 			GENERATION_DRAIN_WAIT,
-		)
+		);
+		// a cancelled wake says nothing about the engine: idle as before
+		if rebuilt.is_some() && result == Err(LOAD_CANCELLED.into()) {
+			*lock(&self.idle_llm) = rebuilt;
+		}
+		result
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -484,12 +505,15 @@ impl AppState {
 						*lock(status) = EngineStatus::ready(Some(idle.id));
 						return Err(LOAD_CANCELLED.into());
 					}
-					// a model that failed to load again is not ready
-					if idle.id != spec.id {
-						let message = format!(
-							"could not load {0} - {1} is still active{reason}",
-							spec.id, idle.id
-						);
+					// The unloaded engine still answers the next message,
+					// unless this load was the attempt to bring it back
+					// (see `take_idle_llm`).
+					let survives = idle.id != spec.id
+						|| lock(&self.idle_llm)
+							.as_ref()
+							.is_some_and(|left| left.model_id == spec.id);
+					if survives {
+						let message = failed_switch_message(spec.id, idle.id, &reason);
 						*lock(status) =
 							EngineStatus::new(EngineState::Ready, Some(idle.id), Some(&message));
 						return Err(message);
@@ -513,17 +537,7 @@ impl AppState {
 								*lock(status) = EngineStatus::ready(Some(prev.id));
 								return Err(LOAD_CANCELLED.into());
 							}
-							let message = if prev.id == spec.id {
-								format!(
-									"could not reload {0} with the new settings - it keeps running as before{reason}",
-									spec.id
-								)
-							} else {
-								format!(
-									"could not load {0} - {1} is still active{reason}",
-									spec.id, prev.id
-								)
-							};
+							let message = failed_switch_message(spec.id, prev.id, &reason);
 							let mut s = lock(status);
 							*s = EngineStatus::new(
 								EngineState::Ready,

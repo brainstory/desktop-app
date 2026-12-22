@@ -989,6 +989,76 @@ fn load_progress_is_recorded_in_the_status_with_its_model_id() {
 	assert!(!on_progress(0.95));
 }
 
+fn describe_idle(engine: &FakeEngine) -> super::idle::IdleLlm {
+	super::idle::IdleLlm {
+		model_id: engine.id.clone(),
+		built_ctx: engine.built_ctx,
+		trained_ctx: Some(FAKE_TRAINED_CTX),
+	}
+}
+
+#[test]
+fn an_engine_kept_by_a_rollback_is_woken_as_it_was_not_as_the_settings_ask() {
+	let (state, _dir) = temp_state("idle-wake-rollback");
+	let spec = llm_spec("gemma-4-E4B");
+	std::fs::write(state.model_path(&spec), b"stub").expect("model file");
+	// 131072 was saved, did not fit, and the engine at 8192 stayed
+	state
+		.mutate_ai_settings(|s| s.apply_updates(&serde_json::json!({ "llmCtxTokens": 131072 })))
+		.expect("ctx-only save commits");
+	let slot = FakeSlot::with(FakeEngine {
+		id: spec.id.to_string(),
+		built_ctx: 8192,
+	});
+	let kept = EngineStatus::new(
+		EngineState::Ready,
+		Some(spec.id),
+		Some("could not reload gemma-4-E4B with the new settings"),
+	);
+	*state.llm_status.lock().unwrap() = kept.clone();
+	assert!(state.vacate_when_idle(&slot, &state.llm_status, Duration::ZERO, describe_idle));
+
+	let loads = Mutex::new(Vec::new());
+	state.wake_idle_llm_with(&RecordingEvents::new(), &|spec, window| {
+		loads.lock().unwrap().push((spec.id.to_string(), window));
+		*state.llm_status.lock().unwrap() = EngineStatus::ready(Some(spec.id));
+		true
+	});
+	assert_eq!(*loads.lock().unwrap(), vec![(spec.id.to_string(), 8192)]);
+	// the change is still not applied, and still says so
+	assert_eq!(*state.llm_status.lock().unwrap(), kept);
+}
+
+#[test]
+fn a_failed_context_change_of_an_idle_model_keeps_it_answering() {
+	let (state, _dir) = temp_state("idle-ctx-fail");
+	let spec = llm_spec("gemma-4-E4B");
+	let slot = FakeSlot::with(FakeEngine {
+		id: spec.id.to_string(),
+		built_ctx: 8192,
+	});
+	let status = Mutex::new(EngineStatus::ready(Some(spec.id)));
+	assert!(state.vacate_when_idle(&slot, &status, Duration::ZERO, describe_idle));
+
+	// a load at another window is not the unloaded engine
+	assert_eq!(state.take_idle_llm(spec.id, 131072), None);
+	let restored = Mutex::new(Vec::new());
+	let err = failing_llm_swap(&state, &spec, &slot, &status, "out of memory", &restored)
+		.expect_err("the bigger window did not load");
+	assert!(err.contains("keeps running as before"), "{err}");
+	{
+		let status = status.lock().unwrap();
+		assert_eq!(status.state, EngineState::Ready);
+		assert_eq!(status.error.as_deref(), Some(err.as_str()));
+	}
+
+	// a load at its own window is, and failing that leaves nothing
+	assert!(state.take_idle_llm(spec.id, 8192).is_some());
+	failing_llm_swap(&state, &spec, &slot, &status, "out of memory", &restored)
+		.expect_err("the engine itself did not load");
+	assert_eq!(status.lock().unwrap().state, EngineState::Error);
+}
+
 #[test]
 fn an_unused_llm_is_unloaded_but_stays_ready() {
 	let (state, _dir) = temp_state("idle-unload");
@@ -998,7 +1068,7 @@ fn an_unused_llm_is_unloaded_but_stays_ready() {
 		built_ctx: 0,
 	});
 	let status = Mutex::new(EngineStatus::ready(Some(spec.id)));
-	let idle = |after: Duration| state.vacate_when_idle(&slot, &status, after);
+	let idle = |after: Duration| state.vacate_when_idle(&slot, &status, after, describe_idle);
 
 	// used a moment ago
 	assert!(!idle(Duration::from_secs(3600)));

@@ -165,6 +165,9 @@ pub struct AppState {
 	/// when the local LLM was last loaded or used, for the idle unload
 	/// (see `idle.rs`)
 	pub llm_last_used: std::sync::Mutex<std::time::Instant>,
+	/// the engine the last idle unload took out; says something about
+	/// now only while the LLM is `ready` with nothing resident
+	pub(crate) idle_llm: std::sync::Mutex<Option<idle::IdleLlm>>,
 	/// shutdown began: new database writes refuse to start so the exit
 	/// path can wait out the in-flight ones instead of cutting them off
 	pub shutting_down: AtomicBool,
@@ -341,6 +344,7 @@ impl AppState {
 			stt_loading: AtomicBool::new(false),
 			quit_on_close: AtomicBool::new(false),
 			llm_last_used: std::sync::Mutex::new(std::time::Instant::now()),
+			idle_llm: std::sync::Mutex::new(None),
 			shutting_down: AtomicBool::new(false),
 		}
 	}
