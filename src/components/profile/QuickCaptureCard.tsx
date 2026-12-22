@@ -71,7 +71,8 @@ export function QuickCaptureCard({ enabled, onSaved }: QuickCaptureCardProps) {
 						</kbd>{" "}
 						on Windows and Linux) opens a new idea from anywhere, even while Brainstory
 						is hidden in the tray. If another app already uses the shortcut, enabling
-						fails and it stays off.
+						fails and it stays off. On Linux it needs an X11 session; under Wayland, use
+						New Idea in the tray menu instead.
 					</p>
 				</div>
 				<OnOffToggleButton aria-labelledby={labelId} checked={isEnabled} onToggle={save} />

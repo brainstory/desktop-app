@@ -474,9 +474,16 @@ pub(crate) fn quick_capture_enabled(db: &crate::db::Db) -> bool {
 
 /// Register the global quick capture shortcut. Failure is not fatal: the
 /// combination may be owned by another app, and the tray's "New Idea"
-/// item keeps working, so only a warning is logged.
+/// item keeps working, so only a warning is logged. A Linux session that
+/// cannot deliver global shortcuts (Wayland) is checked for first: the
+/// registration reports success there, and nothing would explain why the
+/// shortcut is dead.
 pub(crate) fn register_quick_capture_shortcut(app: &AppHandle) {
 	use tauri_plugin_global_shortcut::GlobalShortcutExt;
+	if let Some(reason) = crate::commands::settings::quick_capture_unsupported() {
+		log::warn!("not registering the quick capture shortcut {QUICK_CAPTURE_SHORTCUT}: {reason}");
+		return;
+	}
 	if let Err(e) = app.global_shortcut().register(QUICK_CAPTURE_SHORTCUT) {
 		log::warn!("could not register the quick capture shortcut {QUICK_CAPTURE_SHORTCUT}: {e}");
 	}
