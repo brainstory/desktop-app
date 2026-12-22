@@ -1,63 +1,97 @@
 //! Single source of truth for every settings-table key used across the
 //! backend. A typo in one of these strings silently forks a setting, so
 //! they are named constants instead of literals scattered through modules.
+//!
+//! Every constant is declared through [`setting_keys!`], which also
+//! collects the module's keys into its `ALL` list: the uniqueness test
+//! reads those lists, so a key added later is covered without anyone
+//! remembering to extend a hand-written copy.
+
+/// Declare settings keys as `pub const NAME: &str = "value";` and gather
+/// them into `pub const ALL: &[&str]` for the module they are declared in.
+macro_rules! setting_keys {
+	($($(#[$meta:meta])* $name:ident = $value:literal;)+) => {
+		$($(#[$meta])* pub const $name: &str = $value;)+
+		/// every key declared in this module (nested modules keep their own)
+		#[allow(dead_code)]
+		pub const ALL: &[&str] = &[$($name),+];
+	};
+}
 
 pub mod setting {
-	/// account creation timestamp (naive UTC, no trailing Z)
-	pub const CREATED_AT: &str = "created_at";
-	pub const USER_NAME: &str = "user_name";
-	pub const USER_TIMEZONE: &str = "user_timezone";
+	setting_keys! {
+		/// account creation timestamp (naive UTC, no trailing Z)
+		CREATED_AT = "created_at";
+		USER_NAME = "user_name";
+		USER_TIMEZONE = "user_timezone";
 
-	pub const REMINDER_ENABLED: &str = "reminder_enabled";
-	pub const REMINDER_TIME: &str = "reminder_time";
-	pub const REMINDER_LAST_FIRED: &str = "reminder_last_fired";
+		REMINDER_ENABLED = "reminder_enabled";
+		REMINDER_TIME = "reminder_time";
+		REMINDER_LAST_FIRED = "reminder_last_fired";
 
-	pub const ENABLED_LOG_QUESTION_IDS: &str = "enabled_log_question_ids";
+		ENABLED_LOG_QUESTION_IDS = "enabled_log_question_ids";
 
-	pub const SHOW_IN_DOCK: &str = "show_in_dock";
-	pub const SHOW_IN_TRAY: &str = "show_in_tray";
+		SHOW_IN_DOCK = "show_in_dock";
+		SHOW_IN_TRAY = "show_in_tray";
 
-	/// preferred microphone device name (empty = system default)
-	pub const INPUT_DEVICE: &str = "input_device";
+		/// preferred microphone device name (empty = system default)
+		INPUT_DEVICE = "input_device";
 
-	/// the global quick capture shortcut ("false" = released for other
-	/// apps; unset = on)
-	pub const QUICK_CAPTURE_ENABLED: &str = "quick_capture_enabled";
+		/// the global quick capture shortcut ("false" = released for other
+		/// apps; unset = on)
+		QUICK_CAPTURE_ENABLED = "quick_capture_enabled";
 
-	/// automatic update checks ("false" = opted out; unset = on)
-	pub const UPDATES_ENABLED: &str = "updates_enabled";
+		/// automatic update checks ("false" = opted out; unset = on)
+		UPDATES_ENABLED = "updates_enabled";
 
-	pub const AI_LLM_MODE: &str = "ai_llm_mode";
-	pub const AI_LLM_MODEL: &str = "ai_llm_model";
-	/// requested local LLM context window ("0" = app default; explicit
-	/// values are multiples of 1024 in 8192..=131072)
-	pub const AI_LLM_CTX_TOKENS: &str = "ai_llm_ctx_tokens";
-	pub const AI_STT_MODEL: &str = "ai_stt_model";
-	pub const AI_STT_ENGINE: &str = "ai_stt_engine";
-	pub const AI_STT_MODE: &str = "ai_stt_mode";
-	pub const AI_STT_LANGUAGE: &str = "ai_stt_language";
-	/// RNNoise on recordings before transcription ("true"; unset = off)
-	pub const AI_NOISE_REDUCTION: &str = "ai_noise_reduction";
-	/// HuggingFace download endpoint override (mirror); empty = env/default
-	pub const HF_ENDPOINT: &str = "hf_endpoint";
-	pub const EXT_LLM_BASE_URL: &str = "ext_llm_base_url";
-	pub const EXT_LLM_CTX_TOKENS: &str = "ext_llm_ctx_tokens";
-	pub const EXT_LLM_MODEL: &str = "ext_llm_model";
-	pub const EXT_STT_BASE_URL: &str = "ext_stt_base_url";
-	pub const EXT_STT_MODEL: &str = "ext_stt_model";
+		AI_LLM_MODE = "ai_llm_mode";
+		AI_LLM_MODEL = "ai_llm_model";
+		/// requested local LLM context window ("0" = app default; explicit
+		/// values are multiples of 1024 in 8192..=131072)
+		AI_LLM_CTX_TOKENS = "ai_llm_ctx_tokens";
+		AI_STT_MODEL = "ai_stt_model";
+		AI_STT_ENGINE = "ai_stt_engine";
+		AI_STT_MODE = "ai_stt_mode";
+		AI_STT_LANGUAGE = "ai_stt_language";
+		/// RNNoise on recordings before transcription ("true"; unset = off)
+		AI_NOISE_REDUCTION = "ai_noise_reduction";
+		/// HuggingFace download endpoint override (mirror); empty = env/default
+		HF_ENDPOINT = "hf_endpoint";
+		EXT_LLM_BASE_URL = "ext_llm_base_url";
+		EXT_LLM_CTX_TOKENS = "ext_llm_ctx_tokens";
+		EXT_LLM_MODEL = "ext_llm_model";
+		EXT_STT_BASE_URL = "ext_stt_base_url";
+		EXT_STT_MODEL = "ext_stt_model";
+	}
 
 	/// legacy/plaintext fallback rows for the keychain-stored secrets
 	pub mod secret {
-		pub const HF_TOKEN: &str = "hf_token";
-		pub const EXT_LLM_API_KEY: &str = "ext_llm_api_key";
-		pub const EXT_STT_API_KEY: &str = "ext_stt_api_key";
+		setting_keys! {
+			HF_TOKEN = "hf_token";
+			EXT_LLM_API_KEY = "ext_llm_api_key";
+			EXT_STT_API_KEY = "ext_stt_api_key";
+		}
+	}
+
+	/// markers for a secret that was stored or cleared while the
+	/// keychain service could not be reached ("store" / "clear"): the
+	/// settings row is newer than whatever the keychain still holds, and
+	/// the next start that reaches the keychain brings it in line
+	pub mod secret_pending {
+		setting_keys! {
+			HF_TOKEN = "hf_token_pending";
+			EXT_LLM_API_KEY = "ext_llm_api_key_pending";
+			EXT_STT_API_KEY = "ext_stt_api_key_pending";
+		}
 	}
 
 	/// where debug builds keep the secrets instead of the keychain
 	pub mod dev_secret {
-		pub const HF_TOKEN: &str = "dev_hf_token";
-		pub const EXT_LLM_API_KEY: &str = "dev_ext_llm_api_key";
-		pub const EXT_STT_API_KEY: &str = "dev_ext_stt_api_key";
+		setting_keys! {
+			HF_TOKEN = "dev_hf_token";
+			EXT_LLM_API_KEY = "dev_ext_llm_api_key";
+			EXT_STT_API_KEY = "dev_ext_stt_api_key";
+		}
 	}
 }
 
@@ -65,43 +99,57 @@ pub mod setting {
 mod tests {
 	use super::setting;
 
+	/// Every declared key, straight from the lists the macro generates.
+	fn all_keys() -> Vec<&'static str> {
+		[
+			setting::ALL,
+			setting::secret::ALL,
+			setting::secret_pending::ALL,
+			setting::dev_secret::ALL,
+		]
+		.concat()
+	}
+
 	#[test]
 	fn all_keys_are_distinct() {
-		let keys = [
-			setting::CREATED_AT,
-			setting::USER_NAME,
-			setting::USER_TIMEZONE,
-			setting::REMINDER_ENABLED,
-			setting::REMINDER_TIME,
-			setting::REMINDER_LAST_FIRED,
-			setting::ENABLED_LOG_QUESTION_IDS,
-			setting::SHOW_IN_DOCK,
-			setting::SHOW_IN_TRAY,
-			setting::UPDATES_ENABLED,
-			setting::AI_LLM_MODE,
-			setting::AI_LLM_MODEL,
-			setting::AI_LLM_CTX_TOKENS,
-			setting::AI_STT_MODEL,
-			setting::AI_STT_ENGINE,
-			setting::AI_STT_MODE,
-			setting::AI_STT_LANGUAGE,
-			setting::AI_NOISE_REDUCTION,
-			setting::HF_ENDPOINT,
-			setting::EXT_LLM_BASE_URL,
-			setting::EXT_LLM_MODEL,
-			setting::EXT_STT_BASE_URL,
-			setting::EXT_STT_MODEL,
-			setting::secret::HF_TOKEN,
-			setting::secret::EXT_LLM_API_KEY,
-			setting::secret::EXT_STT_API_KEY,
-			setting::dev_secret::HF_TOKEN,
-			setting::dev_secret::EXT_LLM_API_KEY,
-			setting::dev_secret::EXT_STT_API_KEY,
-		];
-		let mut sorted = keys.to_vec();
+		let mut sorted = all_keys();
 		sorted.sort_unstable();
 		let before = sorted.len();
 		sorted.dedup();
 		assert_eq!(sorted.len(), before, "settings keys must be unique");
+	}
+
+	#[test]
+	fn the_generated_lists_cover_every_declared_key() {
+		// the guard is only as good as the lists: keys that were once
+		// missing from a hand-written copy are in the generated ones
+		let keys = all_keys();
+		for key in [
+			setting::INPUT_DEVICE,
+			setting::QUICK_CAPTURE_ENABLED,
+			setting::EXT_LLM_CTX_TOKENS,
+			setting::secret::HF_TOKEN,
+			setting::secret_pending::EXT_STT_API_KEY,
+			setting::dev_secret::EXT_LLM_API_KEY,
+		] {
+			assert!(keys.contains(&key), "{key} is missing from the key lists");
+		}
+		// this file declares one `NAME = "value";` line per key
+		let declared = include_str!("keys.rs")
+			.lines()
+			.map(str::trim)
+			.filter(|line| {
+				line.split_once(" = \"").is_some_and(|(name, rest)| {
+					!name.is_empty()
+						&& name.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+						&& rest.ends_with("\";")
+				})
+			})
+			.count();
+		assert_eq!(
+			keys.len(),
+			declared,
+			"a key was declared outside setting_keys!"
+		);
 	}
 }

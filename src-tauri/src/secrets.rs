@@ -7,11 +7,31 @@
 //! A keychain that holds (or may hold) an older value never gains a
 //! fallback copy a later load would silently ignore.
 //!
+//! "No keychain service" can be a state of one session only (on Linux
+//! the Secret Service connection is made once per process, and a start
+//! before the keyring daemon is up leaves it unreachable until the app
+//! restarts), while the keychain still holds a value from an earlier
+//! session. A secret stored or cleared in such a session is therefore
+//! recorded with a pending marker row: while the marker exists the
+//! settings row (present or absent) is authoritative, and the next start
+//! that reaches the keychain writes it there (or deletes the stale
+//! entry) before dropping the marker.
+//!
 //! Debug builds never use the keychain. macOS ties a keychain item to the
 //! code signature of the app that may read it, and every `tauri dev`
 //! rebuild is a new ad-hoc signature, so each start asked for the login
 //! password. They keep secrets in the settings table under dev-only keys
 //! instead, which a release build's `migrate_from_db` never touches.
+//!
+//! Release builds DO use the keychain, so the same macOS rule applies to
+//! them: an item stays readable without a prompt only while the app's
+//! designated requirement is unchanged. That holds across updates only
+//! when every release is signed with the same stable identity; a build
+//! that carries just an ad-hoc signature is a new identity per version
+//! and makes macOS ask for the login password once per stored secret
+//! after each update. A denied or dismissed prompt is a failed read:
+//! [`load_checked`] reports it as unreadable instead of "not set", so
+//! callers do not mistake a locked keychain for a missing key.
 //!
 //! Secrets are never echoed to the webview - the settings command reports
 //! only presence + a masked hint, and save semantics are
@@ -49,6 +69,16 @@ impl Secret {
 			Secret::HfToken => crate::keys::setting::secret::HF_TOKEN,
 			Secret::ExtLlmApiKey => crate::keys::setting::secret::EXT_LLM_API_KEY,
 			Secret::ExtSttApiKey => crate::keys::setting::secret::EXT_STT_API_KEY,
+		}
+	}
+
+	/// The marker row that says the settings row is newer than the
+	/// keychain entry (see the module comment).
+	fn pending_key(self) -> &'static str {
+		match self {
+			Secret::HfToken => crate::keys::setting::secret_pending::HF_TOKEN,
+			Secret::ExtLlmApiKey => crate::keys::setting::secret_pending::EXT_LLM_API_KEY,
+			Secret::ExtSttApiKey => crate::keys::setting::secret_pending::EXT_STT_API_KEY,
 		}
 	}
 
@@ -125,11 +155,32 @@ fn real_keychain() -> KeychainBackend {
 	}
 }
 
+/// The value of a pending marker row.
+const PENDING: &str = "pending";
+
+/// Whether this build keeps secrets in a keychain at all: release builds
+/// (and tests that injected a fake). Where it does, a keychain service
+/// that cannot be reached right now may still hold a value, so changes
+/// made without it are marked pending; a debug build has no keychain to
+/// reconcile with and never writes the marker.
+fn keychain_expected() -> bool {
+	USE_KEYCHAIN || INJECTED_BACKEND.with(|slot| slot.borrow().is_some())
+}
+
+/// True while the settings row for `secret` (present or absent) is newer
+/// than the keychain entry: it was stored or cleared while the keychain
+/// service could not be reached.
+fn is_pending(secret: Secret, db: &Db) -> bool {
+	db.get_setting(secret.pending_key())
+		.is_some_and(|marker| !marker.is_empty())
+}
+
 /// The keychain service for this secret: the test-injected fake, or
 /// (release builds only) the real keyring. `None` means no keychain
-/// service exists for this account, so the DB row is the only store
-/// and is authoritative for store, load and clear alike. This one
-/// determination is shared by every operation in this module.
+/// service can be reached for this account in this process, so the DB
+/// row is the only store this session can use, for store, load and
+/// clear alike. This one determination is shared by every operation in
+/// this module.
 fn keychain_service(secret: Secret) -> Option<Rc<KeychainBackend>> {
 	let backend = INJECTED_BACKEND
 		.with(|slot| slot.borrow().clone())
@@ -146,19 +197,63 @@ fn keychain_service(secret: Secret) -> Option<Rc<KeychainBackend>> {
 	Some(backend)
 }
 
-/// Read a secret: keychain first, then the DB fallback row.
-pub fn load(secret: Secret, db: &Db) -> Option<String> {
+/// What [`load_checked`] found for a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loaded {
+	/// the value to use, if any (the keychain entry, else the DB row)
+	pub value: Option<String>,
+	/// the keychain exists but could not be read (locked, prompt denied
+	/// or dismissed, backend error): a secret may well be stored there,
+	/// so `value: None` does NOT mean "not set". Callers must not cache
+	/// that as an absent secret - an explicit clear still has to reach
+	/// the store, and re-pointing the secret's endpoint still has to be
+	/// confirmed.
+	pub unreadable: bool,
+}
+
+/// Read a secret and say whether the answer can be trusted: keychain
+/// first, then the DB fallback row. A failed keychain read still serves
+/// the fallback row, but is reported through [`Loaded::unreadable`].
+pub fn load_checked(secret: Secret, db: &Db) -> Loaded {
+	let row = || db.get_setting(secret.store_key());
+	// stored or cleared while the keychain was out of reach: the row is
+	// newer than whatever the keychain holds, until migration catches up
+	if is_pending(secret, db) {
+		return Loaded {
+			value: row(),
+			unreadable: false,
+		};
+	}
 	let Some(backend) = keychain_service(secret) else {
-		return db.get_setting(secret.store_key());
+		return Loaded {
+			value: row(),
+			unreadable: false,
+		};
 	};
 	match (backend.get)(secret.account()) {
-		Ok(Some(value)) => Some(value),
-		Ok(None) => db.get_setting(secret.store_key()),
+		Ok(Some(value)) => Loaded {
+			value: Some(value),
+			unreadable: false,
+		},
+		Ok(None) => Loaded {
+			value: row(),
+			unreadable: false,
+		},
 		Err(e) => {
 			log::warn!("keychain read for {} failed: {e}", secret.account());
-			db.get_setting(secret.store_key())
+			Loaded {
+				value: row(),
+				unreadable: true,
+			}
 		}
 	}
+}
+
+/// Read a secret: keychain first, then the DB fallback row. An
+/// unreadable keychain looks like an absent secret here; use
+/// [`load_checked`] where the difference matters.
+pub fn load(secret: Secret, db: &Db) -> Option<String> {
+	load_checked(secret, db).value
 }
 
 /// Whether the value `load` would serve for `secret` currently comes from
@@ -167,6 +262,12 @@ pub fn load(secret: Secret, db: &Db) -> Option<String> {
 /// unencrypted. (Dev builds store in dev-only plaintext rows by design,
 /// so they report true once a secret is set - which is honest.)
 pub fn served_from_plaintext_fallback(secret: Secret, db: &Db) -> bool {
+	// a pending row is what load serves, whatever the keychain holds
+	if is_pending(secret, db) {
+		return db
+			.get_setting(secret.store_key())
+			.is_some_and(|v| !v.is_empty());
+	}
 	if let Some(backend) = keychain_service(secret) {
 		// a readable keychain entry wins on load; the fallback row is
 		// only consulted when the keychain definitely holds nothing (or
@@ -180,21 +281,40 @@ pub fn served_from_plaintext_fallback(secret: Secret, db: &Db) -> bool {
 }
 
 /// Store a secret in the keychain and clear any legacy DB row. With
-/// no keychain service the DB row is the only store, so the value
-/// goes there. When the service exists but the write fails, the
-/// keychain is read back first: `load` keeps preferring the keychain,
-/// so a DB fallback is safe only while the keychain verifiably holds
-/// nothing. An entry that survived the failed write (the old value)
+/// no keychain service the DB row is the only store this session can
+/// use, so the value goes there - marked pending where a keychain is
+/// expected, because the unreachable keychain may hold an older value
+/// that must not win on the next start. When the service exists but
+/// the write fails, the keychain is read back first: `load` keeps
+/// preferring the keychain, so a DB fallback is safe only while the
+/// keychain verifiably holds nothing. An entry that survived the failed write (the old value)
 /// would silently ignore a "successful" fallback forever, so the
 /// store is refused instead - the old value stays everywhere, which
 /// is the one state a later `load` reports truthfully.
 pub fn store(secret: Secret, value: &str, db: &Db) -> Result<(), String> {
 	let account = secret.account();
 	let Some(backend) = keychain_service(secret) else {
-		return db.set_setting(secret.store_key(), value);
+		if !keychain_expected() {
+			return db.set_setting(secret.store_key(), value);
+		}
+		// row and marker in one transaction: a row without its marker
+		// would be deleted as stale by the next migration
+		return db.set_settings(&[
+			(secret.store_key(), value.to_string()),
+			(secret.pending_key(), PENDING.to_string()),
+		]);
 	};
 	match (backend.set)(account, value) {
 		Ok(()) => {
+			// the keychain is current again: an earlier pending marker
+			// must go first, or load would keep serving the row. If it
+			// cannot be removed, keep the row truthful instead.
+			if is_pending(secret, db) {
+				if let Err(e) = db.delete_setting(secret.pending_key()) {
+					log::warn!("{e}");
+					return db.set_setting(secret.store_key(), value);
+				}
+			}
 			// migration complete / no duplicate plaintext copy. A stale
 			// row left behind is harmless (the keychain value wins on
 			// load), so a failure here is logged, not surfaced.
@@ -224,14 +344,29 @@ pub fn store(secret: Secret, value: &str, db: &Db) -> Result<(), String> {
 /// Remove a secret from both the keychain and the DB fallback. Err means
 /// a copy may survive (the next load would bring the "cleared" secret
 /// back), so callers must not report success.
+///
+/// With no reachable keychain service an entry from an earlier session
+/// may still exist and cannot be deleted now. Where a keychain is
+/// expected, the clear is therefore recorded as pending first: `load`
+/// honours the marker (the secret stays gone), and the next start that
+/// reaches the keychain deletes the entry.
 pub fn clear(secret: Secret, db: &Db) -> Result<(), String> {
-	db.delete_setting(secret.store_key())?;
-	// No keychain service means nothing was ever stored there.
 	let Some(backend) = keychain_service(secret) else {
-		return Ok(());
+		if keychain_expected() {
+			db.set_setting(secret.pending_key(), PENDING)?;
+		}
+		return db.delete_setting(secret.store_key());
 	};
+	db.delete_setting(secret.store_key())?;
 	match (backend.delete)(secret.account()) {
-		Ok(()) => Ok(()),
+		Ok(()) => {
+			// nothing is left to reconcile; a marker that cannot be
+			// removed only repeats this (idempotent) delete at startup
+			if let Err(e) = db.delete_setting(secret.pending_key()) {
+				log::warn!("{e}");
+			}
+			Ok(())
+		}
 		Err(e) => Err(format!(
 			"could not remove {} from the keychain: {e}",
 			secret.account()
@@ -248,9 +383,23 @@ pub fn clear(secret: Secret, db: &Db) -> Result<(), String> {
 /// migration), entries that already exist make the row a stale
 /// duplicate that is deleted without touching the keychain, and an
 /// unreadable keychain leaves the row in place for the next startup.
+///
+/// The one exception is a secret marked pending (stored or cleared
+/// while the keychain service was out of reach): there the settings row
+/// is known to be the newer side, so the keychain entry is overwritten
+/// with it, or deleted when the row is gone.
 pub fn migrate_from_db(db: &Db) {
 	for secret in ALL {
 		let account = secret.account();
+		if is_pending(secret, db) {
+			match keychain_service(secret) {
+				Some(backend) => reconcile_pending(secret, &backend, db),
+				None => log::warn!(
+					"no keychain service; the pending change to {account} stays in the local DB"
+				),
+			}
+			continue;
+		}
 		let Some(value) = db.get_setting(secret.db_key()).filter(|v| !v.is_empty()) else {
 			continue;
 		};
@@ -287,12 +436,47 @@ pub fn migrate_from_db(db: &Db) {
 	}
 }
 
+/// Bring the keychain in line with a pending settings row: write the
+/// row's value over the entry, or delete the entry when the secret was
+/// cleared. The marker is dropped only once the keychain agrees, and
+/// before the row is, so every intermediate failure leaves a state
+/// `load` still reports truthfully (marker + row).
+fn reconcile_pending(secret: Secret, backend: &KeychainBackend, db: &Db) {
+	let account = secret.account();
+	let row = db.get_setting(secret.store_key()).filter(|v| !v.is_empty());
+	let synced = match &row {
+		Some(value) => (backend.set)(account, value),
+		None => (backend.delete)(account),
+	};
+	if let Err(e) = synced {
+		log::warn!(
+			"could not bring the keychain up to date for {account} ({e}); keeping the local DB state"
+		);
+		return;
+	}
+	if let Err(e) = db.delete_setting(secret.pending_key()) {
+		log::warn!("{e}");
+		return;
+	}
+	if row.is_some() {
+		if let Err(e) = db.delete_setting(secret.store_key()) {
+			log::warn!("{e}");
+		}
+		log::info!("moved the pending {account} into the keychain");
+	} else {
+		log::info!("removed the cleared {account} from the keychain");
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::{Secret, ALL};
 	#[cfg(debug_assertions)]
 	use {
-		super::{clear, load, migrate_from_db, store, KeychainBackend, INJECTED_BACKEND},
+		super::{
+			clear, load, load_checked, migrate_from_db, store, KeychainBackend, Loaded,
+			INJECTED_BACKEND,
+		},
 		crate::db::Db,
 		std::cell::RefCell,
 		std::collections::{HashMap, HashSet},
@@ -343,6 +527,14 @@ mod tests {
 
 		fn make_unavailable(&self, account: &str) {
 			self.unavailable.borrow_mut().insert(account.into());
+		}
+
+		fn make_available(&self, account: &str) {
+			self.unavailable.borrow_mut().remove(account);
+		}
+
+		fn heal_get(&self, account: &str) {
+			self.failing_get.borrow_mut().remove(account);
 		}
 
 		fn value(&self, account: &str) -> Option<String> {
@@ -655,21 +847,148 @@ mod tests {
 
 	#[cfg(debug_assertions)]
 	#[test]
-	fn clear_treats_a_keychain_that_cannot_be_constructed_as_empty() {
-		// entry construction fails: there is no keychain service, so
-		// nothing was ever stored there and clearing the DB row alone
-		// is truthful. fail_delete proves the delete operation is
-		// never reached.
+	fn a_clear_without_the_keychain_service_removes_the_entry_once_it_is_back() {
+		// The service cannot be reached in this session, but an entry
+		// from an earlier one is still in the keychain. fail_delete
+		// proves the delete operation is not reached while it is down.
 		let (db, _dir) = temp_db("clear-no-service");
 		let fake = Rc::new(Fake::default());
-		fake.seed("hf_token", "leftover-from-an-earlier-script");
+		fake.seed("hf_token", "stored-in-an-earlier-session");
 		fake.make_unavailable("hf_token");
 		fake.fail_delete("hf_token");
 		db.set_setting(Secret::HfToken.store_key(), "old-value")
 			.expect("seed row");
 		with_fake_backend(fake.backend(), || {
-			clear(Secret::HfToken, &db).expect("the DB row was the only copy");
+			clear(Secret::HfToken, &db).expect("the clear is recorded");
 			assert_eq!(load(Secret::HfToken, &db), None);
+		});
+
+		// next start, service reachable: the cleared secret must not
+		// come back from the keychain, before or after migration
+		fake.make_available("hf_token");
+		fake.failing_delete.borrow_mut().clear();
+		with_fake_backend(fake.backend(), || {
+			assert_eq!(
+				load(Secret::HfToken, &db),
+				None,
+				"a cleared secret stays cleared while the keychain still holds it"
+			);
+			migrate_from_db(&db);
+			assert_eq!(fake.value("hf_token"), None, "the stale entry is deleted");
+			assert_eq!(db.get_setting(Secret::HfToken.pending_key()), None);
+			assert_eq!(load(Secret::HfToken, &db), None);
+		});
+	}
+
+	#[cfg(debug_assertions)]
+	#[test]
+	fn a_store_without_the_keychain_service_wins_over_the_older_keychain_value() {
+		// key A is in the keychain; this session cannot reach the
+		// service and the user saves rotated key B
+		let (db, _dir) = temp_db("store-no-service");
+		let fake = Rc::new(Fake::default());
+		fake.seed("hf_token", "key-a");
+		fake.make_unavailable("hf_token");
+		with_fake_backend(fake.backend(), || {
+			store(Secret::HfToken, "key-b", &db).expect("stored in the local DB");
+			assert_eq!(load(Secret::HfToken, &db).as_deref(), Some("key-b"));
+			assert_eq!(fake.value("hf_token").as_deref(), Some("key-a"));
+		});
+
+		// next start with the service up: B must survive, A must not
+		fake.make_available("hf_token");
+		with_fake_backend(fake.backend(), || {
+			assert_eq!(
+				load(Secret::HfToken, &db).as_deref(),
+				Some("key-b"),
+				"the pending row outranks the older keychain entry"
+			);
+			assert!(super::served_from_plaintext_fallback(Secret::HfToken, &db));
+			migrate_from_db(&db);
+			assert_eq!(
+				fake.value("hf_token").as_deref(),
+				Some("key-b"),
+				"the newer value replaced the keychain entry"
+			);
+			assert_eq!(db.get_setting(Secret::HfToken.store_key()), None);
+			assert_eq!(db.get_setting(Secret::HfToken.pending_key()), None);
+			assert_eq!(load(Secret::HfToken, &db).as_deref(), Some("key-b"));
+			assert!(!super::served_from_plaintext_fallback(Secret::HfToken, &db));
+		});
+	}
+
+	#[cfg(debug_assertions)]
+	#[test]
+	fn a_pending_change_waits_when_the_keychain_cannot_take_it_yet() {
+		let (db, _dir) = temp_db("pending-retry");
+		let fake = Rc::new(Fake::default());
+		fake.seed("hf_token", "key-a");
+		fake.make_unavailable("hf_token");
+		with_fake_backend(fake.backend(), || {
+			store(Secret::HfToken, "key-b", &db).expect("stored in the local DB");
+		});
+		// service back, but the write is refused: nothing may be lost
+		fake.make_available("hf_token");
+		fake.fail_set("hf_token");
+		with_fake_backend(fake.backend(), || {
+			migrate_from_db(&db);
+			assert_eq!(fake.value("hf_token").as_deref(), Some("key-a"));
+			assert_eq!(
+				load(Secret::HfToken, &db).as_deref(),
+				Some("key-b"),
+				"the row stays authoritative until the keychain agrees"
+			);
+		});
+		// a later store that reaches the keychain settles everything
+		fake.failing_set.borrow_mut().clear();
+		with_fake_backend(fake.backend(), || {
+			store(Secret::HfToken, "key-c", &db).expect("keychain store");
+			assert_eq!(fake.value("hf_token").as_deref(), Some("key-c"));
+			assert_eq!(db.get_setting(Secret::HfToken.pending_key()), None);
+			assert_eq!(db.get_setting(Secret::HfToken.store_key()), None);
+			assert_eq!(load(Secret::HfToken, &db).as_deref(), Some("key-c"));
+		});
+	}
+
+	#[cfg(debug_assertions)]
+	#[test]
+	fn an_unreadable_keychain_is_reported_not_passed_off_as_no_secret() {
+		let (db, _dir) = temp_db("load-unreadable");
+		let fake = Rc::new(Fake::default());
+		fake.seed("hf_token", "locked-away");
+		fake.fail_get("hf_token");
+		with_fake_backend(fake.backend(), || {
+			assert_eq!(
+				load_checked(Secret::HfToken, &db),
+				Loaded {
+					value: None,
+					unreadable: true
+				},
+				"a failed read is not an absent secret"
+			);
+			assert_eq!(load(Secret::HfToken, &db), None);
+		});
+		// readable again: the value, and no flag
+		fake.heal_get("hf_token");
+		with_fake_backend(fake.backend(), || {
+			assert_eq!(
+				load_checked(Secret::HfToken, &db),
+				Loaded {
+					value: Some("locked-away".into()),
+					unreadable: false
+				}
+			);
+		});
+		// a keychain that verifiably holds nothing is simply "not set"
+		let empty = Rc::new(Fake::default());
+		with_fake_backend(empty.backend(), || {
+			assert_eq!(
+				load_checked(Secret::HfToken, &db),
+				Loaded {
+					value: None,
+					unreadable: false
+				}
+			);
 		});
 	}
 
