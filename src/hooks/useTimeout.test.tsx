@@ -136,8 +136,32 @@ describe("useConfirmClick", () => {
 	});
 
 	it("reads the click being dispatched when the caller passes none", () => {
-		// the event is found without the caller's help; a scripted click
-		// (untrusted, like every test driver's) is never a double-click
+		const { result } = renderHook(() => useConfirmClick(5000));
+		// scripts cannot dispatch a trusted event, so stand in for the one
+		// the browser would expose
+		const eventSpy = vi.spyOn(window, "event", "get");
+		const personClicks = (detail: number): boolean => {
+			eventSpy.mockReturnValue({ detail, isTrusted: true } as unknown as Event);
+			let confirmed = false;
+			act(() => {
+				confirmed = result.current.confirm();
+			});
+			return confirmed;
+		};
+		try {
+			expect(personClicks(1)).toBe(false);
+			// the second half of the double-click: still armed
+			expect(personClicks(2)).toBe(false);
+			expect(result.current.isConfirming).toBe(true);
+			// a separate click confirms
+			expect(personClicks(1)).toBe(true);
+		} finally {
+			eventSpy.mockRestore();
+		}
+	});
+
+	it("a scripted click is never the second half of a double-click", () => {
+		// untrusted, like every test driver's
 		function DeleteButton({ onDelete }: { onDelete: () => void }) {
 			const { isConfirming, confirm } = useConfirmClick(5000);
 			return (
