@@ -82,6 +82,28 @@ describe("SafeMarkdown text direction", () => {
 		render(<SafeMarkdown>{"# عنوان\n\nمرحبا بالعالم\n\n- بند"}</SafeMarkdown>);
 		expect(screen.getByRole("heading", { level: 1 })).toHaveAttribute("dir", "auto");
 		expect(screen.getByText("مرحبا بالعالم")).toHaveAttribute("dir", "auto");
-		expect(screen.getByRole("list")).toHaveAttribute("dir", "auto");
+		expect(screen.getByRole("list")).toHaveAttribute("dir", "rtl");
+	});
+
+	it("gives loose lists and quotes the direction of the text inside their paragraphs", () => {
+		// dir="auto" on these would skip the nested paragraphs, which
+		// carry a dir of their own, and resolve to left-to-right
+		const { container } = render(
+			<SafeMarkdown>{"- **1.** بند\n\n- item\n\n> שלום world"}</SafeMarkdown>
+		);
+		const list = screen.getByRole("list");
+		expect(list.querySelectorAll("li > p")).toHaveLength(2);
+		expect(list).toHaveAttribute("dir", "rtl");
+		expect(container.querySelector("blockquote")).toHaveAttribute("dir", "rtl");
+		// each paragraph still follows its own text
+		expect(screen.getByText("item")).toHaveAttribute("dir", "auto");
+	});
+
+	it("keeps left-to-right containers left-to-right", () => {
+		const { container } = render(
+			<SafeMarkdown>{"1. one\n\n2. שתיים\n\n> quote with عربي"}</SafeMarkdown>
+		);
+		expect(screen.getByRole("list")).toHaveAttribute("dir", "ltr");
+		expect(container.querySelector("blockquote")).toHaveAttribute("dir", "ltr");
 	});
 });

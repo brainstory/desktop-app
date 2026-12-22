@@ -65,7 +65,8 @@ function ExternalLink({
 	);
 }
 
-type BlockTag = "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "blockquote";
+type BlockTag = "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
+type ContainerTag = "ul" | "ol" | "blockquote";
 
 /**
  * A block that takes its base direction from its own text: documents are
@@ -81,6 +82,42 @@ function autoDirBlock<T extends BlockTag>(tag: T) {
 	};
 }
 
+/** The first character with a direction of its own: a letter or a
+ * direction mark. */
+const FIRST_STRONG = /[\p{L}\u200E\u200F\u061C]/u;
+/** The right-to-left blocks (Hebrew, Arabic and their neighbours, the
+ * presentation forms, the RTL supplementary planes) and marks. */
+const RTL_CHARACTER =
+	/[\u0590-\u08FF\u200F\uFB1D-\uFDFF\uFE70-\uFEFC\u{10800}-\u{10FFF}\u{1E800}-\u{1EFFF}]/u;
+
+type MarkdownNode = NonNullable<ExtraProps["node"]>["children"][number];
+
+function textOf(node: MarkdownNode): string {
+	if (node.type === "text") return node.value;
+	return node.type === "element" ? node.children.map(textOf).join("") : "";
+}
+
+/** The direction of a text's first strong character, as dir="auto"
+ * decides it; undefined (inherit) when it has none. */
+function textDirection(text: string): "rtl" | "ltr" | undefined {
+	const strong = FIRST_STRONG.exec(text)?.[0];
+	if (strong === undefined) return undefined;
+	return RTL_CHARACTER.test(strong) ? "rtl" : "ltr";
+}
+
+/**
+ * A block holding other blocks (its bullets or quote border follow its
+ * direction). dir="auto" would not do: it skips descendants with a dir
+ * of their own, which every nested paragraph has, so a quote or a loose
+ * list would always come out left-to-right.
+ */
+function textDirContainer<T extends ContainerTag>(tag: T) {
+	return function TextDirContainer({ node, ...props }: ComponentPropsWithoutRef<T> & ExtraProps) {
+		const dir = textDirection((node?.children ?? []).map(textOf).join(""));
+		return createElement(tag, { dir, ...props });
+	};
+}
+
 // one stable object: a new `components` identity would remount every
 // rendered node on each render
 const COMPONENTS: Components = {
@@ -92,9 +129,9 @@ const COMPONENTS: Components = {
 	h4: autoDirBlock("h4"),
 	h5: autoDirBlock("h5"),
 	h6: autoDirBlock("h6"),
-	ul: autoDirBlock("ul"),
-	ol: autoDirBlock("ol"),
-	blockquote: autoDirBlock("blockquote")
+	ul: textDirContainer("ul"),
+	ol: textDirContainer("ol"),
+	blockquote: textDirContainer("blockquote")
 };
 
 /**
