@@ -1,4 +1,4 @@
-import { invokeCommand } from "@src/tauri/invoke";
+import { invokeCommand, type CommandArgs } from "@src/tauri/invoke";
 import type { UserSettings } from "@src/tauri/generated/UserSettings";
 
 /** The daily-reminder row in the settings form: the mapped shape the
@@ -119,15 +119,17 @@ export async function saveUserSettingsApi({
 	enabledLogQids,
 	notifications
 }: SaveUserSettingsOptions = {}): Promise<{ id: string }> {
-	const body: Record<string, unknown> = {};
+	// keys are the camelCase form of the Rust parameter names: Tauri
+	// drops an unknown key silently (an Option argument just reads None)
+	const body: CommandArgs<"saveUserSettings"> = {};
 	if (name) {
 		body.user = { name };
 	}
 	if (timezone) {
-		body.user = { ...(body.user as object), timezone };
+		body.user = { ...body.user, timezone };
 	}
 	if (enabledLogQids) {
-		body.enabled_log_question_ids = enabledLogQids;
+		body.enabledLogQuestionIds = enabledLogQids;
 	}
 	if (notifications) {
 		body.notifications = notifications;

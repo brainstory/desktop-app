@@ -107,6 +107,10 @@ type ModelIdArgs = { modelId: string };
  * Per-command signatures: `args` is what the frontend sends (undefined =
  * no arguments), `result` what the Rust command resolves with. Use
  * `invokeCommand` (tauri/invoke.ts) so both are checked.
+ *
+ * Argument keys are the camelCase form of the Rust parameter names
+ * (Tauri's default); contract.test.ts compares the two, because Tauri
+ * silently reads a misspelled optional argument as None.
  */
 interface CommandSignatures {
 	getUser: { args: undefined; result: UserData };
@@ -181,7 +185,14 @@ interface CommandSignatures {
 	stopVoiceCapture: { args: undefined; result: ArrayBuffer };
 	stopAndTranscribe: { args: undefined; result: { transcript: string } };
 	getUserSettings: { args: undefined; result: UserSettings };
-	saveUserSettings: { args: Record<string, unknown>; result: { id: string } };
+	saveUserSettings: {
+		args: {
+			user?: { name?: string; timezone?: string };
+			enabledLogQuestionIds?: number[];
+			notifications?: object[];
+		};
+		result: { id: string };
+	};
 	setAppPresence: { args: { dock: boolean; tray: boolean }; result: void };
 	setQuickCaptureEnabled: { args: { enabled: boolean }; result: void };
 	getUpdatesEnabled: { args: undefined; result: boolean };

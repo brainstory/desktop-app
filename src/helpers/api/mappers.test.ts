@@ -445,6 +445,23 @@ describe("saveUserSettingsApi", () => {
 		expect(call[0]).toBe("save_user_settings");
 		expect(call[1]).toEqual({ user: { timezone: "Europe/Berlin" } });
 	});
+
+	it("sends every field under the camelCase key the Rust command reads", async () => {
+		mockInvoke({ save_user_settings: () => ({ id: "settings" }) });
+		const notifications = [{ title: "Daily reminder", enabled: true }];
+		await saveUserSettingsApi({
+			name: "Ada",
+			timezone: "Europe/Berlin",
+			enabledLogQids: [1, 2, 10],
+			notifications
+		});
+		// a snake_case key here is dropped by Tauri without an error
+		expect(vi.mocked(invoke).mock.calls[0]![1]).toEqual({
+			user: { name: "Ada", timezone: "Europe/Berlin" },
+			enabledLogQuestionIds: [1, 2, 10],
+			notifications
+		});
+	});
 });
 
 describe("downloadModelApi", () => {
