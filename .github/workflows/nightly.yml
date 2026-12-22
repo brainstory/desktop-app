@@ -181,7 +181,9 @@ jobs:
             echo "apt-get attempt $attempt failed; retrying in $((attempt * 15))s" >&2
             sleep $((attempt * 15))
           done
-          cargo install tauri-driver --locked
+          # pinned like everything else this job runs: an unversioned
+          # install would run whatever was published last
+          cargo install tauri-driver --locked --version 2.2.0
 
       - name: Build debug binary (Linux)
         if: runner.os == 'Linux'
@@ -221,24 +223,47 @@ jobs:
       # The engine smoke test is the only guard that whisper.cpp and
       # llama.cpp actually RUN together in one process (the duplicate
       # ggml symbol tolerance). It needs real model files, so it runs
-      # here with tiny ones, cached across runs.
+      # here with tiny ones, cached across runs. The key carries the
+      # pinned sha256 prefixes below, so changing a pin refetches.
       - name: Restore tiny test models
         id: engine-models
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/engine-models
-          key: engine-models-tiny-v1
+          key: engine-models-tiny-921e4cf8686f-270cba1bd510
 
       - name: Download tiny test models
         if: steps.engine-models.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          mkdir -p "${RUNNER_TEMP}/engine-models"
-          curl -fL --retry 3 -o "${RUNNER_TEMP}/engine-models/whisper-tiny.en.bin" \
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin"
-          # stories260K: a ~1MB llama used by upstream llama.cpp tests
-          curl -fL --retry 3 -o "${RUNNER_TEMP}/engine-models/tiny.gguf" \
-            "https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf"
+          dir="${RUNNER_TEMP}/engine-models"
+          mkdir -p "$dir"
+          # Immutable revisions and sha256 pins, like the Parakeet step
+          # below: these files go straight into the native whisper.cpp and
+          # llama.cpp parsers, so a changed upstream file fails here
+          # instead of being cached.
+          #   whisper-tiny.en.bin: ggerganov/whisper.cpp ggml-tiny.en.bin
+          #   tiny.gguf: stories260K, a ~1MB llama used by upstream
+          #     llama.cpp tests
+          while read -r sha file url; do
+            curl -fL --retry 3 -o "$dir/$file" "$url"
+            # hash stdin: with a path argument, GNU sha256sum prefixes the
+            # line with "\" when the path has a backslash (RUNNER_TEMP on
+            # Windows), and the comparison below fails on a correct file
+            if command -v sha256sum >/dev/null; then
+              got=$(sha256sum < "$dir/$file" | cut -d' ' -f1)
+            else
+              got=$(shasum -a 256 < "$dir/$file" | cut -d' ' -f1)
+            fi
+            if [ "$got" != "$sha" ]; then
+              echo "::error::$file sha256 $got does not match the pin $sha"
+              rm -rf "$dir"
+              exit 1
+            fi
+          done <<'PINS'
+          921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f whisper-tiny.en.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en.bin
+          270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d tiny.gguf https://huggingface.co/ggml-org/models/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf
+          PINS
 
       - name: Engine smoke test (whisper + llama coexist)
         shell: bash
@@ -336,6 +361,15 @@ jobs:
           $voice.Speak("The quick brown fox jumps over the lazy dog.")
           $voice.Dispose()
 
+      # WHISPER_MODEL_PATH is deliberately NOT set yet, so the test's
+      # whisper branch (whisper.cpp next to ONNX Runtime in one process)
+      # is skipped here. Measured on Linux (2026-12): with it set the test
+      # fails on its own assertions - whisper without VAD ranges returns
+      # only the first of the two sentences (whisper.cpp skips the rest of
+      # the chunk after "single timestamp ending"), and whisper cannot read
+      # espeak-ng's voice at all ("quick roundfark"). Enable it once
+      # tests/model_gated/speech_pipeline.rs passes with a whisper model;
+      # until then engine_smoke above is what runs whisper in CI.
       - name: Speech pipeline test (VAD, RNNoise, Parakeet)
         shell: bash
         working-directory: src-tauri
