@@ -256,6 +256,11 @@ function RecordButton({
 	const micUnusable =
 		Boolean(micBlockedReason) && !micBlockedTransient && !isRecording && !voice.micStarting;
 	const isTextInput = chosenMode !== null ? chosenMode === "text" : storedTextMode || micUnusable;
+	/** The composer is in use: from here on typing is this session's
+	 * mode (not the stored preference). When the block clears, the
+	 * microphone must not replace the field under the person's hands -
+	 * the text would vanish and the next Space would start recording. */
+	const keepComposer = (): void => setChosenMode("text");
 
 	// Keyboard: Space toggles the mic with the same guards as the click
 	// (and only when no field has focus - typing a space must stay
@@ -377,7 +382,11 @@ function RecordButton({
 			{isTextInput ? (
 				<TextComposer
 					value={userTextInput}
-					onChange={setUserTextInput}
+					onChange={(next) => {
+						keepComposer();
+						setUserTextInput(next);
+					}}
+					onFocus={keepComposer}
 					onSend={handleTextSend}
 					disabled={Boolean(isDisabledOverride)}
 					sendLockedReason={

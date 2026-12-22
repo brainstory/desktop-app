@@ -640,6 +640,30 @@ describe("RecordButton", () => {
 			expect(screen.getByRole("button", { name: "Start recording" })).toBeInTheDocument();
 		});
 
+		it("keeps a composer in use, and its text, when the block clears", async () => {
+			mockInvoke({ start_voice_capture: () => null });
+			const p = props();
+			const view = render(<AudioRecorder {...p} micBlockedReason="Speech model needed" />);
+			const user = userEvent.setup();
+			await user.type(screen.getByLabelText("Type your response"), "half a");
+			view.rerender(<AudioRecorder {...p} />);
+			const box = screen.getByLabelText("Type your response");
+			expect(box).toHaveFocus();
+			await user.keyboard(" sentence");
+			expect(box).toHaveValue("half a sentence");
+			expect(callsTo("start_voice_capture")).toHaveLength(0);
+			// this session only: the stored preference is the person's own
+			expect(localStorage.getItem(STORAGE_KEYS.inputMode)).toBeNull();
+		});
+
+		it("keeps a focused composer before the first letter is typed", async () => {
+			const p = props();
+			const view = render(<AudioRecorder {...p} micBlockedReason="Speech model needed" />);
+			await userEvent.click(screen.getByLabelText("Type your response"));
+			view.rerender(<AudioRecorder {...p} />);
+			expect(screen.getByLabelText("Type your response")).toHaveFocus();
+		});
+
 		it("switches to typing when a lasting block arrives after mount", () => {
 			const p = props();
 			const view = render(<AudioRecorder {...p} />);

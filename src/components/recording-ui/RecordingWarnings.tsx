@@ -6,12 +6,14 @@ import Icon from "@ds/Icon";
 export function TextComposer({
 	value,
 	onChange,
+	onFocus,
 	onSend,
 	disabled = false,
 	sendLockedReason
 }: {
 	value: string;
 	onChange: (next: string) => void;
+	onFocus?: () => void;
 	onSend: () => void;
 	/** locked while a message is being transcribed or answered */
 	disabled?: boolean;
@@ -57,6 +59,7 @@ export function TextComposer({
 					rows={5}
 					value={value}
 					onChange={(e) => onChange(e.target.value)}
+					onFocus={onFocus}
 					onKeyDown={handleKeyDown}
 				></textarea>
 				<p className="w-full max-w-[500px] text-xs text-stone-500 text-left mt-1">
