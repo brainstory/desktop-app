@@ -2,6 +2,7 @@ import type { IdeaDetail } from "@src/types";
 import { useState, useRef, useEffect } from "react";
 import { updateIdeaTitleApi, deleteIdeaApi } from "@helpers/api/idea";
 import { continuationChatUrl, isContinuation } from "@helpers/ideas";
+import { normalizeApiError } from "@helpers/helpers";
 import { exportIdeaApi, shortenHomePath } from "@helpers/api/share";
 import { CONFIRM_DELETE_ANNOUNCEMENT, useConfirmClick, useTimeout } from "@src/hooks/useTimeout";
 import Button from "@ds/Button";
@@ -20,6 +21,24 @@ interface IdeaTitleBarProps {
 	/** finished feedback items hanging off this idea: the delete
 	 * confirmation names what it cascades to */
 	feedbackCount?: number;
+	/** unfinished feedback chats on this idea, which a delete removes too */
+	feedbackDraftCount?: number;
+	/** the idea's feedback could not be loaded: the delete confirmation
+	 * cannot count it, so it warns that any feedback goes as well */
+	feedbackUnknown?: boolean;
+	/** the document editor is open: a note added now would make its save
+	 * impossible (the backend refuses edits on ideas with notes) */
+	isEditingDocument?: boolean;
+}
+
+/** "Delete idea and 2 feedback items and 1 feedback draft?": everything
+ * the delete cascades to, by name. */
+function deleteConfirmLabel(finished: number, drafts: number, unknown: boolean): string {
+	if (unknown) return "Delete idea and any feedback?";
+	const parts: string[] = [];
+	if (finished > 0) parts.push(`${finished} feedback item${finished === 1 ? "" : "s"}`);
+	if (drafts > 0) parts.push(`${drafts} feedback draft${drafts === 1 ? "" : "s"}`);
+	return parts.length > 0 ? `Delete idea and ${parts.join(" and ")}?` : "Delete idea?";
 }
 
 export default function IdeaTitleBar({
@@ -28,7 +47,10 @@ export default function IdeaTitleBar({
 	parentId,
 	onNoteAdded,
 	onTitleSaved,
-	feedbackCount = 0
+	feedbackCount = 0,
+	feedbackDraftCount = 0,
+	feedbackUnknown = false,
+	isEditingDocument = false
 }: IdeaTitleBarProps) {
 	const { openSnackbar } = useSnackbar();
 	const [exportState, setExportState] = useState<string | null>(null);
@@ -50,6 +72,14 @@ export default function IdeaTitleBar({
 	// running onBlur with the previous render's closure, which would
 	// commit an Escaped draft or rename twice on Enter.
 	const sessionFinishedRef = useRef(true);
+	// Renames can overlap (a second one committed while the first is
+	// still saving): only the latest request may roll the shown title
+	// back, and it falls back to the newest title the backend confirmed
+	// (not to whatever was on screen when that request started).
+	const renameRequestRef = useRef(0);
+	const confirmedTitleRef = useRef({ request: 0, title: idea.title ?? "" });
+	// export is offered for own ideas and feedback, never continuations
+	const canExport = isOwnIdea && !isContinuation(idea);
 
 	let createdByText = "You";
 	if (idea.creatorName) {
@@ -88,16 +118,24 @@ export default function IdeaTitleBar({
 			setIsEditing(false);
 			return;
 		}
-		const previous = editedTitle;
+		const request = ++renameRequestRef.current;
 		// optimistic: reverted if the save fails
 		setEditedTitle(trimmed);
 		setIsEditing(false);
 		updateIdeaTitleApi(idea.id, trimmed)
-			.then(() => onTitleSaved?.(trimmed))
+			.then(() => {
+				// an older rename's answer arriving after a newer one's
+				// must not overwrite it
+				if (request < confirmedTitleRef.current.request) return;
+				confirmedTitleRef.current = { request, title: trimmed };
+				onTitleSaved?.(trimmed);
+			})
 			.catch((err) => {
 				console.error("rename failed", err);
-				setEditedTitle(previous);
 				openSnackbar(false, "Error: Could not save the new title");
+				// a newer rename owns the displayed title now
+				if (request !== renameRequestRef.current) return;
+				setEditedTitle(confirmedTitleRef.current.title);
 			});
 	};
 
@@ -133,6 +171,9 @@ export default function IdeaTitleBar({
 			})
 			.catch((err) => {
 				console.error("export failed", err);
+				// the button label alone says nothing about the cause and
+				// is not announced: report it like every other action here
+				openSnackbar(false, `Could not export: ${normalizeApiError(err)}`);
 				setExportState("error");
 				scheduleExportReset(() => setExportState(null), 4000);
 			});
@@ -178,14 +219,17 @@ export default function IdeaTitleBar({
 				</Button>
 			);
 		}
-		if (isOwnIdea && !parentId) {
+		// not while the document editor is open: the backend refuses a
+		// document save once the idea has notes, so a note added mid-edit
+		// would strand the edit
+		if (isOwnIdea && !parentId && !isEditingDocument) {
 			buttons.push(
 				<Button variant="pink" key="add-note" onClick={() => setIsNoteOpen(true)}>
 					Add Note
 				</Button>
 			);
 		}
-		if (isOwnIdea && !isContinuation(idea)) {
+		if (canExport) {
 			buttons.push(
 				<Button variant="pink" key="export" onClick={handleExport}>
 					{exportState === "exporting"
@@ -208,7 +252,7 @@ export default function IdeaTitleBar({
 				classes={confirmingDelete ? "ring-red-400 text-red-600" : ""}
 			>
 				{confirmingDelete
-					? `Delete idea${feedbackCount > 0 ? ` and ${feedbackCount} feedback item${feedbackCount === 1 ? "" : "s"}?` : "?"} (${secondsLeft ?? 0}s)`
+					? `${deleteConfirmLabel(feedbackCount, feedbackDraftCount, feedbackUnknown)} (${secondsLeft ?? 0}s)`
 					: "Delete"}
 			</Button>,
 			// Announced once when armed, outside the button and not on
@@ -223,7 +267,7 @@ export default function IdeaTitleBar({
 	return (
 		<div className="px-5 pt-5 md:px-7 md:pt-7">
 			<div className="flex flex-wrap gap-4 justify-between">
-				<div className="flex flex-wrap gap-4 justify-between">
+				<div className="flex flex-wrap gap-4 justify-between min-w-0">
 					{parentId && (
 						<a
 							href={`/idea?id=${parentId}`}
@@ -236,11 +280,16 @@ export default function IdeaTitleBar({
 							/>
 						</a>
 					)}
-					<div className="flex flex-col">
-						<div className="flex flex-row text-left text-base text-stone-900">
+					<div className="flex flex-col min-w-0">
+						<div className="flex flex-row text-left text-base text-stone-900 min-w-0">
 							{!isEditing && (
-								<div className="flex flex-row items-center relative group">
-									<h1 className="md:mr-2 relative">{editedTitle}</h1>
+								<div className="flex flex-row items-center relative group min-w-0">
+									{/* min-w-0 up the flex chain + break-words: a
+									    title that is one long unbroken run (a URL)
+									    wraps instead of widening the bar */}
+									<h1 dir="auto" className="md:mr-2 relative min-w-0 break-words">
+										{editedTitle}
+									</h1>
 									<button
 										onClick={startEditing}
 										aria-label="Rename idea"
@@ -258,6 +307,7 @@ export default function IdeaTitleBar({
 									<input
 										ref={inputRef}
 										aria-label="Idea title"
+										dir="auto"
 										value={draftTitle}
 										onChange={(e) => setDraftTitle(e.target.value)}
 										onKeyDown={handleKeyDown}
@@ -292,7 +342,7 @@ export default function IdeaTitleBar({
 					</div>
 					{/* privacy note: previously buried in a title attribute,
 					    invisible to keyboard and touch users */}
-					{isOwnIdea && (
+					{canExport && (
 						<p className="text-[10px] leading-tight text-stone-500 max-w-[220px] text-right">
 							Exports the summary only — the transcript stays on this device.
 						</p>

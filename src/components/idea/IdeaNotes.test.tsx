@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -82,5 +82,46 @@ describe("IdeaNotes", () => {
 		expect(await screen.findByRole("alert")).toHaveTextContent("db locked");
 		expect(screen.getByText("First thought")).toBeInTheDocument();
 		expect(onChanged).not.toHaveBeenCalled();
+	});
+});
+
+describe("IdeaNotes callbacks and announcements", () => {
+	it("calls onChanged without the delete command's result", async () => {
+		// the page's refresh callback takes its own first argument (a
+		// failure message): the {id, noteId} result must not land there
+		const user = userEvent.setup();
+		mockInvoke({ delete_idea_note: () => ({ id: "i1", noteId: "n1" }) });
+		const onChanged = vi.fn();
+		render(<IdeaNotes ideaId="i1" notes={notes} onChanged={onChanged} />);
+		await user.click(screen.getAllByRole("button", { name: "Remove" })[0]!);
+		await user.click(screen.getByRole("button", { name: /Remove\?/ }));
+		await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+		expect(onChanged.mock.calls[0]).toEqual([]);
+	});
+
+	it("announces the armed remove once, not on every countdown tick", () => {
+		vi.useFakeTimers();
+		try {
+			mockInvoke({});
+			render(<IdeaNotes ideaId="i1" notes={[notes[0]!]} onChanged={() => {}} />);
+			// mounted before arming, so the text change is what is announced
+			const status = screen.getByRole("status");
+			expect(status).toBeEmptyDOMElement();
+
+			fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+			const announced = "Click again to remove the note, resets in 5 seconds";
+			expect(status).toHaveTextContent(announced);
+			act(() => {
+				vi.advanceTimersByTime(2000);
+			});
+			expect(screen.getByRole("button", { name: /Remove\?/ })).toHaveTextContent("(3s)");
+			expect(status).toHaveTextContent(announced);
+			act(() => {
+				vi.advanceTimersByTime(3000);
+			});
+			expect(status).toBeEmptyDOMElement();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

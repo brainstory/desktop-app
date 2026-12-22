@@ -260,3 +260,145 @@ describe("IdeaTitleBar actions", () => {
 		});
 	});
 });
+
+describe("IdeaTitleBar overlapping renames", () => {
+	/** update_idea calls that stay pending until the test settles them */
+	function pendingRenames() {
+		const calls: { title: string; resolve: () => void; reject: (e: unknown) => void }[] = [];
+		mockInvoke({
+			update_idea: (args) =>
+				new Promise((resolve, reject) => {
+					calls.push({
+						title: (args as { title: string }).title,
+						resolve: () => resolve({ id: "i1" }),
+						reject
+					});
+				})
+		});
+		return calls;
+	}
+
+	async function rename(user: ReturnType<typeof userEvent.setup>, title: string) {
+		const input = await startEditing(user);
+		await user.clear(input);
+		await user.type(input, `${title}{Enter}`);
+	}
+
+	it("an older rename failing late does not undo the newer one", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const user = userEvent.setup();
+		const calls = pendingRenames();
+		const onTitleSaved = vi.fn();
+		render(
+			<SnackbarProvider>
+				<IdeaTitleBar idea={idea} isOwnIdea={true} onTitleSaved={onTitleSaved} />
+			</SnackbarProvider>
+		);
+		await rename(user, "B");
+		await rename(user, "C");
+		expect(calls.map((c) => c.title)).toEqual(["B", "C"]);
+
+		await act(async () => calls[1]!.resolve());
+		await act(async () => calls[0]!.reject(new Error("db locked")));
+		expect(await screen.findByText("Error: Could not save the new title")).toBeInTheDocument();
+		// the database holds C, and so does the page
+		expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("C");
+		expect(onTitleSaved.mock.calls).toEqual([["C"]]);
+		vi.restoreAllMocks();
+	});
+
+	it("the newer rename failing falls back to the title the backend last confirmed", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const user = userEvent.setup();
+		const calls = pendingRenames();
+		const onTitleSaved = vi.fn();
+		render(
+			<SnackbarProvider>
+				<IdeaTitleBar idea={idea} isOwnIdea={true} onTitleSaved={onTitleSaved} />
+			</SnackbarProvider>
+		);
+		await rename(user, "B");
+		await rename(user, "C");
+
+		await act(async () => calls[0]!.resolve());
+		await act(async () => calls[1]!.reject(new Error("db locked")));
+		// B was saved, C was not: neither the original title nor C
+		await waitFor(() =>
+			expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("B")
+		);
+		expect(onTitleSaved.mock.calls).toEqual([["B"]]);
+		vi.restoreAllMocks();
+	});
+
+	it("an older success arriving after a newer one does not overwrite it", async () => {
+		const user = userEvent.setup();
+		const calls = pendingRenames();
+		const onTitleSaved = vi.fn();
+		render(
+			<SnackbarProvider>
+				<IdeaTitleBar idea={idea} isOwnIdea={true} onTitleSaved={onTitleSaved} />
+			</SnackbarProvider>
+		);
+		await rename(user, "B");
+		await rename(user, "C");
+		await act(async () => calls[1]!.resolve());
+		await act(async () => calls[0]!.resolve());
+		expect(onTitleSaved.mock.calls).toEqual([["C"]]);
+		expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("C");
+	});
+});
+
+describe("IdeaTitleBar export", () => {
+	it("reports why an export failed, not only that it did", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const user = userEvent.setup();
+		mockInvoke({
+			export_idea: () => {
+				throw "Permission denied (os error 13)";
+			}
+		});
+		renderBar();
+		await user.click(
+			screen.getByRole("button", { name: "Share with another Brainstory user" })
+		);
+		expect(
+			await screen.findByText("Could not export: Permission denied (os error 13)")
+		).toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "Export failed" })).toBeInTheDocument();
+		vi.restoreAllMocks();
+	});
+
+	it("shows the export note only where an export is offered", () => {
+		mockInvoke({});
+		renderBar({ type: "continuation", summary: "# Continued" });
+		expect(
+			screen.queryByRole("button", { name: "Share with another Brainstory user" })
+		).not.toBeInTheDocument();
+		expect(screen.queryByText(/Exports the summary only/)).not.toBeInTheDocument();
+	});
+});
+
+describe("IdeaTitleBar delete confirmation text", () => {
+	function armed(props: Partial<React.ComponentProps<typeof IdeaTitleBar>>) {
+		mockInvoke({});
+		render(
+			<SnackbarProvider>
+				<IdeaTitleBar idea={idea} isOwnIdea={true} {...props} />
+			</SnackbarProvider>
+		);
+		fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+		return screen.getByRole("button", { name: /Delete idea/ });
+	}
+
+	it("names finished feedback and drafts", () => {
+		expect(armed({ feedbackCount: 2, feedbackDraftCount: 1 })).toHaveTextContent(
+			"Delete idea and 2 feedback items and 1 feedback draft? (5s)"
+		);
+	});
+
+	it("warns about feedback it could not count", () => {
+		expect(armed({ feedbackUnknown: true })).toHaveTextContent(
+			"Delete idea and any feedback? (5s)"
+		);
+	});
+});

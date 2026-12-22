@@ -50,9 +50,11 @@ export default function NoteModal({ ideaId, note, onClose, onSaved }: NoteModalP
 			: addIdeaNoteApi(ideaId, trimmed);
 		request
 			.then(() => {
-				if (!isMountedRef.current) return;
+				// the note is stored: the page must hear about it even if
+				// the modal is already gone, or it would show neither a
+				// confirmation nor the note
 				onSaved();
-				onClose();
+				if (isMountedRef.current) onClose();
 			})
 			.catch((err) => {
 				if (!isMountedRef.current) return;
@@ -82,7 +84,12 @@ export default function NoteModal({ ideaId, note, onClose, onSaved }: NoteModalP
 		};
 	}, []);
 
-	const requestClose = () => dialogRef.current?.close();
+	// No close path may dismiss the modal while a save is pending: the
+	// result (and on failure the typed text) would be lost with it.
+	const requestClose = () => {
+		if (isSavingRef.current) return;
+		dialogRef.current?.close();
+	};
 
 	const title = isEdit ? "Edit note" : "Add a note";
 	return (
@@ -91,8 +98,15 @@ export default function NoteModal({ ideaId, note, onClose, onSaved }: NoteModalP
 			aria-label={title}
 			onClose={onClose}
 			// Escape synthesizes cancel; closing through the dialog keeps
-			// one close path
-			onCancel={requestClose}
+			// one close path. Cancelled while saving, so the native close
+			// that would follow does not happen either.
+			onCancel={(event) => {
+				if (isSavingRef.current) {
+					event.preventDefault();
+					return;
+				}
+				requestClose();
+			}}
 			className="bg-transparent p-0 max-w-none w-auto"
 		>
 			{/* the visual + click-dismiss backdrop, inside the dialog so
@@ -111,6 +125,7 @@ export default function NoteModal({ ideaId, note, onClose, onSaved }: NoteModalP
 					<textarea
 						ref={textareaRef}
 						aria-label="Note"
+						dir="auto"
 						rows={5}
 						value={text}
 						onChange={(e) => setText(e.target.value)}

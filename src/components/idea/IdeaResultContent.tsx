@@ -52,8 +52,15 @@ function IdeaResultContentInner() {
 	const [errorFound, setErrorFound] = useState(false);
 	const [editingDocument, setEditingDocument] = useState(false);
 	const [documentDraft, setDocumentDraft] = useState("");
+	// the document as it was when the editor opened: what a save is
+	// checked against (idea.summary can be refreshed underneath it)
+	const [documentBaseline, setDocumentBaseline] = useState("");
 	const [savingDocument, setSavingDocument] = useState(false);
 	const [ideaChildren, setIdeaChildren] = useState<IdeaFeedbackItem[] | null>(null);
+	// the children request failed: "no feedback" must not be shown (or
+	// acted on) as if it were known
+	const [childrenFailed, setChildrenFailed] = useState(false);
+	const [retryingChildren, setRetryingChildren] = useState(false);
 	const [continuations, setContinuations] = useState<IdeaFeedbackItem[]>([]);
 	const [headingIdxToComments, setHeadingIdxToComments] = useState<
 		Record<number, FeedbackComment[]>
@@ -91,20 +98,21 @@ function IdeaResultContentInner() {
 			getIdeaApi(id),
 			getIdeaChildrenApi(id).catch((err) => {
 				// feedback children are auxiliary: the page still renders
-				// without them
+				// without them, but as "unknown" (null), never as "none"
 				console.error("failed to load feedback for idea", id, err);
-				return [];
+				return null;
 			})
 		])
 			.then(([res, children]) => {
 				if (isCurrent) {
-					setContinuations(children.filter(isContinuation));
-					const [updateIdeaChildren, updateOidHeadingToFeedbackComments] = mapComments(
-						children.filter((child) => !isContinuation(child)),
-						res.resultJson ?? []
-					);
-					setIdeaChildren(updateIdeaChildren);
-					setHeadingIdxToComments(updateOidHeadingToFeedbackComments);
+					if (children === null) {
+						setChildrenFailed(true);
+					} else {
+						const split = splitChildren(children, res.resultJson ?? []);
+						setContinuations(split.continuations);
+						setIdeaChildren(split.feedback);
+						setHeadingIdxToComments(split.headingIdxToComments);
+					}
 
 					setIsUnread(res.isUnread ?? false);
 					const ideaContent: IdeaDetail = {
@@ -181,6 +189,25 @@ function IdeaResultContentInner() {
 		[ideaId, openSnackbar]
 	);
 
+	/** Second attempt at the feedback children after a failed load. */
+	const retryChildren = () => {
+		if (!ideaId || retryingChildren) return;
+		setRetryingChildren(true);
+		getIdeaChildrenApi(ideaId)
+			.then((children) => {
+				const split = splitChildren(children, idea.resultJson ?? []);
+				setContinuations(split.continuations);
+				setIdeaChildren(split.feedback);
+				setHeadingIdxToComments(split.headingIdxToComments);
+				setChildrenFailed(false);
+			})
+			.catch((err) => {
+				console.error("failed to load feedback for idea", ideaId, err);
+				openSnackbar(false, "Error: Could not load the feedback on this idea");
+			})
+			.finally(() => setRetryingChildren(false));
+	};
+
 	const copyMarkdown = async () => {
 		try {
 			await navigator.clipboard.writeText(idea.summary ?? "");
@@ -207,8 +234,8 @@ function IdeaResultContentInner() {
 		setSavingDocument(true);
 		try {
 			// the expected previous text makes the backend refuse a save
-			// over a document that changed since it was opened
-			await setIdeaResultApi(ideaId, documentDraft, idea.summary ?? "");
+			// over a document that changed since the editor was opened
+			await setIdeaResultApi(ideaId, documentDraft, documentBaseline);
 		} catch (err) {
 			console.error("document save failed", err);
 			openSnackbar(false, `Error: ${describeError(err).message}`);
@@ -230,16 +257,22 @@ function IdeaResultContentInner() {
 	// structured notes are shown as the editable list below; the rendered
 	// "## Notes" section would duplicate them. Without structured notes
 	// (legacy rows), the section stays so nothing is lost.
-	const documentSections =
+	// The notes section is the LAST "## Notes" heading and everything
+	// after it - the backend's rule, and stripNotesSection's. Cutting
+	// there (instead of filtering by heading) keeps an earlier section
+	// that happens to be called Notes, keeps every remaining section at
+	// its index (comments and reactions are keyed by it), and drops the
+	// extra sections a "## " line inside a note creates.
+	const allSections = idea.resultJson ?? [];
+	const notesStart =
 		notes.length > 0
-			? (idea.resultJson ?? []).filter(
-					(section) => (section.heading ?? "").trim() !== "## Notes"
-				)
-			: (idea.resultJson ?? []);
+			? allSections.map((section) => (section.heading ?? "").trim()).lastIndexOf("## Notes")
+			: -1;
+	const documentSections = notesStart === -1 ? allSections : allSections.slice(0, notesStart);
 	const summaryMarkdown = notes.length > 0 ? stripNotesSection(idea.summary ?? "") : idea.summary;
 	const notesBlock =
 		!editingDocument && notes.length > 0 && ideaId ? (
-			<IdeaNotes ideaId={ideaId} notes={notes} onChanged={reloadIdea} />
+			<IdeaNotes ideaId={ideaId} notes={notes} onChanged={() => reloadIdea()} />
 		) : null;
 	const tabData: {
 		label: string;
@@ -304,6 +337,7 @@ function IdeaResultContentInner() {
 												className="text-sm underline"
 												onClick={() => {
 													setDocumentDraft(idea.summary ?? "");
+													setDocumentBaseline(idea.summary ?? "");
 													setEditingDocument(true);
 												}}
 											>
@@ -322,6 +356,7 @@ function IdeaResultContentInner() {
 										</label>
 										<textarea
 											id="document-markdown"
+											dir="auto"
 											className="w-full min-h-96 border border-stone-300 rounded p-3 text-sm"
 											value={documentDraft}
 											onChange={(event) =>
@@ -379,7 +414,27 @@ function IdeaResultContentInner() {
 		// The tab opens for any child, an unfinished draft included (the
 		// tab is where that draft is resumed from), but the count is only
 		// the finished feedback.
-		if (ideaChildren && ideaChildren.length > 0) {
+		if (childrenFailed) {
+			// unknown is not empty: say so and offer another attempt,
+			// instead of a disabled "no feedback" tab
+			tabData.push({
+				label: "Feedback",
+				param: "feedback",
+				content: (
+					<div role="alert" className="flex items-center gap-3 mx-10 my-8 text-sm">
+						<p>Couldn&rsquo;t load the feedback on this idea.</p>
+						<button
+							type="button"
+							className="underline"
+							onClick={retryChildren}
+							disabled={retryingChildren}
+						>
+							Try again
+						</button>
+					</div>
+				)
+			});
+		} else if (ideaChildren && ideaChildren.length > 0) {
 			const feedbackCount = finishedFeedback(ideaChildren).length;
 			tabData.push({
 				label: feedbackCount > 0 ? `Feedback (${feedbackCount})` : "Feedback",
@@ -430,9 +485,16 @@ function IdeaResultContentInner() {
 					idea={idea}
 					isOwnIdea={isOwn}
 					parentId={parentIdea?.id}
-					onNoteAdded={reloadIdea}
+					onNoteAdded={() => reloadIdea()}
 					onTitleSaved={handleTitleSaved}
+					// everything a delete cascades to: finished feedback
+					// and unfinished feedback chats alike
 					feedbackCount={finishedFeedback(ideaChildren ?? []).length}
+					feedbackDraftCount={
+						(ideaChildren ?? []).filter((child) => child.isDraft).length
+					}
+					feedbackUnknown={childrenFailed}
+					isEditingDocument={editingDocument}
 				/>
 				{isContinuation(idea) && parentIdea && (
 					<p className="px-7 py-2 text-sm">
@@ -479,6 +541,23 @@ function IdeaResultContentInner() {
 			</div>
 		);
 	}
+}
+
+/** The idea's children by role: continuation sessions, and feedback
+ * with its comments filed under the section they refer to. */
+function splitChildren(
+	children: IdeaFeedbackItem[],
+	sections: { heading?: string | null }[]
+): {
+	continuations: IdeaFeedbackItem[];
+	feedback: IdeaFeedbackItem[];
+	headingIdxToComments: Record<number, FeedbackComment[]>;
+} {
+	const [feedback, headingIdxToComments] = mapComments(
+		children.filter((child) => !isContinuation(child)),
+		sections
+	);
+	return { continuations: children.filter(isContinuation), feedback, headingIdxToComments };
 }
 
 function mapComments(

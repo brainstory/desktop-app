@@ -512,3 +512,116 @@ describe("IdeaResultContent comment reactions", () => {
 		);
 	});
 });
+
+describe("IdeaResultContent when the feedback children fail to load", () => {
+	it("does not pass 'unknown' off as 'no feedback': retry tab, no edit, a delete that warns", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		let attempts = 0;
+		mockInvoke({
+			get_idea: () => rawIdea(),
+			get_reactions: () => noReactions,
+			get_idea_children: () => {
+				attempts++;
+				if (attempts === 1) throw new Error("db busy");
+				return { ideas: [feedbackChild("f1", "## Thoughts")] };
+			}
+		});
+		render(<IdeaResultContent />);
+		const user = userEvent.setup();
+		const tab = await screen.findByRole("tab", { name: "Feedback" });
+		expect(tab).toBeEnabled();
+		// editing is refused while feedback may exist
+		expect(screen.queryByRole("button", { name: "Edit document" })).not.toBeInTheDocument();
+		// the delete cascades to feedback that could not be counted
+		await user.click(screen.getByRole("button", { name: "Delete" }));
+		expect(
+			screen.getByRole("button", { name: /Delete idea and any feedback\?/ })
+		).toBeInTheDocument();
+
+		await user.click(tab);
+		expect(screen.getByRole("alert")).toHaveTextContent(
+			"Couldn’t load the feedback on this idea."
+		);
+		await user.click(screen.getByRole("button", { name: "Try again" }));
+		expect(await screen.findByRole("tab", { name: "Feedback (1)" })).toBeEnabled();
+	});
+});
+
+describe("IdeaResultContent delete confirmation", () => {
+	it("names the unfinished feedback drafts the delete removes too", async () => {
+		mockInvoke({
+			get_idea: () => rawIdea(),
+			get_reactions: () => noReactions,
+			get_idea_children: () => ({
+				ideas: [feedbackChild("fd1", ""), feedbackChild("f1", "## Thoughts")]
+			})
+		});
+		render(<IdeaResultContent />);
+		await userEvent.setup().click(await screen.findByRole("button", { name: "Delete" }));
+		expect(
+			screen.getByRole("button", {
+				name: /Delete idea and 1 feedback item and 1 feedback draft\?/
+			})
+		).toBeInTheDocument();
+	});
+
+	it("mentions a lone draft instead of a bare 'Delete idea?'", async () => {
+		mockInvoke({
+			get_idea: () => rawIdea(),
+			get_reactions: () => noReactions,
+			get_idea_children: () => ({ ideas: [feedbackChild("fd1", "")] })
+		});
+		render(<IdeaResultContent />);
+		await userEvent.setup().click(await screen.findByRole("button", { name: "Delete" }));
+		expect(
+			screen.getByRole("button", { name: /Delete idea and 1 feedback draft\?/ })
+		).toBeInTheDocument();
+	});
+});
+
+describe("IdeaResultContent notes section", () => {
+	it("hides only the trailing notes section: the last '## Notes' and everything after it", async () => {
+		mockInvoke({
+			get_idea: () =>
+				rawIdea({
+					result: "# Title\n\n## Notes\nearly\n\n## Plan\nplan body\n\n## Notes\n\n- first\n\n## Next steps\nfrom a note",
+					result_json: [
+						{ heading: "", body: "" },
+						{ heading: "# Title", body: "" },
+						// a section of the writeup that happens to be called Notes
+						{ heading: "## Notes", body: "early" },
+						{ heading: "## Plan", body: "plan body" },
+						// the rendered notes; a "## " line inside a note
+						// became its own section
+						{ heading: "## Notes", body: "- first" },
+						{ heading: "## Next steps", body: "from a note" }
+					],
+					notes: [
+						{
+							id: "n1",
+							text: "first\n## Next steps\nfrom a note",
+							created_at: "2026-01-02T10:00:00"
+						}
+					]
+				}),
+			get_reactions: () => ({
+				sections: [{ sectionIndex: 3, emoji: "👍", mine: false, from: "Ada" }],
+				comments: []
+			}),
+			get_idea_children: () => ({ ideas: [] })
+		});
+		render(<IdeaResultContent />);
+		expect(await screen.findByRole("heading", { name: "Plan" })).toBeInTheDocument();
+		// the writeup's own Notes section stays, exactly once
+		expect(screen.getAllByRole("heading", { name: "Notes" })).toHaveLength(1);
+		expect(screen.getByText("early")).toBeInTheDocument();
+		// nothing from the notes section leaks into the document
+		expect(screen.queryByRole("heading", { name: "Next steps" })).not.toBeInTheDocument();
+		// Plan kept its index (3): its reaction still sits on it
+		const plan = document.getElementById("heading-3")!;
+		expect(within(plan).getByRole("heading", { name: "Plan" })).toBeInTheDocument();
+		expect(
+			await within(plan).findByRole("button", { name: "agree 👍, 1" })
+		).toBeInTheDocument();
+	});
+});

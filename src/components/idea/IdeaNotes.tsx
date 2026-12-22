@@ -4,9 +4,11 @@ import { useStore } from "@nanostores/react";
 import type { IdeaNote } from "@src/types";
 import { deleteIdeaNoteApi } from "@helpers/api/idea";
 import { formatISO8601ToHumanReadable, normalizeApiError } from "@helpers/helpers";
-import { useConfirmClick } from "@src/hooks/useTimeout";
+import { CONFIRM_RESET_MS, useConfirmClick } from "@src/hooks/useTimeout";
 import { $userState } from "@components/global/userStore";
 import NoteModal from "./NoteModal";
+
+const CONFIRM_REMOVE_ANNOUNCEMENT = `Click again to remove the note, resets in ${CONFIRM_RESET_MS / 1000} seconds`;
 
 interface IdeaNotesProps {
 	ideaId: string;
@@ -76,7 +78,9 @@ function NoteRow({
 		setRemoving(true);
 		setError(null);
 		deleteIdeaNoteApi(ideaId, note.id)
-			.then(onRemoved)
+			// never hand the command's result on: the page's refresh
+			// callback takes its own (differently typed) argument
+			.then(() => onRemoved())
 			.catch((err) => {
 				setError(normalizeApiError(err));
 				setRemoving(false);
@@ -86,7 +90,9 @@ function NoteRow({
 	return (
 		<li className="flex items-start gap-3">
 			<div className="flex-1 min-w-0">
-				<p className="whitespace-pre-wrap break-words text-stone-800">{note.text}</p>
+				<p dir="auto" className="whitespace-pre-wrap break-words text-stone-800">
+					{note.text}
+				</p>
 				<p className="text-xs text-stone-500 mt-1">
 					{formatISO8601ToHumanReadable(
 						note.createdAt,
@@ -118,11 +124,11 @@ function NoteRow({
 					{isConfirming ? `Remove? (${secondsLeft ?? 0}s)` : "Remove"}
 				</button>
 			</div>
-			{isConfirming && (
-				<span role="status" className="sr-only">
-					{`Click again to remove the note, resets in ${secondsLeft ?? 0} seconds`}
-				</span>
-			)}
+			{/* Always mounted, constant text: announced once when armed, not
+			    on every countdown tick */}
+			<span role="status" className="sr-only">
+				{isConfirming ? CONFIRM_REMOVE_ANNOUNCEMENT : ""}
+			</span>
 		</li>
 	);
 }

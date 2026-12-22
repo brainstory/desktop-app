@@ -83,3 +83,20 @@ describe("document editing", () => {
 		expect(screen.getByLabelText("Document Markdown")).toBeInTheDocument();
 	});
 });
+
+describe("document editing and notes", () => {
+	it("offers no Add Note while the editor is open (a note would make the save impossible)", async () => {
+		const user = userEvent.setup();
+		mockInvoke({
+			get_idea: () => idea,
+			get_idea_children: () => ({ ideas: [] }),
+			get_reactions: () => ({ sections: [], comments: [] })
+		});
+		render(<IdeaResultContent />);
+		expect(await screen.findByRole("button", { name: "Add Note" })).toBeInTheDocument();
+		await user.click(screen.getByRole("button", { name: "Edit document" }));
+		expect(screen.queryByRole("button", { name: "Add Note" })).not.toBeInTheDocument();
+		await user.click(screen.getByRole("button", { name: "Cancel" }));
+		expect(screen.getByRole("button", { name: "Add Note" })).toBeInTheDocument();
+	});
+});
