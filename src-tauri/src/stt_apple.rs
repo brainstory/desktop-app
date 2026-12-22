@@ -143,7 +143,9 @@ fn remove_stale_temp_audio_in(dir: &Path, is_running: impl Fn(u32) -> bool) -> u
 
 #[cfg(test)]
 mod temp_audio_tests {
-	use super::{process_is_running, remove_stale_temp_audio_in, TempAudio, TEMP_AUDIO_MAX_AGE};
+	#[cfg(unix)]
+	use super::process_is_running;
+	use super::{remove_stale_temp_audio_in, TempAudio, TEMP_AUDIO_MAX_AGE};
 
 	#[test]
 	fn the_recording_is_removed_when_the_analysis_returns_fails_or_panics() {

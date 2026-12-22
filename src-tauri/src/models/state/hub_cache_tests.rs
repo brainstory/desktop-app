@@ -1,5 +1,7 @@
 use super::hub_cache_file;
-use crate::models::{hf_blob_path, CompanionFile, ModelKind, ModelSpec};
+#[cfg(target_family = "unix")]
+use crate::models::hf_blob_path;
+use crate::models::{CompanionFile, ModelKind, ModelSpec};
 use std::path::{Path, PathBuf};
 
 const PINNED: &[u8] = b"the pinned model bytes";

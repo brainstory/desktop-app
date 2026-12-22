@@ -860,7 +860,9 @@ pub fn remove_cached_model(
 
 #[cfg(test)]
 mod hf_cache_tests {
-	use super::{hf_cache_model_path, model_url, LLM_MODELS, STT_MODELS};
+	#[cfg(target_family = "unix")]
+	use super::hf_cache_model_path;
+	use super::{model_url, LLM_MODELS, STT_MODELS};
 
 	#[test]
 	fn parakeet_download_urls_pin_the_encoder_and_companions() {
@@ -918,6 +920,7 @@ mod hf_cache_tests {
 	}
 
 	/// A catalog-shaped fixture whose pinned sha and size match `content`.
+	#[cfg(target_family = "unix")]
 	fn spec_for(content: &[u8]) -> super::ModelSpec {
 		use sha2::{Digest, Sha256};
 		let mut spec = LLM_MODELS[0].clone();
