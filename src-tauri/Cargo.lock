@@ -454,6 +454,7 @@ dependencies = [
  "uuid",
  "whisper-rs",
  "whisper-rs-sys",
+ "x11rb",
 ]
 
 [[package]]

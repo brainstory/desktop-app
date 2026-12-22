@@ -684,13 +684,14 @@ pub(crate) fn tray_host_missing_now() -> bool {
 	tray_host_missing()
 }
 
-/// Ask the session bus whether a StatusNotifier host is registered and
-/// remember the answer for [`tray_host_missing`]. Spawns a short-lived
-/// helper process: call it off the main thread. A no-op outside Linux.
+/// Find out whether anything can show the tray icon (a StatusNotifier
+/// host on the session bus, or a classic X11 tray) and remember the
+/// answer for [`tray_host_missing`]. Spawns a short-lived helper process: call it off the main thread. A no-op outside Linux.
 pub(crate) fn refresh_tray_host() {
 	#[cfg(target_os = "linux")]
 	{
-		let answer = match query_tray_host() {
+		let hosted = tray_can_show(query_tray_host(), xembed_tray_present);
+		let answer = match hosted {
 			Some(true) => TRAY_HOST_PRESENT,
 			Some(false) => TRAY_HOST_ABSENT,
 			None => TRAY_HOST_UNKNOWN,
@@ -704,11 +705,94 @@ pub(crate) fn refresh_tray_host() {
 	}
 }
 
+/// What the session bus says about StatusNotifier tray icons.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayHostReply {
+	/// a panel shows them
+	Host,
+	/// the watcher service runs, but no panel is attached to it
+	NoHost,
+	/// there is no watcher service at all
+	NoWatcher,
+}
+
+/// Can the tray icon be shown? Without a watcher service the
+/// appindicator library falls back to a classic GtkStatusIcon, which
+/// i3bar, tint2, trayer, polybar and older panels do show: the icon is
+/// only gone when there is no such tray either. With a watcher the
+/// library registers there and never falls back. None = unknown.
+#[cfg(any(target_os = "linux", test))]
+fn tray_can_show(
+	reply: Option<TrayHostReply>,
+	xembed_tray: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+	match reply? {
+		TrayHostReply::Host => Some(true),
+		TrayHostReply::NoHost => Some(false),
+		TrayHostReply::NoWatcher => xembed_tray(),
+	}
+}
+
+/// Whether a classic (XEmbed) system tray runs on this X11 display.
+/// Always false when the app's own windows are on Wayland, where a
+/// GtkStatusIcon cannot appear. None when the display does not answer.
+#[cfg(target_os = "linux")]
+fn xembed_tray_present() -> Option<bool> {
+	let var = |name| std::env::var(name).ok();
+	if gdk_uses_wayland(
+		var("GDK_BACKEND").as_deref(),
+		var("WAYLAND_DISPLAY").as_deref(),
+	) {
+		return Some(false);
+	}
+	let (connection, screen) = x11rb::connect(None).ok()?;
+	// the tray manager of screen N owns this selection (the freedesktop
+	// System Tray Protocol); GTK looks on the default screen
+	x11_selection_owned(&connection, &format!("_NET_SYSTEM_TRAY_S{screen}"))
+}
+
+/// True when some client owns the X11 selection `name`.
+#[cfg(target_os = "linux")]
+fn x11_selection_owned(
+	connection: &impl x11rb::connection::Connection,
+	name: &str,
+) -> Option<bool> {
+	use x11rb::protocol::xproto::ConnectionExt;
+	let atom = connection
+		.intern_atom(false, name.as_bytes())
+		.ok()?
+		.reply()
+		.ok()?
+		.atom;
+	let owner = connection
+		.get_selection_owner(atom)
+		.ok()?
+		.reply()
+		.ok()?
+		.owner;
+	Some(owner != x11rb::NONE)
+}
+
+/// The display GDK picks: Wayland whenever there is one, unless
+/// GDK_BACKEND (an ordered list) asks for something else first.
+#[cfg(any(target_os = "linux", test))]
+fn gdk_uses_wayland(gdk_backend: Option<&str>, wayland_display: Option<&str>) -> bool {
+	let preferred = gdk_backend
+		.and_then(|list| list.split(',').next())
+		.map(str::trim)
+		.filter(|name| !name.is_empty() && *name != "*");
+	match preferred {
+		Some(name) => name == "wayland",
+		None => wayland_display.is_some_and(|display| !display.is_empty()),
+	}
+}
+
 /// The StatusNotifierWatcher's `IsStatusNotifierHostRegistered`
 /// property, read with whichever D-Bus command line tool exists (gdbus
 /// ships with GLib, busctl with systemd). None when neither can be run.
 #[cfg(target_os = "linux")]
-fn query_tray_host() -> Option<bool> {
+fn query_tray_host() -> Option<TrayHostReply> {
 	use std::process::{Command, Stdio};
 	const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 	const PATH: &str = "/StatusNotifierWatcher";
@@ -762,17 +846,17 @@ fn query_tray_host() -> Option<bool> {
 }
 
 /// Read a gdbus/busctl reply to the host-registered query. A reply of
-/// true/false is the answer; an error saying the watcher itself does
-/// not exist means no host either. Any other failure (no session bus,
+/// true/false says whether a panel is attached; an error can say that
+/// the watcher itself does not exist. Any other failure (no session bus,
 /// a timeout) is no answer.
 #[cfg(any(target_os = "linux", test))]
-fn parse_tray_host_reply(success: bool, stdout: &str, stderr: &str) -> Option<bool> {
+fn parse_tray_host_reply(success: bool, stdout: &str, stderr: &str) -> Option<TrayHostReply> {
 	if success {
 		// gdbus: "(<true>,)"; busctl: "b true"
 		return if stdout.contains("true") {
-			Some(true)
+			Some(TrayHostReply::Host)
 		} else if stdout.contains("false") {
-			Some(false)
+			Some(TrayHostReply::NoHost)
 		} else {
 			None
 		};
@@ -786,15 +870,17 @@ fn parse_tray_host_reply(success: bool, stdout: &str, stderr: &str) -> Option<bo
 	NO_WATCHER
 		.iter()
 		.any(|marker| stderr.contains(marker))
-		.then_some(false)
+		.then_some(TrayHostReply::NoWatcher)
 }
 
 #[cfg(test)]
 mod tests {
+	#[cfg(target_os = "linux")]
+	use super::x11_selection_owned;
 	use super::{
-		begin_write, classify_navigation, is_fresh_chat, macos_bundle_root, parse_tray_host_reply,
-		quick_capture_blocker, run_and_wait, wait_for_zero, Navigation, QuickCaptureBlocked,
-		QuickCaptureBlocker,
+		begin_write, classify_navigation, gdk_uses_wayland, is_fresh_chat, macos_bundle_root,
+		parse_tray_host_reply, quick_capture_blocker, run_and_wait, tray_can_show, wait_for_zero,
+		Navigation, QuickCaptureBlocked, QuickCaptureBlocker, TrayHostReply,
 	};
 	use std::path::{Path, PathBuf};
 	use std::sync::atomic::{AtomicUsize, Ordering};
@@ -947,11 +1033,23 @@ mod tests {
 
 	#[test]
 	fn the_tray_host_reply_is_read_from_either_tool() {
-		assert_eq!(parse_tray_host_reply(true, "(<true>,)\n", ""), Some(true));
-		assert_eq!(parse_tray_host_reply(true, "(<false>,)\n", ""), Some(false));
-		assert_eq!(parse_tray_host_reply(true, "b true\n", ""), Some(true));
-		assert_eq!(parse_tray_host_reply(true, "b false\n", ""), Some(false));
-		// no watcher on the bus at all: nothing can host the icon
+		assert_eq!(
+			parse_tray_host_reply(true, "(<true>,)\n", ""),
+			Some(TrayHostReply::Host)
+		);
+		assert_eq!(
+			parse_tray_host_reply(true, "(<false>,)\n", ""),
+			Some(TrayHostReply::NoHost)
+		);
+		assert_eq!(
+			parse_tray_host_reply(true, "b true\n", ""),
+			Some(TrayHostReply::Host)
+		);
+		assert_eq!(
+			parse_tray_host_reply(true, "b false\n", ""),
+			Some(TrayHostReply::NoHost)
+		);
+		// no watcher on the bus at all
 		assert_eq!(
 			parse_tray_host_reply(
 				false,
@@ -959,7 +1057,7 @@ mod tests {
 				"Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name \
 				 org.kde.StatusNotifierWatcher was not provided by any .service files"
 			),
-			Some(false)
+			Some(TrayHostReply::NoWatcher)
 		);
 		assert_eq!(
 			parse_tray_host_reply(
@@ -967,7 +1065,7 @@ mod tests {
 				"",
 				"Failed to get property: The name org.kde.StatusNotifierWatcher was not provided by any .service files"
 			),
-			Some(false)
+			Some(TrayHostReply::NoWatcher)
 		);
 		// no session bus, a timeout: not an answer, keep hiding to tray
 		assert_eq!(
@@ -975,6 +1073,82 @@ mod tests {
 			None
 		);
 		assert_eq!(parse_tray_host_reply(true, "", ""), None);
+	}
+
+	#[test]
+	fn a_classic_tray_shows_the_icon_when_there_is_no_watcher() {
+		let not_asked = || -> Option<bool> { panic!("the watcher's answer stands") };
+		assert_eq!(
+			tray_can_show(Some(TrayHostReply::Host), not_asked),
+			Some(true)
+		);
+		// with a watcher the icon registers there and never falls back
+		assert_eq!(
+			tray_can_show(Some(TrayHostReply::NoHost), not_asked),
+			Some(false)
+		);
+		assert_eq!(tray_can_show(None, not_asked), None);
+		// i3bar, tint2, older panels: hosted without any watcher
+		for xembed in [Some(true), Some(false), None] {
+			assert_eq!(
+				tray_can_show(Some(TrayHostReply::NoWatcher), || xembed),
+				xembed
+			);
+		}
+	}
+
+	#[test]
+	fn gdk_prefers_wayland_unless_told_otherwise() {
+		assert!(gdk_uses_wayland(None, Some("wayland-0")));
+		assert!(gdk_uses_wayland(Some("*"), Some("wayland-0")));
+		assert!(gdk_uses_wayland(Some("wayland,x11"), Some("wayland-0")));
+		assert!(!gdk_uses_wayland(Some("x11"), Some("wayland-0")));
+		assert!(!gdk_uses_wayland(None, None));
+		assert!(!gdk_uses_wayland(None, Some("")));
+	}
+
+	/// Needs an X display (`xvfb-run cargo test`); without one there is
+	/// nothing to ask and the test passes vacuously. It uses a selection
+	/// name of its own, so a real desktop's tray is left alone.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn an_x11_selection_reports_whether_it_has_an_owner() {
+		use x11rb::connection::Connection;
+		use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, WindowClass};
+		use x11rb::wrapper::ConnectionExt as _;
+		let Ok((connection, screen)) = x11rb::connect(None) else {
+			return;
+		};
+		let name = format!("_BRAINSTORY_TEST_TRAY_{}", std::process::id());
+		assert_eq!(x11_selection_owned(&connection, &name), Some(false));
+
+		let window = connection.generate_id().expect("window id");
+		connection
+			.create_window(
+				x11rb::COPY_DEPTH_FROM_PARENT,
+				window,
+				connection.setup().roots[screen].root,
+				0,
+				0,
+				1,
+				1,
+				0,
+				WindowClass::INPUT_ONLY,
+				x11rb::COPY_FROM_PARENT,
+				&CreateWindowAux::new(),
+			)
+			.expect("window");
+		let atom = connection
+			.intern_atom(false, name.as_bytes())
+			.expect("request")
+			.reply()
+			.expect("atom")
+			.atom;
+		connection
+			.set_selection_owner(window, atom, x11rb::CURRENT_TIME)
+			.expect("take the selection");
+		connection.sync().expect("sync");
+		assert_eq!(x11_selection_owned(&connection, &name), Some(true));
 	}
 
 	#[test]

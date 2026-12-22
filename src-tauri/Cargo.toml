@@ -94,6 +94,11 @@ tauri-plugin-global-shortcut = "2.3.2"
 tauri-plugin-window-state = "2"
 tauri-plugin-opener = "2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# is there a classic X11 system tray? (app.rs; global-hotkey, behind the
+# shortcut plugin, already builds this version)
+x11rb = "0.13"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "=0.16.0", features = ["metal"] }
 # whisper.cpp's C++ lives here; whisper-rs only asks for ^0.15 (see the
