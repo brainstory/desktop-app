@@ -3,6 +3,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use super::sections::doc_lines;
 use super::{local_date_for, now_iso, Db, NewIdea};
 use crate::reactions::validate_reaction;
 use crate::types::{ChatMessage, IdeaItem, IdeaNote, IdeaType};
@@ -13,22 +14,39 @@ impl Db {
 	/// page's document view (index 0 is the document title, so the feedback
 	/// JSON's 1-based heading ordinals line up with array indices).
 	pub(super) fn result_to_json(result: &str) -> serde_json::Value {
+		serde_json::to_value(
+			Self::split_sections(result)
+				.into_iter()
+				.map(|(heading, body)| serde_json::json!({ "heading": heading, "body": body }))
+				.collect::<Vec<_>>(),
+		)
+		.unwrap_or_else(|_| serde_json::json!([]))
+	}
+
+	/// How many sections `result_to_json` splits a document into: the
+	/// exclusive upper bound of a section index (the title slot at index
+	/// 0 included, so it is one more than the number of headings).
+	pub(super) fn section_count(result: &str) -> usize {
+		Self::split_sections(result).len()
+	}
+
+	/// The (heading, body) sections behind `result_to_json`. Headings
+	/// follow `sections::doc_lines`: a `# `/`## ` line inside a code
+	/// fence is part of its section's body, not a new section.
+	fn split_sections(result: &str) -> Vec<(String, String)> {
 		let mut items: Vec<(String, String)> = Vec::new();
 		let mut current_heading = String::new();
 		let mut current_body = String::new();
 
-		for line in result.lines() {
-			let trimmed = line.trim_start();
-			let is_heading = (trimmed.starts_with("# ") && !trimmed.starts_with("##"))
-				|| trimmed.starts_with("## ");
-			if is_heading {
+		for line in doc_lines(result) {
+			if let Some(heading) = line.heading {
 				if !current_heading.is_empty() || !current_body.trim().is_empty() {
 					items.push((current_heading.clone(), current_body.trim().to_string()));
 				}
-				current_heading = trimmed.to_string();
+				current_heading = heading.to_string();
 				current_body.clear();
 			} else {
-				current_body.push_str(line);
+				current_body.push_str(line.text);
 				current_body.push('\n');
 			}
 		}
@@ -42,14 +60,7 @@ impl Db {
 				items.insert(0, (String::new(), String::new()));
 			}
 		}
-
-		serde_json::to_value(
-			items
-				.into_iter()
-				.map(|(heading, body)| serde_json::json!({ "heading": heading, "body": body }))
-				.collect::<Vec<_>>(),
-		)
-		.unwrap_or_else(|_| serde_json::json!([]))
+		items
 	}
 
 	fn row_to_idea(row: &rusqlite::Row) -> rusqlite::Result<(Option<String>, IdeaItem)> {
@@ -222,7 +233,6 @@ impl Db {
 
 	/// Insert an idea that is today's daily intent (single transaction:
 	/// idea + daily row stay consistent).
-	#[allow(clippy::too_many_arguments)]
 	pub fn create_daily_intent_idea(
 		&self,
 		id: &str,
@@ -230,6 +240,22 @@ impl Db {
 		result: &str,
 		transcript: &[ChatMessage],
 		metadata: &serde_json::Value,
+	) -> Result<(), String> {
+		self.create_daily_intent_idea_for_log(id, title, result, transcript, metadata, None)
+	}
+
+	/// `create_daily_intent_idea` that also records the daily log the
+	/// intent was started from (`ideas.log_id`). The log normally exists
+	/// first, so this is where the link is written; `link_idea_log` only
+	/// covers a log submitted after the idea.
+	pub fn create_daily_intent_idea_for_log(
+		&self,
+		id: &str,
+		title: &str,
+		result: &str,
+		transcript: &[ChatMessage],
+		metadata: &serde_json::Value,
+		log_id: Option<&str>,
 	) -> Result<(), String> {
 		let today = self.today_local().to_string();
 		let mark_completed = !result.is_empty();
@@ -244,6 +270,7 @@ impl Db {
 					result,
 					transcript,
 					metadata,
+					log_id,
 					..Default::default()
 				},
 				zone,
@@ -343,26 +370,109 @@ impl Db {
 		expected: Option<&str>,
 	) -> Result<(), String> {
 		self.with_tx(|conn| {
-			let (current, metadata): (String, String) = conn.query_row(
-				"SELECT result, idea_metadata FROM ideas WHERE id = ?1", params![id],
-				|row| Ok((row.get(0)?, row.get(1)?)),
-			).optional().map_err(|e| format!("failed to read idea {id}: {e}"))?
+			let (current, metadata): (String, String) = conn
+				.query_row(
+					"SELECT result, idea_metadata FROM ideas WHERE id = ?1",
+					params![id],
+					|row| Ok((row.get(0)?, row.get(1)?)),
+				)
+				.optional()
+				.map_err(|e| format!("failed to read idea {id}: {e}"))?
 				.ok_or_else(|| format!("idea {id} not found"))?;
 			if expected.is_some_and(|previous| previous != current) {
 				return Err("This document changed. Reopen the idea before editing.".into());
 			}
-			let has_dependencies: bool = conn.query_row(
-				"SELECT EXISTS(SELECT 1 FROM ideas WHERE parent_idea_id = ?1 AND idea_type != 'continuation') OR EXISTS(SELECT 1 FROM section_reactions WHERE idea_id = ?1)",
-				params![id], |row| row.get(0),
-			).map_err(|e| format!("failed to check idea dependencies: {e}"))?;
-			if has_dependencies || Self::notes_from_metadata(&metadata).is_some() {
-				return Err("Editing is unavailable while this idea has feedback, reactions, or notes.".into());
+			if Self::has_layout_dependents(conn, id, &metadata)? {
+				return Err(
+					"Editing is unavailable while this idea has feedback, reactions, or notes."
+						.into(),
+				);
 			}
 			conn.execute(
 				"UPDATE ideas SET result = ?1, structured_result = NULL WHERE id = ?2",
 				params![result, id],
 			)
 			.map_err(|e| format!("failed to save the summary: {e}"))?;
+			Ok(())
+		})
+	}
+
+	/// Whether other data is tied to the idea's current section layout:
+	/// feedback given on it, section reactions, or notes (whose rendered
+	/// section lives in the document). Replacing the document under them
+	/// would leave their indexes pointing at other sections.
+	fn has_layout_dependents(conn: &Connection, id: &str, metadata: &str) -> Result<bool, String> {
+		let has_dependencies: bool = conn
+			.query_row(
+				"SELECT EXISTS(SELECT 1 FROM ideas WHERE parent_idea_id = ?1 AND idea_type != 'continuation') OR EXISTS(SELECT 1 FROM section_reactions WHERE idea_id = ?1)",
+				params![id],
+				|row| row.get(0),
+			)
+			.map_err(|e| format!("failed to check idea dependencies: {e}"))?;
+		Ok(has_dependencies || Self::notes_from_metadata(metadata).is_some())
+	}
+
+	/// Store a regenerated document, all in one transaction: only when
+	/// the stored one is still the text the regeneration started from
+	/// (`expected`; None = it had none) and nothing is tied to its
+	/// section layout (the rule a manual edit follows, which a plain
+	/// `update_idea` does not check). The replaced text is kept as
+	/// `idea_metadata.previous_result`, and the structured companion is
+	/// always overwritten - cleared when the new document has none,
+	/// because the stored one described the replaced text. A nonempty
+	/// document is the finish gesture, exactly as in `update_idea`.
+	pub fn store_regenerated_result(
+		&self,
+		id: &str,
+		expected: Option<&str>,
+		new_result: &str,
+		structured_result: Option<&serde_json::Value>,
+	) -> Result<(), String> {
+		self.with_tx(|conn| {
+			let (current, metadata): (String, String) = conn
+				.query_row(
+					"SELECT result, idea_metadata FROM ideas WHERE id = ?1",
+					params![id],
+					|row| Ok((row.get(0)?, row.get(1)?)),
+				)
+				.optional()
+				.map_err(|e| format!("failed to read idea {id}: {e}"))?
+				.ok_or_else(|| format!("idea {id} not found"))?;
+			if Some(current.as_str()).filter(|r| !r.is_empty()) != expected {
+				return Err(
+					"This document changed while it was being regenerated. Nothing was replaced."
+						.into(),
+				);
+			}
+			if Self::has_layout_dependents(conn, id, &metadata)? {
+				return Err(
+					"Regenerating is unavailable while this idea has feedback, reactions, or notes."
+						.into(),
+				);
+			}
+			let metadata = if current.is_empty() {
+				metadata
+			} else {
+				let mut value = serde_json::from_str::<serde_json::Value>(&metadata)
+					.ok()
+					.filter(serde_json::Value::is_object)
+					.unwrap_or_else(|| serde_json::json!({}));
+				value["previous_result"] = serde_json::json!(current);
+				value.to_string()
+			};
+			conn.execute(
+				"UPDATE ideas SET result = ?1, structured_result = ?2, idea_metadata = ?3 WHERE id = ?4",
+				params![
+					new_result,
+					structured_result.map(|value| value.to_string()),
+					metadata,
+					id
+				],
+			)
+			.map_err(|e| format!("failed to save result: {e}"))?;
+			if !new_result.is_empty() {
+				Self::complete_daily_tx(conn, id, self.today_local())?;
+			}
 			Ok(())
 		})
 	}
@@ -450,43 +560,69 @@ impl Db {
 		}
 	}
 
-	/// Byte offset where the trailing "## Notes" section starts, if the
-	/// writeup has one. The LAST such heading wins: notes are only ever
-	/// (re)built at the end of the document.
+	/// Byte offset where the trailing "## Notes" section starts: set only
+	/// when the document's FINAL section is headed "## Notes". Notes are
+	/// only ever (re)built at the end of the document, so a "## Notes"
+	/// heading with another section after it is the writeup's own text,
+	/// never the notes section.
 	fn notes_section_start(result: &str) -> Option<usize> {
 		let mut cut = None;
-		let mut offset = 0;
-		for line in result.split_inclusive('\n') {
-			if line.trim() == Self::NOTES_HEADING {
-				cut = Some(offset);
+		for line in doc_lines(result) {
+			if let Some(heading) = line.heading {
+				cut = (heading.trim() == Self::NOTES_HEADING).then_some(line.offset);
 			}
-			offset += line.len();
 		}
 		cut
 	}
 
-	/// `result` with its "## Notes" section rebuilt from `notes` (the
-	/// section is removed when there are none). One blank-line-separated
-	/// paragraph per note, in stored order - the same shape the previous
-	/// append-only writer produced, so existing documents keep reading
-	/// identically.
-	fn render_notes_section(result: &str, notes: &[IdeaNote]) -> String {
-		let base = match Self::notes_section_start(result) {
-			Some(cut) => result[..cut].trim_end(),
-			None => result.trim_end(),
-		};
+	/// The "## Notes" section exactly as `render_notes_section` writes it
+	/// for `notes` (None when there are none).
+	fn notes_block(notes: &[IdeaNote]) -> Option<String> {
 		if notes.is_empty() {
-			return base.to_string();
+			return None;
 		}
 		let body = notes
 			.iter()
 			.map(|note| note.text.as_str())
 			.collect::<Vec<_>>()
 			.join("\n\n");
-		if base.is_empty() {
-			format!("{}\n\n{body}", Self::NOTES_HEADING)
-		} else {
-			format!("{base}\n\n{}\n\n{body}", Self::NOTES_HEADING)
+		Some(format!("{}\n\n{body}", Self::NOTES_HEADING))
+	}
+
+	/// The writeup without its notes section. The section rendered from
+	/// `previous` (the notes stored before this change) is found by its
+	/// exact text, so a note that itself contains a "## Notes" line or
+	/// another heading cannot move the cut into the middle of the notes.
+	/// The heading search is the fallback for documents whose section
+	/// was not written from `previous` (the append-only writer's).
+	fn without_notes_section<'a>(result: &'a str, previous: &[IdeaNote]) -> &'a str {
+		let trimmed = result.trim_end();
+		let rendered = Self::notes_block(previous).and_then(|block| {
+			trimmed
+				.strip_suffix(block.trim_end())
+				.filter(|base| base.is_empty() || base.ends_with('\n'))
+		});
+		match rendered {
+			Some(base) => base.trim_end(),
+			None => match Self::notes_section_start(result) {
+				Some(cut) => result[..cut].trim_end(),
+				None => trimmed,
+			},
+		}
+	}
+
+	/// `result` with its "## Notes" section rebuilt from `notes` (the
+	/// section is removed when there are none); `previous` is the list
+	/// the current section was rendered from. One blank-line-separated
+	/// paragraph per note, in stored order - the same shape the previous
+	/// append-only writer produced, so existing documents keep reading
+	/// identically.
+	fn render_notes_section(result: &str, previous: &[IdeaNote], notes: &[IdeaNote]) -> String {
+		let base = Self::without_notes_section(result, previous);
+		match Self::notes_block(notes) {
+			None => base.to_string(),
+			Some(block) if base.is_empty() => block,
+			Some(block) => format!("{base}\n\n{block}"),
 		}
 	}
 
@@ -511,8 +647,11 @@ impl Db {
 
 	/// The notes a mutation starts from: the stored ones, or - on the
 	/// first mutation of an idea written by the append-only writer - the
-	/// paragraphs of its existing "## Notes" section, adopted with fresh
-	/// ids (storing them happens with the mutation itself).
+	/// paragraphs of its existing trailing "## Notes" section, adopted
+	/// with fresh ids (storing them happens with the mutation itself).
+	/// Only the document's final section is adopted: a "## Notes" heading
+	/// followed by further sections is part of the writeup, and adopting
+	/// from it would turn those sections into editable notes.
 	fn notes_for_mutation(result: &str, metadata: &str) -> Vec<IdeaNote> {
 		if let Some(notes) = Self::notes_from_metadata(metadata) {
 			return notes;
@@ -554,9 +693,10 @@ impl Db {
 				.optional()
 				.map_err(|e| format!("failed to read idea {id}: {e}"))?
 				.ok_or_else(|| format!("idea {id} not found"))?;
-			let mut notes = Self::notes_for_mutation(&result, &metadata);
+			let previous = Self::notes_for_mutation(&result, &metadata);
+			let mut notes = previous.clone();
 			change(&mut notes)?;
-			let updated_result = Self::render_notes_section(&result, &notes);
+			let updated_result = Self::render_notes_section(&result, &previous, &notes);
 			conn.execute(
 				"UPDATE ideas SET result = ?1, idea_metadata = ?2 WHERE id = ?3",
 				params![
@@ -685,6 +825,8 @@ impl Db {
 
 	/// Fetch one idea. `Ok(None)` means genuinely not found; a SQL/decode
 	/// failure is an Err so the UI can distinguish "deleted" from "broken".
+	/// `parent_idea` is a summary (id, title, type, author, date, unread):
+	/// read the parent itself for its document.
 	pub fn get_idea(&self, id: &str) -> Result<Option<IdeaItem>, String> {
 		let conn = self.lock();
 		let row = conn
@@ -700,15 +842,37 @@ impl Db {
 		};
 
 		if let Some(parent_id) = parent_id {
+			// Only what a child's page shows about its parent (a link with
+			// its title and author): loading the parent's whole document
+			// and transcript made every open of a feedback or
+			// continuation page pay for the parent's text too.
 			let parent = conn
 				.query_row(
-					&format!("SELECT {} FROM ideas WHERE id = ?1", Self::IDEA_COLS),
+					"SELECT id, title, idea_type, is_unread, creator_name, creator_email, created_at FROM ideas WHERE id = ?1",
 					params![parent_id],
-					Self::row_to_idea,
+					|row| {
+						Ok(IdeaItem {
+							id: row.get("id")?,
+							title: row.get("title")?,
+							result: None,
+							r#type: Some(row.get::<_, String>("idea_type")?),
+							created_at: row.get("created_at")?,
+							creator_email: row.get("creator_email")?,
+							creator_name: row.get("creator_name")?,
+							is_unread: Some(row.get::<_, i64>("is_unread")? != 0),
+							transcript: None,
+							shared_with_users: None,
+							structured_result: None,
+							result_json: None,
+							notes: None,
+							parent_idea: None,
+							feedback: None,
+						})
+					},
 				)
 				.optional()
 				.map_err(|e| format!("failed to read parent idea {parent_id}: {e}"))?;
-			if let Some((_, parent)) = parent {
+			if let Some(parent) = parent {
 				idea.parent_idea = Some(Box::new(parent));
 			}
 		}
@@ -789,25 +953,67 @@ impl Db {
 		.map_err(|e| format!("failed to read idea {id}: {e}"))
 	}
 
+	/// An idea's feedback and continuation children, newest first, as the
+	/// cards on its page need them: the result text and the structured
+	/// feedback, the transcript only for unfinished drafts (the card
+	/// previews a draft's last message), and no sectioned result or
+	/// notes - `get_idea` has the full row. The JSON columns are decoded
+	/// after the connection is released, so a long list of children does
+	/// not hold up other queries while it is parsed.
 	pub fn get_idea_children(&self, id: &str) -> Result<Vec<IdeaItem>, String> {
-		let conn = self.lock();
-		let mut stmt = conn
-			.prepare(&format!(
-				"SELECT {} FROM ideas WHERE parent_idea_id = ?1 ORDER BY created_at DESC, rowid DESC",
-				Self::IDEA_COLS
-			))
-			.map_err(|e| format!("failed to list feedback: {e}"))?;
-		let mut children_items: Vec<IdeaItem> = Vec::new();
-		let rows = stmt
-			.query_map(params![id], Self::row_to_idea)
-			.map_err(|e| format!("failed to list feedback: {e}"))?;
-		for row in rows {
-			match row {
-				Ok((_, idea)) => children_items.push(idea),
-				Err(e) => log::error!("skipping unreadable feedback row: {e}"),
+		// (idea, raw transcript, raw structured result)
+		type RawChild = (IdeaItem, Option<String>, Option<String>);
+		let raw: Vec<RawChild> = {
+			let conn = self.lock();
+			let mut stmt = conn
+				.prepare(
+					"SELECT id, title, idea_type, result, structured_result, CASE WHEN result = '' THEN transcript END AS transcript, is_unread, creator_name, creator_email, created_at
+					 FROM ideas WHERE parent_idea_id = ?1 ORDER BY created_at DESC, rowid DESC",
+				)
+				.map_err(|e| format!("failed to list feedback: {e}"))?;
+			let rows = stmt
+				.query_map(params![id], |row| {
+					Ok((
+						IdeaItem {
+							id: row.get("id")?,
+							title: row.get("title")?,
+							result: Some(row.get("result")?),
+							r#type: Some(row.get::<_, String>("idea_type")?),
+							created_at: row.get("created_at")?,
+							creator_email: row.get("creator_email")?,
+							creator_name: row.get("creator_name")?,
+							is_unread: Some(row.get::<_, i64>("is_unread")? != 0),
+							transcript: None,
+							shared_with_users: None,
+							structured_result: None,
+							result_json: None,
+							notes: None,
+							parent_idea: None,
+							feedback: None,
+						},
+						row.get::<_, Option<String>>("transcript")?,
+						row.get::<_, Option<String>>("structured_result")?,
+					))
+				})
+				.map_err(|e| format!("failed to list feedback: {e}"))?;
+			let mut raw = Vec::new();
+			for row in rows {
+				match row {
+					Ok(child) => raw.push(child),
+					Err(e) => log::error!("skipping unreadable feedback row: {e}"),
+				}
 			}
-		}
-		Ok(children_items)
+			raw
+		};
+		Ok(raw
+			.into_iter()
+			.map(|(mut idea, transcript, structured)| {
+				idea.transcript =
+					transcript.and_then(|t| serde_json::from_str::<Vec<ChatMessage>>(&t).ok());
+				idea.structured_result = structured.and_then(|s| serde_json::from_str(&s).ok());
+				idea
+			})
+			.collect())
 	}
 
 	/// All top-level ideas with their feedback children, newest first, as

@@ -171,7 +171,10 @@ impl Db {
 		// The walk is anchored at today: one indexed existence check per
 		// day counted, instead of loading every activity date in history
 		// on each dashboard load. Cost no longer grows with the library.
-		let day_counted = |day: Date| -> bool {
+		//
+		// A failing read is an error, never "no activity that day": a
+		// broken store must not show up as a lost streak.
+		let day_counted = |day: Date| -> Result<bool, String> {
 			let date = day.to_string();
 			let logged = conn
 				.query_row(
@@ -179,10 +182,9 @@ impl Db {
 					params![date],
 					|row| row.get::<_, i64>(0),
 				)
-				.map(|v| v != 0)
-				.unwrap_or(false);
-			if logged {
-				return true;
+				.map_err(|e| format!("streak lookup in the daily logs failed: {e}"))?;
+			if logged != 0 {
+				return Ok(true);
 			}
 			conn.query_row(
 				"SELECT EXISTS(SELECT 1 FROM daily WHERE date = ?1 AND (intent_idea_id IS NOT NULL OR is_completed = 1))",
@@ -190,20 +192,20 @@ impl Db {
 				|row| row.get::<_, i64>(0),
 			)
 			.map(|v| v != 0)
-			.unwrap_or(false)
+			.map_err(|e| format!("streak lookup in the daily rows failed: {e}"))
 		};
 
 		// Walk back from today; if today has no activity yet the streak
 		// isn't broken (it continues from yesterday).
 		let today_date = self.today_local();
 		let mut streak = 0i64;
-		let mut day = if day_counted(today_date) {
+		let mut day = if day_counted(today_date)? {
 			Some(today_date)
 		} else {
 			today_date.checked_sub(1.day()).ok()
 		};
 		while let Some(d) = day {
-			if !day_counted(d) {
+			if !day_counted(d)? {
 				break;
 			}
 			streak += 1;
@@ -212,9 +214,14 @@ impl Db {
 
 		Ok(DailyStatus {
 			log_id,
+			// The stored flag outlives its idea on purpose (a deleted
+			// intent's day keeps counting toward the streak), but "today's
+			// intent is done" needs an intent to show: without one the day
+			// reads as open again, so the dashboard offers a new intent
+			// instead of linking to an idea that no longer exists.
+			is_completed: is_completed && intent_idea_id.is_some(),
 			intent_idea_id,
 			survey_id,
-			is_completed,
 			streak,
 		})
 	}

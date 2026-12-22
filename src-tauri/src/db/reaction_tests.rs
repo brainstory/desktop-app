@@ -93,7 +93,13 @@ fn migrates_v4_database_to_reaction_tables() {
 fn section_index_is_bounded_by_the_document() {
 	let (db, _dir) = db();
 	idea(&db, "i", IdeaType::Original, None);
-	// "## A" (index 0-ish per the parser) and "## B" exist; index 5 does not
+	// the page's sections are [title slot, "# T", "## A", "## B"]: the
+	// last index is 3 (the boundary itself is pinned in hardening_tests)
+	assert!(db.toggle_section_reaction("i", 3, "👍").unwrap());
+	let err = db
+		.toggle_section_reaction("i", 4, "👍")
+		.expect_err("one past the last section");
+	assert!(err.contains("the document has 4 sections"), "{err}");
 	let err = db
 		.toggle_section_reaction("i", 5, "👍")
 		.expect_err("past the section count");

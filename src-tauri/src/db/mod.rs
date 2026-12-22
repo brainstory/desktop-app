@@ -32,9 +32,11 @@ pub struct Db {
 	/// The resolved user timezone (None = OS-local). An in-memory mirror
 	/// of the stored `user_timezone` row, read at open and refreshed by
 	/// the settings save path; `today_local`/`local_date_for` and the
-	/// reminder scheduler compute day boundaries from it. Never locked
-	/// while the connection lock is held the other way around (a zone
-	/// guard is never held across a database operation).
+	/// reminder scheduler compute day boundaries from it. Lock order: the
+	/// connection first, then the zone (a settings save updates the
+	/// mirror while it still holds the connection, so mirror updates
+	/// happen in commit order); a zone guard is never held across a
+	/// database operation.
 	zone: Mutex<Option<Tz>>,
 }
 
@@ -108,10 +110,25 @@ fn local_date_for(utc: &str, zone: Option<Tz>) -> String {
 		.to_string()
 }
 
+/// The stored `user_timezone` setting as a zone (None = OS-local: the
+/// row is missing, empty or names a zone this build does not know).
+fn stored_zone(conn: &Connection) -> rusqlite::Result<Option<Tz>> {
+	let stored: Option<String> = conn
+		.query_row(
+			"SELECT value FROM settings WHERE key = ?1",
+			params![USER_TIMEZONE],
+			|row| row.get(0),
+		)
+		.optional()?
+		.flatten();
+	Ok(stored.as_deref().and_then(parse_zone))
+}
+
 mod daily;
 mod ideas;
 mod migrations;
 mod reactions;
+pub(crate) mod sections;
 
 use migrations::SCHEMA_VERSION;
 
@@ -192,6 +209,12 @@ impl Db {
 		// deletes through the feedback tree at the DB level, backing the
 		// app-level recursive delete).
 		conn.pragma_update(None, "foreign_keys", "ON")?;
+		// Deleted rows are overwritten with zeros instead of being left
+		// readable in free pages: a plaintext secret moved to the keychain
+		// and a deleted idea's text must not stay recoverable from the
+		// file. (The bundled SQLite is not built with this on.) The pragma
+		// answers with the new value, hence a query.
+		conn.query_row("PRAGMA secure_delete = ON", [], |_| Ok(()))?;
 
 		let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
 		if version > SCHEMA_VERSION {
@@ -206,19 +229,11 @@ impl Db {
 		// Schema steps and the every-open self-healing pass
 		// live in the migrations module.
 		migrations::migrate(&mut conn, version)?;
-		// The authoritative user timezone: read once at open so day
+		// The authoritative user timezone: kept in memory from open on so day
 		// boundaries resolve without a settings query on every write.
 		// Empty/missing/unparseable rows mean OS-local (the behavior
 		// before the setting existed).
-		let stored_zone: Option<String> = conn
-			.query_row(
-				"SELECT value FROM settings WHERE key = ?1",
-				params![USER_TIMEZONE],
-				|row| row.get(0),
-			)
-			.optional()?
-			.flatten();
-		let zone = stored_zone.as_deref().and_then(parse_zone);
+		let zone = stored_zone(&conn)?;
 		Ok(Self {
 			conn: Mutex::new(conn),
 			zone: Mutex::new(zone),
@@ -231,7 +246,9 @@ impl Db {
 
 	/// Keep the zone mirror in lockstep with a just-written
 	/// `user_timezone` row. Called only after the write committed, so a
-	/// failed or rolled-back save leaves the previous zone active.
+	/// failed or rolled-back save leaves the previous zone active - and
+	/// while the saving call still holds the connection lock, so two
+	/// overlapping saves update the mirror in the order they committed.
 	fn store_zone(&self, value: &str) {
 		*self.zone.lock().unwrap_or_else(|e| e.into_inner()) = parse_zone(value);
 	}
@@ -276,15 +293,24 @@ impl Db {
 	/// before a hard process exit. Called only from the shutdown path.
 	pub fn quiesce(&self, timeout: std::time::Duration) {
 		let deadline = std::time::Instant::now() + timeout;
-		while self.conn.try_lock().is_err() {
-			if std::time::Instant::now() >= deadline {
-				log::warn!("database still busy after {timeout:?}; shutting down anyway");
-				return;
+		// The guard that ends the wait is the one the checkpoint runs
+		// under: releasing it and locking again would let another
+		// operation in between, and that second wait had no deadline.
+		let conn = loop {
+			match self.conn.try_lock() {
+				Ok(conn) => break conn,
+				// poisoned is not busy: nothing holds the connection and it
+				// is still usable (see `lock`)
+				Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+				Err(std::sync::TryLockError::WouldBlock) => {
+					if std::time::Instant::now() >= deadline {
+						log::warn!("database still busy after {timeout:?}; shutting down anyway");
+						return;
+					}
+					std::thread::sleep(std::time::Duration::from_millis(20));
+				}
 			}
-			std::thread::sleep(std::time::Duration::from_millis(20));
-		}
-		// uncontended now: checkpoint under the lock
-		let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+		};
 		if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
 			log::warn!("shutdown WAL checkpoint failed: {e}");
 		}
@@ -336,35 +362,37 @@ impl Db {
 	}
 
 	pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
-		self.lock()
-			.execute(
-				"INSERT INTO settings (key, value) VALUES (?1, ?2)
-				 ON CONFLICT(key) DO UPDATE SET value = ?2",
-				params![key, value],
-			)
-			.map_err(|e| format!("failed to save setting '{key}': {e}"))?;
+		let conn = self.lock();
+		conn.execute(
+			"INSERT INTO settings (key, value) VALUES (?1, ?2)
+			 ON CONFLICT(key) DO UPDATE SET value = ?2",
+			params![key, value],
+		)
+		.map_err(|e| format!("failed to save setting '{key}': {e}"))?;
 		if key == USER_TIMEZONE {
-			// after the write committed, never before
+			// after the write committed, never before - and before the
+			// connection is released (see `store_zone`)
 			self.store_zone(value);
 		}
 		Ok(())
 	}
 
 	pub fn set_settings(&self, kv: &[(&str, String)]) -> Result<(), String> {
-		self.with_tx(|conn| {
-			for (key, value) in kv {
-				conn.execute(
-					"INSERT INTO settings (key, value) VALUES (?1, ?2)
-					 ON CONFLICT(key) DO UPDATE SET value = ?2",
-					params![key, value],
-				)
-				.map_err(|e| format!("failed to save setting '{key}': {e}"))?;
-			}
-			Ok(())
-		})?;
+		let mut conn = self.lock();
+		let tx = conn.transaction().map_err(|e| e.to_string())?;
+		for (key, value) in kv {
+			tx.execute(
+				"INSERT INTO settings (key, value) VALUES (?1, ?2)
+				 ON CONFLICT(key) DO UPDATE SET value = ?2",
+				params![key, value],
+			)
+			.map_err(|e| format!("failed to save setting '{key}': {e}"))?;
+		}
+		tx.commit().map_err(|e| e.to_string())?;
 		// Same-save hook for the authoritative timezone: refresh the
 		// resolved zone only after the transaction committed, so a
-		// failed save leaves the previous zone active.
+		// failed save leaves the previous zone active - and before the
+		// connection is released (see `store_zone`).
 		if let Some((_, value)) = kv.iter().find(|(key, _)| *key == USER_TIMEZONE) {
 			self.store_zone(value);
 		}
@@ -373,16 +401,31 @@ impl Db {
 
 	/// Remove a setting row entirely (used when secrets move to the
 	/// keychain or are cleared); Ok if the row doesn't exist.
+	///
+	/// The row's bytes are zeroed in its page (`secure_delete`, set at
+	/// open), and the WAL - which still holds the page as it was before
+	/// the delete - is folded into the file and truncated right away, so
+	/// a removed plaintext secret does not linger in the sidecar until
+	/// the next shutdown. The checkpoint is best effort: a busy reader
+	/// only postpones it.
 	pub fn delete_setting(&self, key: &str) -> Result<(), String> {
-		self.lock()
+		let conn = self.lock();
+		let deleted = conn
 			.execute("DELETE FROM settings WHERE key = ?1", params![key])
 			.map_err(|e| format!("failed to delete setting '{key}': {e}"))?;
+		if deleted > 0 {
+			if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+				log::warn!("WAL checkpoint after deleting setting '{key}' failed: {e}");
+			}
+		}
 		Ok(())
 	}
 }
 
 #[cfg(test)]
 mod coverage_tests;
+#[cfg(test)]
+mod hardening_tests;
 #[cfg(test)]
 mod reaction_tests;
 #[cfg(test)]

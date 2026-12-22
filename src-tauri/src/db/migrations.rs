@@ -1,9 +1,10 @@
 //! The schema steps (each one transaction, committed with its
 //! `user_version` bump) and the every-open maintenance pass.
 
-use rusqlite::Connection;
+use jiff::tz::TimeZone as Tz;
+use rusqlite::{params, Connection};
 
-use super::{own_activity_filter, Db, OpenError};
+use super::{local_date_for, own_activity_filter, stored_zone, Db, OpenError};
 
 pub(super) const BASELINE_SCHEMA: &str = "
 	CREATE TABLE IF NOT EXISTS settings (
@@ -81,6 +82,9 @@ pub(super) const REACTIONS_SCHEMA: &str = "
 ///   6: lookup indexes the first five missed: `ideas(created_at)` (the
 ///      library grid's ORDER BY on every dashboard load) and
 ///      `surveys(idea_id)` (cleared per idea on a delete)
+///   7: no schema change: a one-time VACUUM, so rows deleted before
+///      `secure_delete` was turned on (plaintext secrets moved to the
+///      keychain, deleted ideas) are purged from the file's free pages
 /// The baseline also gained `ideas.parent_idea_id REFERENCES ideas(id)
 /// ON DELETE CASCADE` before first release; databases from pre-release dev
 /// builds simply don't have the constraint (the app-level recursive delete
@@ -103,14 +107,44 @@ pub(super) const REACTIONS_SCHEMA: &str = "
 ///   (deleting that feedback deletes its reactions).
 /// - `comment_reactions.item_index`: index into the feedback idea's
 ///   `structured_result.feedback_items`; the idea author's, never shared.
-pub(super) const SCHEMA_VERSION: i64 = 6;
+pub(super) const SCHEMA_VERSION: i64 = 7;
+
+/// Freeze the local calendar day of every row that has none yet, in the
+/// user's stored timezone (`zone`; None = OS-local) - the zone every
+/// normal write and read uses - not the OS zone SQLite's 'localtime'
+/// would apply. Imported ideas keep their empty local_date on purpose
+/// (see NewIdea::imported). A timestamp that cannot be read as one
+/// falls on today, as it always did.
+fn backfill_local_dates(conn: &Connection, zone: Option<&Tz>) -> rusqlite::Result<()> {
+	for table in ["ideas", "log_entries", "surveys"] {
+		let undated: Vec<(i64, String)> = conn
+			.prepare(&format!(
+				"SELECT rowid, CAST(created_at AS TEXT) FROM {table} WHERE local_date = ''{}",
+				own_activity_filter(table)
+			))?
+			.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+			.collect::<rusqlite::Result<_>>()?;
+		for (rowid, created_at) in undated {
+			// stored values are second-precision naive UTC; legacy rows may
+			// carry fractional seconds or a space separator
+			let seconds = created_at
+				.get(..19)
+				.unwrap_or(&created_at)
+				.replacen(' ', "T", 1);
+			conn.execute(
+				&format!("UPDATE {table} SET local_date = ?1 WHERE rowid = ?2"),
+				params![local_date_for(&seconds, zone.cloned()), rowid],
+			)?;
+		}
+	}
+	Ok(())
+}
 
 /// Bring an open connection from `version` to [`SCHEMA_VERSION`] and
 /// run the self-healing maintenance (local_date backfill, dangling
 /// soft references, JSON validity reporting). The newer-schema refusal
 /// stays in `Db::open`, before this runs.
 pub(super) fn migrate(conn: &mut Connection, version: i64) -> Result<(), OpenError> {
-	let _ = version;
 	// Each step is one transaction committed together with its
 	// user_version bump: execute_batch statements auto-commit
 	// individually, so a crash mid-step used to leave the schema half
@@ -147,23 +181,21 @@ pub(super) fn migrate(conn: &mut Connection, version: i64) -> Result<(), OpenErr
 		// read time, so history silently shifted after a timezone
 		// change while `daily.date` rows stayed frozen. Freeze the
 		// local day at write time instead; the backfill freezes
-		// existing rows using the current zone (the best guess
+		// existing rows using the user's current zone (the best guess
 		// available for historical data).
 		let tx = conn.transaction()?;
+		let zone = stored_zone(&tx)?;
 		for table in ["ideas", "log_entries", "surveys"] {
 			if !Db::table_has_column(&tx, table, "local_date")? {
 				tx.execute_batch(&format!(
 					"ALTER TABLE {table} ADD COLUMN local_date TEXT NOT NULL DEFAULT '';"
 				))?;
 			}
-			// The backfill re-runs (not just with the ALTER): the old
-			// code skipped it entirely when the column already existed
-			// from a crash between the two statements.
-			tx.execute_batch(&format!(
-					"UPDATE {table} SET local_date = COALESCE(NULLIF(date(created_at, 'localtime'), ''), date('now', 'localtime')) WHERE local_date = ''{};",
-					own_activity_filter(table)
-				))?;
 		}
+		// The backfill re-runs (not just with the ALTER): the old code
+		// skipped it entirely when the column already existed from a
+		// crash between the two statements.
+		backfill_local_dates(&tx, zone.as_ref())?;
 		tx.pragma_update(None, "user_version", 3)?;
 		tx.commit()?;
 	}
@@ -200,17 +232,29 @@ pub(super) fn migrate(conn: &mut Connection, version: i64) -> Result<(), OpenErr
 		tx.pragma_update(None, "user_version", 6)?;
 		tx.commit()?;
 	}
+	if version < 7 {
+		// Not a schema change, so not a transaction (VACUUM cannot run in
+		// one) and not fatal: it needs free disk space and an otherwise
+		// idle file. When it fails the version stays where it is and the
+		// next open tries again.
+		match conn.execute_batch("VACUUM;") {
+			Ok(()) => {
+				conn.pragma_update(None, "user_version", 7)?;
+				// fold the rebuilt pages into the file now, so the old ones
+				// are gone from the WAL as well
+				if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+					log::warn!("WAL checkpoint after the one-time VACUUM failed: {e}");
+				}
+			}
+			Err(e) => log::warn!("one-time VACUUM failed; retrying on the next open: {e}"),
+		}
+	}
 	// Self-healing backfill on every open: any row still carrying an
 	// empty local_date (a crash mid-migration, an interrupted write)
 	// is invisible to the streak and has_activity_today queries until
-	// repaired. No-op once everything is backfilled. Imported ideas
-	// keep their empty local_date on purpose (see NewIdea::imported).
-	for table in ["ideas", "log_entries", "surveys"] {
-		conn.execute_batch(&format!(
-				"UPDATE {table} SET local_date = COALESCE(NULLIF(date(created_at, 'localtime'), ''), date('now', 'localtime')) WHERE local_date = ''{};",
-				own_activity_filter(table)
-			))?;
-	}
+	// repaired. No-op once everything is backfilled.
+	let zone = stored_zone(conn)?;
+	backfill_local_dates(conn, zone.as_ref())?;
 	// Self-healing soft references: daily.log_id, daily.intent_idea_id,
 	// daily.survey_id and surveys.idea_id have no foreign key (the
 	// delete paths clear them transactionally), so a crash mid-delete
@@ -229,8 +273,13 @@ pub(super) fn migrate(conn: &mut Connection, version: i64) -> Result<(), OpenErr
 	// The JSON columns are written from already-parsed values, so a
 	// row failing json_valid can only come from a hand edit or a
 	// foreign tool. The read paths guard with json_valid; report the
-	// count here so a broken store leaves a trace instead of silently
-	// reading as empty.
+	// count so a broken store leaves a trace instead of silently
+	// reading as empty. The scan parses every stored transcript, so it
+	// runs only on an open that migrated the file (a new build's first
+	// launch), not on every start of the app.
+	if version >= SCHEMA_VERSION {
+		return Ok(());
+	}
 	for (table, column, nullable) in [
 		("ideas", "idea_metadata", false),
 		("ideas", "structured_result", true),
@@ -243,17 +292,17 @@ pub(super) fn migrate(conn: &mut Connection, version: i64) -> Result<(), OpenErr
 		} else {
 			String::new()
 		};
-		let count: i64 = conn
-			.query_row(
-				&format!("SELECT COUNT(*) FROM {table} WHERE {guard}NOT json_valid({column})"),
-				[],
-				|row| row.get(0),
-			)
-			.unwrap_or(0);
-		if count > 0 {
-			log::warn!(
-					"{count} {table}.{column} row(s) are not valid JSON; reads degrade to empty for them"
-				);
+		match conn.query_row(
+			&format!("SELECT COUNT(*) FROM {table} WHERE {guard}NOT json_valid({column})"),
+			[],
+			|row| row.get::<_, i64>(0),
+		) {
+			Ok(0) => {}
+			Ok(count) => log::warn!(
+				"{count} {table}.{column} row(s) are not valid JSON; reads degrade to empty for them"
+			),
+			// a scan that cannot run is itself the trace of a broken store
+			Err(e) => log::warn!("JSON validity scan of {table}.{column} failed: {e}"),
 		}
 	}
 	Ok(())
