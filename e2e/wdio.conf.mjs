@@ -51,9 +51,7 @@ export const config = {
 			.getUrl()
 			.then((url) => console.error(`failing page: ${url}`))
 			.catch(() => {})
-			.then(() =>
-				browser.saveScreenshot(resolve(dir, `${Date.now()}-failure.png`))
-			);
+			.then(() => browser.saveScreenshot(resolve(dir, `${Date.now()}-failure.png`)));
 	},
 	//
 	// Start tauri-driver before the session; the app it spawns inherits
@@ -68,10 +66,15 @@ export const config = {
 		// unrelated error. Say so up front (pgrep missing: skip the check).
 		const running = spawnSync("pgrep", ["-x", "brainstory"], { encoding: "utf8" });
 		if (running.status === 0) {
-			throw new Error(
+			// exit instead of throwing: wdio logs an exception from a config
+			// hook and goes on to run the specs, here without the XDG
+			// redirection below
+			console.error(
 				`Brainstory is already running (pid ${running.stdout.trim().split("\n").join(", ")}); ` +
 					"quit it before the e2e run - the single-instance lock would hand the test binary over to it"
 			);
+			rmSync(dataDir, { recursive: true, force: true });
+			process.exit(1);
 		}
 		process.env.XDG_DATA_HOME = join(dataDir, "data");
 		process.env.XDG_CACHE_HOME = join(dataDir, "cache");
