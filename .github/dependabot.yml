@@ -10,8 +10,11 @@ updates:
         patterns:
           - "*"
 
-  # Rust crates (llama-cpp-2 / whisper-rs are exact-pinned; Dependabot will
-  # still PR when newer versions land, which is the desired nudge)
+  # Rust crates. llama-cpp-2 / llama-cpp-sys-2 are exact-pinned here AND in
+  # the vendored src-tauri/vendor/whisper-rs-sys/Cargo.toml (a path
+  # dependency Dependabot does not edit), so no llama-cpp bump it could
+  # propose resolves: those bumps are manual, all three pins together. The
+  # weekly audit job in ci.yml warns when the pin falls behind crates.io.
   - package-ecosystem: cargo
     directory: /src-tauri
     # ort release candidates break API even within the same 2.0 version.
@@ -34,6 +37,18 @@ updates:
       interval: weekly
     groups:
       npm-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  # e2e/ is its own pnpm workspace (own lockfile, see
+  # e2e/pnpm-workspace.yaml), which the root entry above does not cover
+  - package-ecosystem: npm
+    directory: /e2e
+    schedule:
+      interval: weekly
+    groups:
+      e2e-minor-patch:
         update-types:
           - "minor"
           - "patch"

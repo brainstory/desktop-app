@@ -66,6 +66,18 @@ jobs:
       - name: Vendored assets + icon names
         run: pnpm vendor:check
 
+      # Build just rewrote public/icons.svg from node_modules, so the
+      # check above compares that fresh file with itself and cannot see a
+      # stale COMMITTED sprite (the one vendored asset in git; `pnpm
+      # start` serves it as committed). A diff here means ICON_NAMES or
+      # ionicons changed without it: run `pnpm vendor` and commit.
+      - name: Committed icon sprite is up to date
+        run: |
+          git diff --exit-code -- public/icons.svg || {
+            echo "::error::public/icons.svg is stale - run 'pnpm vendor' and commit the result"
+            exit 1
+          }
+
   rust:
     name: Rust ${{ matrix.name }} (fmt, clippy, tests)
     strategy:
@@ -99,10 +111,13 @@ jobs:
           # leave apt-get retrying "Temporary failure resolving" for 45+
           # minutes. Fail fast (short acquire timeouts, outer timeout) and
           # retry with backoff: bounded, and it recovers as soon as DNS
-          # comes back instead of hanging the job.
+          # comes back instead of hanging the job. timeout runs INSIDE
+          # sudo: the unprivileged runner user cannot signal root's
+          # apt-get (EPERM), so an outer `timeout ... sudo` never fires
+          # and can leave an orphan holding the dpkg lock.
           for attempt in 1 2 3 4 5 6; do
-            if timeout 240 bash -c 'sudo apt-get -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1 update
-          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2 install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev cmake'; then
+            if sudo timeout -k 10 240 bash -c 'apt-get -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1 update
+          apt-get -o DPkg::Lock::Timeout=60 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2 install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev cmake'; then
               break
             fi
             if [ "$attempt" = 6 ]; then
@@ -159,39 +174,40 @@ jobs:
 
       # the ts-rs export tests just regenerated src/tauri/generated; a
       # diff means the committed TypeScript types no longer match the
-      # Rust definitions - run `pnpm types:generate` and commit
+      # Rust definitions - run `pnpm types:generate` and commit.
+      # `git status`, not `git diff`: ts-rs writes one file per type, and
+      # a newly exported type is an UNTRACKED file that diff cannot see.
       - name: Generated IPC types match the Rust structs
         if: runner.os == 'Linux'
         working-directory: src-tauri
         run: |
-          git diff --exit-code -- ../src/tauri/generated || {
+          changed="$(git status --porcelain --untracked-files=all -- ../src/tauri/generated)"
+          if [ -n "$changed" ]; then
+            echo "$changed"
+            git diff -- ../src/tauri/generated
             echo "::error::src/tauri/generated is stale - run 'pnpm types:generate' and commit the result"
             exit 1
-          }
+          fi
 
   audit:
     name: Dependency audit (cargo + pnpm)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: read
-      # audit-check reports through a check run on push/PR...
-      checks: write
-      # ...and opens an issue per advisory on the weekly schedule
-      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Pinned to a main commit, not a release: v2.0.0 (the latest release)
-      # runs on the deprecated Node 20, and the Node 24 switch (#48) is
-      # unreleased. v2.0.0...858dc40 changes only docs and the runtime.
-      # Switch back to a release tag once one ships with Node 24.
-      - name: cargo audit (RustSec advisories)
-        uses: rustsec/audit-check@e60d118ced3b46aa382eec6fa3ec11d436c7e1b1 # main (Node 24, after v2.0.0)
+      # cargo-audit itself, at a pinned version (rustsec/audit-check, used
+      # before, is end-of-life upstream and installed whatever cargo-audit
+      # was newest on each run). A vulnerability fails the job - on the
+      # weekly schedule too, which is the notification.
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.89.0
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          # Cargo.lock lives in src-tauri/, not the repo root
-          working-directory: src-tauri
+          tool: cargo-audit@0.23.0
+
+      # from the repo root so .cargo/audit.toml (the ignore list) applies;
+      # Cargo.lock lives in src-tauri/
+      - name: cargo audit (RustSec advisories)
+        run: cargo audit --file src-tauri/Cargo.lock
 
       # pnpm version: the packageManager field in package.json (a
       # `version:` input here too makes the action fail on mismatch)
@@ -202,10 +218,45 @@ jobs:
           node-version: 26
           cache: pnpm
 
-      # GHSA-fc5q-39xc-vjpf was WITHDRAWN upstream on 2026-11-18 (the
-      # ReDoS premise was disputed) and has no patched picomatch version;
-      # GitHub's advisory feed still lists it as high, so ignore that ID
-      # alone until the feed catches up. Every other high advisory still
-      # fails the audit.
+      # Every high or critical advisory fails the audit except the IDs in
+      # auditConfig.ignoreGhsas (pnpm-workspace.yaml), which a plain
+      # `pnpm audit` honours. Never pass `--ignore <id>` here: that flag
+      # is a command that WRITES the ID to the workspace file and exits 0
+      # whatever else the audit found, which made this gate unable to fail.
       - name: pnpm audit (production dependencies, high and above)
-        run: pnpm audit --prod --audit-level=high --ignore GHSA-fc5q-39xc-vjpf
+        run: pnpm audit --prod --audit-level=high
+
+      # e2e/ is its own pnpm workspace with its own lockfile, which the
+      # audit above never reads. It has only devDependencies (the nightly
+      # installs and runs them), hence no --prod.
+      - name: pnpm audit (e2e workspace, high and above)
+        working-directory: e2e
+        run: pnpm audit --audit-level=high
+
+      # llama-cpp-2 / llama-cpp-sys-2 are exact-pinned in src-tauri and in
+      # the vendored whisper-rs-sys manifest, so Dependabot cannot propose
+      # a resolvable bump (see dependabot.yml). The weekly run says when
+      # the pin has fallen behind instead; bumping stays a manual change.
+      - name: llama-cpp pin vs crates.io (weekly nudge)
+        if: github.event_name == 'schedule'
+        shell: bash
+        run: |
+          pinned="$(sed -n 's/^llama-cpp-2 *= *"=\(.*\)"$/\1/p' src-tauri/Cargo.toml)"
+          [ -n "$pinned" ] || { echo "::error::no exact llama-cpp-2 pin found in src-tauri/Cargo.toml"; exit 1; }
+          # the sparse index: one JSON line per published version
+          latest="$(curl -fsS --retry 3 https://index.crates.io/ll/am/llama-cpp-2 | node -e '
+            const cmp = (a, b) => a.map((n, i) => n - b[i]).find((d) => d !== 0) ?? 0;
+            const versions = require("fs").readFileSync(0, "utf8").split("\n").filter(Boolean)
+              .map((line) => JSON.parse(line))
+              .filter((v) => !v.yanked && /^\d+\.\d+\.\d+$/.test(v.vers))
+              .map((v) => v.vers.split(".").map(Number))
+              .sort(cmp);
+            console.log(versions.at(-1)?.join(".") ?? "");
+          ')" || latest=""
+          if [ -z "$latest" ]; then
+            echo "::warning::could not read the latest llama-cpp-2 version from crates.io"
+          elif [ "$latest" != "$pinned" ]; then
+            echo "::warning::llama-cpp-2 is pinned to $pinned but $latest is published - bump src-tauri/Cargo.toml (both llama-cpp pins) and src-tauri/vendor/whisper-rs-sys/Cargo.toml together"
+          else
+            echo "llama-cpp-2 $pinned is the latest release"
+          fi

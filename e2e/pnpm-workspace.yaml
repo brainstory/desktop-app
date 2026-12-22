@@ -22,3 +22,5 @@ overrides:
   "ws@>=8.0.0 <8.23.0": 8.23.0
   # Node >=24 can load the ESM-only release from CommonJS consumers.
   "css-what@<8.1.0": 8.1.0
+  # cheerio (webdriverio's HTML helper) still ranges over parse5 7.
+  "parse5@>=7.0.0 <8.1.1": 8.1.1

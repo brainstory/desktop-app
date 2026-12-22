@@ -7,15 +7,19 @@ allowBuilds:
   esbuild: true
   sharp: true
 
-# @napi-rs/wasm-runtime offers "^1.7.1 || 2.0.0-beta.2"; pnpm picks the
-# literal beta, whose runtime lacks setLastError, while @emnapi/core is
-# still 1.x - astro check then crashes at startup. Keep the WASM helper
-# on the stable 1.x line until both halves upgrade together.
+# GHSA-fc5q-39xc-vjpf (picomatch) was WITHDRAWN upstream on 2026-11-18
+# (the ReDoS premise was disputed) and has no patched version, but
+# GitHub's advisory feed still lists it as high. `pnpm audit` (ci.yml)
+# honours this list; drop the entry once the feed catches up.
 auditConfig:
   ignoreGhsas:
     - GHSA-fc5q-39xc-vjpf
 
 overrides:
+  # @napi-rs/wasm-runtime offers "^1.7.1 || 2.0.0-beta.2"; pnpm picks the
+  # literal beta, whose runtime lacks setLastError, while @emnapi/core is
+  # still 1.x - astro check then crashes at startup. Keep the WASM helper
+  # on the stable 1.x line until both halves upgrade together.
   "@emnapi/runtime": 1.11.3
   # Security backports for ranges upstream has not updated yet. minimatch
   # 11 supports the repo's Node >=24; parser 6.1.5 stays on the same major
