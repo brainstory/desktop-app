@@ -50,6 +50,46 @@ describe("describeError", () => {
 		);
 	});
 
+	it("reports an external provider's context overflow as a context problem", () => {
+		// src-tauri/src/llm/external.rs wraps the provider's 400 body
+		const d = describeError(
+			'external endpoint error (400): {"error":{"message":"This model\'s maximum context length is 4096 tokens."}}'
+		);
+		expect(d.kind).toBe("context-too-large");
+		expect(d.action).toMatch(/context window/);
+		expect(d.action).not.toMatch(/key/);
+	});
+
+	it("recognises external speech-to-text failures", () => {
+		// src-tauri/src/stt.rs transcribe_external
+		for (const raw of [
+			"external STT error (401 Unauthorized)",
+			"invalid STT response: expected value at line 1 column 1",
+			"external STT returned no text"
+		]) {
+			const d = describeError(raw);
+			expect(d.kind).toBe("external-speech");
+			expect(d.message).toMatch(/speech endpoint/);
+			expect(d.action).toMatch(/Settings > AI Models/);
+		}
+	});
+
+	it("explains the local engine's allocation failures as a memory problem", () => {
+		// what src-tauri/src/llm/local.rs really returns (llama-cpp-2 texts)
+		for (const raw of [
+			"failed to create context: null reference from llama.cpp",
+			"prompt decode failed: Decode Error -2: unknown",
+			"decode failed: Decode Error -2: unknown"
+		]) {
+			const d = describeError(raw);
+			expect(d.kind).toBe("out-of-memory");
+			expect(d.action).toContain("smaller context window");
+		}
+		// other decode statuses are not allocation failures
+		expect(describeError("decode failed: Decode Error -1: unknown").kind).toBe("unknown");
+		expect(describeError("decode failed: Decode Error -22: unknown").kind).toBe("unknown");
+	});
+
 	it("recognises a denied speech-recognition permission", () => {
 		const d = describeError(
 			"speech recognition permission was denied - allow it in System Settings > Privacy & Security > Speech Recognition"

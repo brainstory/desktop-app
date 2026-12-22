@@ -10,6 +10,7 @@ export type ErrorKind =
 	| "model-loading"
 	| "cancelled"
 	| "external-endpoint"
+	| "external-speech"
 	| "speech-permission"
 	| "no-audio"
 	| "out-of-memory"
@@ -29,9 +30,10 @@ export interface DescribedError {
  * can take. Unknown errors fall back to the raw (normalized) message.
  *
  * The matched strings are the backend's exact rejections (src-tauri:
- * commands/ai.rs, models/state.rs, llm.rs, stt_apple.rs, voice.rs). Order
- * matters: the specific "Speech/Language model not downloaded" checks
- * must run before the generic "not downloaded yet" fallback.
+ * commands/ai.rs, models/state.rs, llm/, stt.rs, stt_apple.rs, voice.rs).
+ * Order matters: the specific "Speech/Language model not downloaded"
+ * checks must run before the generic "not downloaded yet" fallback, and
+ * the context-window check before the generic external-endpoint one.
  */
 export function describeError(error: unknown): DescribedError {
 	const raw = normalizeApiError(error);
@@ -66,6 +68,32 @@ export function describeError(error: unknown): DescribedError {
 	if (isGenerationCancelled(raw)) {
 		return { kind: "cancelled", message: "Generation cancelled." };
 	}
+	// Before the external-endpoint check: a provider reports an overflow
+	// as "external endpoint error (400): ...maximum context length...",
+	// and the URL and key are not what needs changing then.
+	if (
+		raw.includes("too long for the current context window") ||
+		raw.includes("context length") ||
+		raw.includes("exceeds the context")
+	) {
+		return {
+			kind: "context-too-large",
+			message: "This conversation or idea is longer than the model's context window.",
+			action: "Raise the context window under Settings > AI Models, or use a shorter session."
+		};
+	}
+	// external transcription (src-tauri/src/stt.rs transcribe_external)
+	if (
+		raw.includes("external STT") ||
+		raw.includes("invalid STT response") ||
+		raw.includes("external speech endpoint")
+	) {
+		return {
+			kind: "external-speech",
+			message: "The external speech endpoint did not respond properly.",
+			action: "Check the speech URL and key in Settings > AI Models, or switch to the on-device speech model or to typing."
+		};
+	}
 	if (raw.includes("external endpoint") || raw.includes("endpoint did not return")) {
 		return {
 			kind: "external-endpoint",
@@ -98,22 +126,22 @@ export function describeError(error: unknown): DescribedError {
 			action: "Try a smaller model or a smaller context window under Settings > AI Models."
 		};
 	}
+	// The local engine does not say "out of memory" itself: llama.cpp
+	// logs the allocation failure and the wrapper only reports that no
+	// context came back ("failed to create context: null reference from
+	// llama.cpp") or the decode status (-2 is ggml's allocation failure).
+	if (raw.includes("failed to create context") || /Decode Error -2\b/.test(raw)) {
+		return {
+			kind: "out-of-memory",
+			message: "The AI model could not get the memory it needs to run.",
+			action: "Try a smaller model or a smaller context window under Settings > AI Models."
+		};
+	}
 	if (raw.includes("hash mismatch") || raw.includes("does not match the pinned model")) {
 		return {
 			kind: "model-file-bad",
 			message: "A downloaded model file is damaged or incomplete.",
 			action: "Delete it under Settings > AI Models and download it again."
-		};
-	}
-	if (
-		raw.includes("too long for the current context window") ||
-		raw.includes("context length") ||
-		raw.includes("exceeds the context")
-	) {
-		return {
-			kind: "context-too-large",
-			message: "This conversation or idea is longer than the model's context window.",
-			action: "Raise the context window under Settings > AI Models, or use a shorter session."
 		};
 	}
 	if (raw.includes("database is locked") || raw.includes("database is busy")) {
