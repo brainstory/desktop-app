@@ -246,7 +246,7 @@ LLM_MODEL_PATH=/path/to/model.gguf cargo run --release --example first_token_lat
 # the local speech pipeline on real speech: resampling, VAD, RNNoise and
 # Parakeet (plus whisper in the same process when WHISPER_MODEL_PATH is set);
 # PARAKEET_MODEL_DIR holds istupakov/parakeet-tdt-0.6b-v3-onnx's int8 files
-espeak-ng -w /tmp/speech.wav "The quick brown fox jumps over the lazy dog."
+flite -voice slt -o /tmp/speech.wav -t "The quick brown fox jumps over the lazy dog."
 PARAKEET_MODEL_DIR=/path/to/parakeet-tdt-0.6b-v3-onnx SPEECH_WAV=/tmp/speech.wav \
 cargo test --release --test model_gated speech_pipeline
 ```

@@ -315,12 +315,13 @@ jobs:
           PINS
 
       # Test speech from each OS's own speech synthesizer (no audio file
-      # in the repo): espeak-ng on Linux, `say` on macOS, SAPI on Windows.
+      # in the repo): flite on Linux (whisper
+      # cannot make out espeak-ng), `say` on macOS, SAPI on Windows.
       - name: Synthesize test speech (Linux)
         if: runner.os == 'Linux'
         run: |
           for attempt in 1 2 3 4 5; do
-            if sudo timeout -k 10 180 apt-get -o DPkg::Lock::Timeout=60 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=1 install -y espeak-ng; then
+            if sudo timeout -k 10 180 apt-get -o DPkg::Lock::Timeout=60 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=1 install -y flite; then
               break
             fi
             if [ "$attempt" = 5 ]; then
@@ -330,8 +331,8 @@ jobs:
             echo "apt-get attempt $attempt failed; retrying in $((attempt * 15))s" >&2
             sleep $((attempt * 15))
           done
-          espeak-ng -v en-us -s 150 -w "${RUNNER_TEMP}/speech.wav" \
-            "The quick brown fox jumps over the lazy dog."
+          flite -voice slt -o "${RUNNER_TEMP}/speech.wav" \
+            -t "The quick brown fox jumps over the lazy dog."
 
       - name: Synthesize test speech (macOS)
         if: runner.os == 'macOS'
@@ -350,21 +351,15 @@ jobs:
           $voice.Speak("The quick brown fox jumps over the lazy dog.")
           $voice.Dispose()
 
-      # WHISPER_MODEL_PATH is deliberately NOT set yet, so the test's
-      # whisper branch (whisper.cpp next to ONNX Runtime in one process)
-      # is skipped here. Measured on Linux (2026-12): with it set the test
-      # fails on its own assertions - whisper without VAD ranges returns
-      # only the first of the two sentences (whisper.cpp skips the rest of
-      # the chunk after "single timestamp ending"), and whisper cannot read
-      # espeak-ng's voice at all ("quick roundfark"). Enable it once
-      # tests/model_gated/speech_pipeline.rs passes with a whisper model;
-      # until then engine_smoke above is what runs whisper in CI.
-      - name: Speech pipeline test (VAD, RNNoise, Parakeet)
+      # Also runs whisper.cpp (ggml) on the same speech in the process
+      # that runs ONNX Runtime: users switch between the two engines.
+      - name: Speech pipeline test (VAD, RNNoise, Parakeet, whisper)
         shell: bash
         working-directory: src-tauri
         env:
           PARAKEET_MODEL_DIR: ${{ runner.temp }}/parakeet-tdt-0.6b-v3
           SPEECH_WAV: ${{ runner.temp }}/speech.wav
+          WHISPER_MODEL_PATH: ${{ runner.temp }}/engine-models/whisper-tiny.en.bin
           MODEL_GATED_REQUIRE: "1"
         run: cargo test --test model_gated --locked speech_pipeline -- --nocapture
 

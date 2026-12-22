@@ -146,6 +146,30 @@ fn centis_to_ranges(centis: &[(f32, f32)], len: usize) -> Vec<Range<usize>> {
 	ranges
 }
 
+/// What stands in for [`speech_ranges`] when voice-activity detection
+/// could not run: everything but the pauses of a second or more in which
+/// the recording is as good as silent ([`crate::stt::is_audible`]). It
+/// tells sound from silence, not speech from noise, so it only ever cuts
+/// audio that holds nothing to hear.
+pub fn audible_ranges(samples: &[f32]) -> Vec<Range<usize>> {
+	const WINDOW: usize = RATE / 10;
+	const PAD: usize = RATE * SPEECH_PAD_MS as usize / 1000;
+	const MIN_PAUSE: usize = RATE;
+	let mut ranges: Vec<Range<usize>> = Vec::new();
+	for (n, window) in samples.chunks(WINDOW).enumerate() {
+		if !crate::stt::is_audible(window) {
+			continue;
+		}
+		let start = (n * WINDOW).saturating_sub(PAD);
+		let end = (n * WINDOW + window.len() + PAD).min(samples.len());
+		match ranges.last_mut() {
+			Some(last) if start < last.end + MIN_PAUSE => last.end = end,
+			_ => ranges.push(start..end),
+		}
+	}
+	ranges
+}
+
 /// The speech in `samples`, with the pauses between `ranges` shortened
 /// to [`JOIN_GAP_MS`] of silence.
 pub fn join_speech(samples: &[f32], ranges: &[Range<usize>]) -> Vec<f32> {
@@ -238,7 +262,41 @@ pub fn chunk_speech(samples: &[f32], ranges: &[Range<usize>]) -> Vec<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
-	use super::{centis_to_ranges, chunk_speech, join_speech, speech_ranges, MAX_CHUNK_SECS, RATE};
+	use super::{
+		audible_ranges, centis_to_ranges, chunk_speech, join_speech, speech_ranges, MAX_CHUNK_SECS,
+		RATE,
+	};
+
+	#[test]
+	fn without_vad_only_long_silences_are_cut() {
+		let sound = |secs: f32| vec![0.1f32; (secs * RATE as f32) as usize];
+		let silence = |secs: f32| vec![0.0f32; (secs * RATE as f32) as usize];
+		let samples = [
+			silence(2.0),
+			sound(1.0),
+			// a breath: kept, the two sides stay one stretch
+			silence(0.5),
+			sound(1.0),
+			silence(3.0),
+			sound(1.0),
+		]
+		.concat();
+		let pad = RATE / 5;
+		assert_eq!(
+			audible_ranges(&samples),
+			[
+				2 * RATE - pad..9 * RATE / 2 + pad,
+				15 * RATE / 2 - pad..samples.len()
+			]
+		);
+		// room noise above the threshold is not cut anywhere
+		assert_eq!(
+			audible_ranges(&sound(5.0)),
+			std::slice::from_ref(&(0..5 * RATE))
+		);
+		assert!(audible_ranges(&silence(3.0)).is_empty());
+		assert!(audible_ranges(&[]).is_empty());
+	}
 
 	#[test]
 	fn centiseconds_become_merged_sample_ranges() {

@@ -65,7 +65,8 @@ describe("describeError", () => {
 		for (const raw of [
 			"external STT error (401 Unauthorized)",
 			"invalid STT response: expected value at line 1 column 1",
-			"external STT returned no text"
+			"external STT returned no text",
+			"external speech endpoint request failed: error sending request"
 		]) {
 			const d = describeError(raw);
 			expect(d.kind).toBe("external-speech");

@@ -56,7 +56,7 @@ impl SttEngine {
 
 	/// Transcribe a recording (16 kHz mono) given the speech `ranges`
 	/// voice-activity detection found in it (`None` = VAD unavailable:
-	/// treat everything as speech). Each backend gets the speech in the
+	/// treat everything audible as speech). Each backend gets the speech in the
 	/// shape it handles best: whisper the speech stretches joined into
 	/// one stream (it windows long audio itself), Parakeet chunks of at
 	/// most [`crate::vad::MAX_CHUNK_SECS`] cut at pauses, since it
@@ -68,15 +68,19 @@ impl SttEngine {
 		language: &str,
 		cancel: &Arc<AtomicBool>,
 	) -> Result<String, String> {
-		let whole = 0..samples.len();
-		let ranges = ranges.unwrap_or(std::slice::from_ref(&whole));
 		match &self.backend {
-			Backend::Whisper(_) => self.transcribe_cancellable(
-				&crate::vad::join_speech(samples, ranges),
-				language,
-				cancel,
-			),
+			Backend::Whisper(_) => {
+				let speech = match ranges {
+					Some(ranges) => crate::vad::join_speech(samples, ranges),
+					// a long pause can make whisper end its window there
+					// and skip what was said after it
+					None => crate::vad::join_speech(samples, &crate::vad::audible_ranges(samples)),
+				};
+				self.transcribe_cancellable(&speech, language, cancel)
+			}
 			Backend::Parakeet(model) => {
+				let whole = 0..samples.len();
+				let ranges = ranges.unwrap_or(std::slice::from_ref(&whole));
 				let _serial = self
 					.transcribe_lock
 					.lock()
@@ -205,6 +209,14 @@ fn is_speech(segment: &str, no_speech_probability: f32) -> bool {
 		&& !is_hallucination(segment, no_speech_probability)
 }
 
+/// Whether a stretch of audio averages at least -55 dBFS RMS (0.00178
+/// full-scale): below that there is nothing in it to transcribe.
+pub(crate) fn is_audible(window: &[f32]) -> bool {
+	const NEG_55_DBFS: f64 = 0.0017783;
+	let energy: f64 = window.iter().map(|s| f64::from(*s) * f64::from(*s)).sum();
+	!window.is_empty() && energy / window.len() as f64 >= NEG_55_DBFS * NEG_55_DBFS
+}
+
 /// No quarter second of the recording reaches -55 dBFS RMS (0.00178
 /// full-scale): digital silence, a muted mic or a bumped cable. Whisper
 /// would only hallucinate over it, so the transcription short-circuits
@@ -216,22 +228,14 @@ fn is_speech(segment: &str, no_speech_probability: f32) -> bool {
 /// spoken), and this gate runs before voice-activity detection, which
 /// exists precisely so that quiet speech is not dropped. Pure, for tests.
 pub(crate) fn is_silent(samples: &[f32]) -> bool {
-	const NEG_55_DBFS: f32 = 0.0017783;
 	/// 250 ms at 16 kHz: about a syllable, so one loud sample (a click)
 	/// spread over it still has to be a real sound to count
 	const WINDOW: usize = 4_000;
 	// half-overlapping windows; a recording shorter than one window is
 	// judged as a whole (its last, shorter window too)
-	let threshold_power = f64::from(NEG_55_DBFS) * f64::from(NEG_55_DBFS);
 	let mut start = 0;
 	while start < samples.len() {
-		let window = &samples[start..samples.len().min(start + WINDOW)];
-		let power = window
-			.iter()
-			.map(|s| f64::from(*s) * f64::from(*s))
-			.sum::<f64>()
-			/ window.len() as f64;
-		if power >= threshold_power {
+		if is_audible(&samples[start..samples.len().min(start + WINDOW)]) {
 			return false;
 		}
 		if start + WINDOW >= samples.len() {
@@ -666,6 +670,12 @@ async fn unless_cancelled<T>(
 	}
 }
 
+/// How an external transcription whose request never got an answer
+/// (connection refused or dropped, timeout) starts its error. It names
+/// the speech endpoint because the UI picks its advice by that text
+/// (src/helpers/describeError.ts) and `commands::ai` its automatic retry.
+pub(crate) const EXTERNAL_REQUEST_FAILED: &str = "external speech endpoint request failed";
+
 /// OpenAI-compatible audio transcription endpoint
 /// (whisper.cpp server, faster-whisper-server, Groq, OpenAI, ...).
 /// `cancel` is polled before the request and while it is in flight - the
@@ -719,7 +729,7 @@ pub async fn transcribe_external(
 	// against it in short ticks so the user's click lands promptly.
 	let response = unless_cancelled(request.send(), cancel)
 		.await?
-		.map_err(|e| format!("request failed: {e}"))?;
+		.map_err(|e| format!("{EXTERNAL_REQUEST_FAILED}: {e}"))?;
 	if !response.status().is_success() {
 		return Err(format!("external STT error ({})", response.status()));
 	}
@@ -886,6 +896,29 @@ mod tests {
 		.await
 		.expect("transcript");
 		assert_eq!(transcript, "hello");
+	}
+
+	#[tokio::test]
+	async fn an_unreachable_speech_endpoint_is_named_in_the_error() {
+		// a port that was just free: nothing listens on it
+		let port = std::net::TcpListener::bind("127.0.0.1:0")
+			.and_then(|listener| listener.local_addr())
+			.expect("free port")
+			.port();
+		let cancel = std::sync::atomic::AtomicBool::new(false);
+		let err = transcribe_external(
+			&format!("http://127.0.0.1:{port}"),
+			"",
+			"",
+			vec![0u8; 8],
+			&cancel,
+		)
+		.await
+		.expect_err("nothing listens there");
+		assert!(
+			err.starts_with("external speech endpoint request failed: "),
+			"{err}"
+		);
 	}
 
 	#[tokio::test]

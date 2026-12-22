@@ -234,7 +234,7 @@ async fn transcribe_retained(
 /// the server answered with a retryable status. Anything else (bad key,
 /// bad request, malformed answer) would only fail the same way again.
 fn is_transient_stt_error(error: &str) -> bool {
-	if error.starts_with("request failed") {
+	if error.starts_with(crate::stt::EXTERNAL_REQUEST_FAILED) {
 		return true;
 	}
 	error
@@ -784,7 +784,9 @@ fn refuse_cut_off_replacement(previous: Option<&str>, incomplete: bool) -> Resul
 /// Regenerate an idea's summary from its stored transcript: the same
 /// generation path as the live session runs, streaming to `on_event`,
 /// and on success the replaced text is kept as one undo level
-/// (`idea_metadata.previous_result`).
+/// (`idea_metadata.previous_result`). Nothing in the UI calls this yet;
+/// `Db::store_regenerated_result` keeps the feedback cards from
+/// outliving the text they were made from.
 #[tauri::command]
 pub async fn regenerate_result(
 	app: tauri::AppHandle,
@@ -2933,7 +2935,9 @@ mod transcription_retry_tests {
 
 	#[test]
 	fn transport_and_server_failures_are_transient() {
-		assert!(is_transient_stt_error("request failed: connection reset"));
+		assert!(is_transient_stt_error(
+			"external speech endpoint request failed: connection reset"
+		));
 		assert!(is_transient_stt_error(
 			"external STT error (503 Service Unavailable)"
 		));
