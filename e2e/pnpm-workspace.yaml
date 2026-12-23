@@ -13,6 +13,15 @@ allowBuilds:
   edgedriver: false
   geckodriver: false
 
+# domutils 4.1 fixes two high advisories but drops the adapter API
+# (isTag/getParent) cheerio - webdriverio's HTML helper - relies on.
+# The e2e workspace is test-only devDependencies (nightly), so keep the
+# working 3.x line and waive the advisories here.
+auditConfig:
+  ignoreGhsas:
+    - GHSA-42h4-gpjh-8xhf
+    - GHSA-67qx-9g9r-35qr
+
 # Security backports until the wdio/mocha dependency ranges catch up.
 # All support the CI's Node 26; the e2e suite exercises glob/minimatch
 # through wdio's spec discovery and ws through the real driver session.
