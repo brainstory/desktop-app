@@ -1,7 +1,7 @@
 {
 	"name": "brainstory-desktop",
-	"version": "0.12.0",
-	"packageManager": "pnpm@12.3.4",
+	"version": "0.12.1",
+	"packageManager": "pnpm@12.30.1",
 	"private": true,
 	"license": "GPL-3.0-only",
 	"engines": {
