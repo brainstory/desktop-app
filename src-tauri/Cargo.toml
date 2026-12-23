@@ -97,7 +97,7 @@ tauri-plugin-opener = "2"
 [target.'cfg(target_os = "linux")'.dependencies]
 # is there a classic X11 system tray? (app.rs; global-hotkey, behind the
 # shortcut plugin, already builds this version)
-x11rb = "0.13"
+x11rb = "0.14"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "=0.16.0", features = ["metal"] }
